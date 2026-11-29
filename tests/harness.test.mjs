@@ -652,8 +652,9 @@ test("live roots allow reviewed transports but reject synthetic and administrato
     "src/trial/live-runtime.ts":
       'import "oci-common"; import "pg"; import "../providers/oci/client.js"; import "../storage/postgres/runtime-access.js"; import "./executor.js"; import "./preflight.js";',
     "src/trial/executor-store.ts":
-      'import type { AllowanceException } from "./preflight.js";',
+      'import { isRetainedAllowanceException } from "./preflight.js";',
     "src/trial/preflight.ts": "",
+    "src/trial/live-admission.ts": "",
     "src/trial/executor-hosted.ts":
       'import "../storage/postgres/runtime-access.js";',
     "src/storage/postgres/runtime-access.ts":
@@ -674,7 +675,7 @@ test("live roots allow reviewed transports but reject synthetic and administrato
     ["src/trial/live-hosted.ts", 'import "oci-common";'],
     ["src/trial/live-hosted.ts", 'import "./preflight.js";'],
     ["src/trial/live-runtime.ts", 'import "./executor-synthetic.js";'],
-    ["src/trial/executor-store.ts", 'import "./preflight.js";'],
+    ["src/trial/executor-store.ts", 'import "./live-admission.js";'],
     ["src/storage/postgres/runtime-access.ts", 'import "node:fs";'],
   ];
   for (const [file, text] of rejected)

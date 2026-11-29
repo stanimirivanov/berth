@@ -690,3 +690,170 @@ test("aborting a pending control read cancels input without invoking work", asyn
   assert.equal(cancelled, true);
   assert.equal(calls, 0);
 });
+
+test("live evidence keeps historical allowance readings and rejects malformed retained exceptions before metering", async () => {
+  const { executeLive } = await import("../src/trial/live-runtime.ts");
+  const e = liveEnvironment(env);
+  const checkedAt = Date.parse("2024-01-01T00:00:00Z");
+  const unavailableMeter = {
+    observed: "not-exposed",
+    unit: "not-exposed",
+    remaining: "unknown",
+    knownInsufficient: false,
+    coverage: "unavailable",
+    sourceRef: "fixture-owner-reading",
+    periodRef: "fixture-period",
+    checkedAt,
+  };
+  const allowanceException = {
+    version: "issue76-once-v1",
+    issue: 76,
+    approvalRef: "fixture-approval",
+    unknownActivityAccepted: true,
+    quotaFailureAccepted: true,
+    ociFree: {
+      status: "free-tier",
+      source: "owner-console",
+      checkedAt,
+      evidence: "fixture-free-status",
+      billingEvidence: "fixture-free-policy",
+      billingReviewedAt: checkedAt,
+    },
+    meters: {
+      neonSharedTransfer: { ...unavailableMeter, required: 1048576 },
+      ociObjectRequests: { ...unavailableMeter, required: 200 },
+      ociOutboundTransfer: { ...unavailableMeter, required: 1048576 },
+      ociMonitoringIngestion: { ...unavailableMeter, required: 1 },
+      ociMonitoringRetrieval: { ...unavailableMeter, required: 100 },
+    },
+  };
+  const snapshot = {
+    trial: {
+      operation: e.operation,
+      compartment: e.compartment,
+      namespace: e.namespace,
+      region: e.region,
+      digest: "a".repeat(64),
+      marker: "00000000-0000-4000-8000-000000000002",
+      bucket: `berth-${e.operation.replaceAll("-", "")}`,
+      object_name: "trial.bin",
+      started_at: new Date(e.startedAt).toISOString(),
+      expires_at: new Date(e.expiresAt).toISOString(),
+      outcome: "succeeded",
+    },
+    phase: "cleanup",
+    bucket: null,
+    receipt: null,
+    pending_upload: false,
+    failed: false,
+    cleanup_requested: true,
+    object_removed: true,
+    reason: null,
+  };
+  const feasibility = {
+    mode: "free-plan-unknown-v1",
+    policyVersion: "free-plan-v1",
+    functionsUsage: "unknown",
+    unknownAllowanceAccepted: true,
+    manualRecoveryReady: true,
+    verdict: "partial",
+    functionsAllowance: "unknown",
+    hardSpendingCap: false,
+    scenario: "64x60-plus36x60-v1",
+    scenarioCapacitySeconds: 6000,
+    scenarioInvocations: 100,
+    shutdownBy: e.expiresAt + 900000,
+  };
+  let metered = 0;
+  const evidence = (value: unknown) =>
+    makeLiveHandler(
+      env,
+      (runtime, action, delivery) =>
+        executeLive(runtime, action, delivery, {
+          fetch: async () => assert.fail("reading evidence reached provider"),
+          database: () => ({
+            connect: async () => {},
+            end: async () => {},
+            query: async (sql) => {
+              if (sql.includes("AS restricted"))
+                return { rows: [{ restricted: true }] };
+              if (sql.includes("berth_executor.report"))
+                return {
+                  rows: [{ result: { ...snapshot, feasibility: value } }],
+                };
+              if (sql.includes("berth_executor.admission_status"))
+                return {
+                  rows: [
+                    {
+                      result: {
+                        admitted: true,
+                        verifiedAt: now,
+                        evidence: {},
+                        authorizationVersion: 1,
+                        evidenceBound: true,
+                      },
+                    },
+                  ],
+                };
+              assert.match(sql, /berth_executor[.]meter_http/);
+              metered++;
+              return { rows: [] };
+            },
+          }),
+        }),
+      () => now,
+    ).fetch(
+      new Request("https://fixture/evidence", {
+        method: "POST",
+        headers: { authorization: `Bearer ${env.BERTH_TRIAL_TOKEN}` },
+      }),
+    );
+  for (const exception of [
+    null,
+    { ...allowanceException, meters: {} },
+    {
+      ...allowanceException,
+      ociFree: {
+        ...allowanceException.ociFree,
+        checkedAt: "private payload canary",
+      },
+    },
+    {
+      ...allowanceException,
+      meters: {
+        ...allowanceException.meters,
+        ociObjectRequests: {
+          ...allowanceException.meters.ociObjectRequests,
+          sourceRef: { private: "payload canary" },
+        },
+      },
+    },
+  ]) {
+    const response = await evidence({
+      ...feasibility,
+      allowanceException: exception,
+    });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      error: "live-executor-unavailable",
+    });
+    assert.equal(metered, 0);
+  }
+  const unknownField = await evidence({
+    ...feasibility,
+    allowanceException,
+    extra: "private payload canary",
+  });
+  assert.equal(unknownField.status, 503);
+  assert.deepEqual(await unknownField.json(), {
+    error: "live-executor-unavailable",
+  });
+  assert.equal(metered, 0);
+  const response = await evidence({ ...feasibility, allowanceException });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).feasibility, {
+    ...feasibility,
+    allowanceException,
+  });
+  assert.equal(metered, 1);
+});

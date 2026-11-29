@@ -94,6 +94,35 @@ test("ledger refuses malformed journal identity, outcomes and mutation flags", a
   }
 });
 
+test("ledger control requires the explicit SQL acknowledgement for every fenced write", async () => {
+  const claim = { operation, owner, generation: "1" };
+  for (const result of [null, undefined, { private: "payload canary" }]) {
+    const calls: unknown[][] = [];
+    const ledger = makeLedger({
+      query: async (sql, values) => {
+        assert.match(sql, /berth_ledger[.]control/);
+        calls.push(values ?? []);
+        return { rows: [{ result }] };
+      },
+    });
+    for (const write of [
+      () => ledger.end(claim, attempt, "succeeded"),
+      () => ledger.finish(claim, "succeeded"),
+      () => ledger.renew(claim),
+      () => ledger.release(claim),
+    ]) {
+      if (result === null) await write();
+      else await assert.rejects(write, rejected);
+    }
+    assert.deepEqual(calls, [
+      [operation, owner, "1", "end", attempt, "succeeded"],
+      [operation, owner, "1", "finish", null, "succeeded"],
+      [operation, owner, "1", "renew", null, null],
+      [operation, owner, "1", "release", null, null],
+    ]);
+  }
+});
+
 test("ledger does not retry unknown SQL outcomes or expose provider error details", async () => {
   let calls = 0;
   const ledger = makeLedger({

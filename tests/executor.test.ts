@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Client } from "pg";
-import { boundedObjectSdk } from "../src/providers/oci/client.ts";
+import { boundedObjectSdk, bucketClient } from "../src/providers/oci/client.ts";
 import { nextPhase, runExecutor, timing } from "../src/trial/executor.ts";
+import { bucketLifecycle } from "../src/trial/executor-resources.ts";
 import { executorStore } from "../src/trial/executor-store.ts";
 import { syntheticSdk } from "../src/trial/executor-synthetic.ts";
 
@@ -51,6 +52,128 @@ test("executor SQL differentiates named refusal and absent reports from malforme
   }
   assert.equal(await store([{ result: null }]).report(operation), null);
   await assert.rejects(store([]).report(operation), unavailable);
+});
+
+test("executor checkpoint reads require a closed Alchemy state and exact bucket identity", async () => {
+  const claim = { operation, owner, generation: "1" };
+  const marker = "00000000-0000-4000-8000-000000000003";
+  const attr = {
+    id: "ocid1.bucket.oc1..fixture",
+    etag: "opaque-etag",
+    operation,
+    marker,
+  };
+  const state = {
+    resourceType: "Berth.OCI.Bucket",
+    fqn: "bucket",
+    logicalId: "bucket",
+    instanceId: "fixture",
+    providerVersion: 1,
+    status: "created",
+    downstream: [],
+    bindings: [],
+    props: { operation },
+    attr,
+  };
+  const read = async (result: unknown) => {
+    const store = executorStore({
+      query: async (sql, values) => {
+        assert.match(sql, /berth_executor[.]access/);
+        assert.deepEqual(values, [operation, owner, "1", "get-state", "null"]);
+        return { rows: [{ result }] };
+      },
+    });
+    return store.bucketState(claim, marker);
+  };
+  const old = { props: { operation }, bindings: [], attr };
+  assert.equal(await read(null), null);
+  assert.deepEqual(
+    (await read({ ...state, status: "deleting", attr: null }))?.attr,
+    undefined,
+  );
+  assert.deepEqual(
+    (await read({ ...state, status: "creating", attr: null }))?.attr,
+    undefined,
+  );
+  assert.deepEqual(await read(state), { ...state, namespace: undefined });
+  assert.deepEqual(await read({ ...state, status: "updating", old }), {
+    ...state,
+    namespace: undefined,
+    status: "updating",
+    old,
+  });
+  for (const result of [
+    undefined,
+    "private payload canary",
+    {},
+    { ...state, attr: { ...attr, marker: owner } },
+    { ...state, attr: { ...attr, operation: owner } },
+    { ...state, attr: { ...attr, etag: 123 } },
+    { ...state, attr: { ...attr, extra: "private payload canary" } },
+    { ...state, props: { operation: owner } },
+    { ...state, status: "replaced" },
+    { ...state, status: "updating", old: { ...old, bindings: [{}] } },
+  ]) {
+    await assert.rejects(read(result), unavailable);
+  }
+});
+
+test("Alchemy refuses corrupted checkpoint state before provider work or presence recording", async () => {
+  const claim = { operation, owner, generation: "1" };
+  const intent = {
+    operation,
+    marker: "00000000-0000-4000-8000-000000000003",
+    compartment: "ocid1.compartment.oc1..synthetic",
+    namespace: "berthsynthetic",
+    region: "eu-frankfurt-1",
+    bucket: `berth-${operation.replaceAll("-", "")}`,
+  };
+  const store = executorStore({
+    query: async (_sql, values) => {
+      assert.deepEqual(values, [operation, owner, "1", "get-state", "null"]);
+      return { rows: [{ result: "private payload canary" }] };
+    },
+  });
+  const client = bucketClient(
+    syntheticSdk(intent, async () =>
+      assert.fail("unexpected synthetic request"),
+    ),
+    { dispatch: async () => assert.fail("malformed state reached dispatch") },
+    intent.region,
+  );
+  await assert.rejects(
+    bucketLifecycle(store, claim, intent, client, false, undefined, async () =>
+      assert.fail("malformed state reached presence recording"),
+    ),
+    { _tag: "StateStoreError", message: "Executor state unavailable" },
+  );
+});
+
+test("executor checkpoint writes and the synthetic service reject malformed SQL results", async () => {
+  const claim = { operation, owner, generation: "1" };
+  for (const result of [
+    null,
+    { bucket: true, object: true },
+    { bucket: false, object: true },
+    { bucket: "private payload canary", object: false },
+    { bucket: true, object: false, extra: true },
+  ]) {
+    const store = executorStore({
+      query: async () => ({ rows: [{ result }] }),
+    });
+    if (result === null) await store.access(claim, "delete-state");
+    else await assert.rejects(store.access(claim, "delete-state"), unavailable);
+    if (result?.bucket === true && result.object === true) {
+      assert.deepEqual(await store.synthetic(claim), result);
+      assert.deepEqual(await store.synthetic(claim, result), result);
+      await assert.rejects(
+        store.synthetic(claim, { bucket: true, object: false }),
+        unavailable,
+      );
+    } else {
+      await assert.rejects(store.synthetic(claim), unavailable);
+    }
+  }
 });
 
 test("executor refuses malformed scope before dispatch and releases a valid claim after journal failure", async () => {

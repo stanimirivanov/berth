@@ -57,6 +57,22 @@ const probeKeys = new Set([
   "providerMode",
 ]);
 
+/** An updating resource may retain just the previous props, bindings and attributes. */
+function probePredecessor(value: unknown, depth: number) {
+  if (depth > 4 || !probeRecord(value)) return undefined;
+  if (
+    Object.keys(value).length === 3 &&
+    probeMarker(value.props) &&
+    probeMarker(value.attr) &&
+    Array.isArray(value.bindings) &&
+    value.bindings.length === 0
+  )
+    return { props: value.props, bindings: [], attr: value.attr };
+  const old = probeResource(value, depth);
+  if (!old?.props || !old.attr) return undefined;
+  return { ...old, props: old.props, attr: old.attr };
+}
+
 /** Validate the bounded Alchemy checkpoint before the engine can consume it. */
 function probeResource(value: unknown, depth = 0): ResourceState | undefined {
   if (
@@ -108,14 +124,14 @@ function probeResource(value: unknown, depth = 0): ResourceState | undefined {
   if (status === "creating")
     return { ...base, status, props, ...(attr && { attr }) };
   if (status === "updating") {
-    const old = probeResource(value.old, depth + 1);
-    if (!old?.props || !old.attr) return undefined;
+    const old = probePredecessor(value.old, depth + 1);
+    if (!old) return undefined;
     return {
       ...base,
       status,
       props,
       ...(attr && { attr }),
-      old: { ...old, props: old.props, attr: old.attr },
+      old,
     };
   }
   if ((status === "created" || status === "updated") && attr)
@@ -218,7 +234,15 @@ export function makeFencedState(db: StateDatabase, claim: StateClaim) {
             value === null ? null : JSON.stringify(value),
           ],
         );
-        return result.rows.length === 1 ? result.rows[0]?.result : undefined;
+        const row = result.rows[0];
+        const acknowledged =
+          result.rows.length === 1 &&
+          probeRecord(row) &&
+          Object.keys(row).length === 1 &&
+          Object.hasOwn(row, "result");
+        const data = acknowledged ? row.result : undefined;
+        if (op !== "snapshot" && data !== null) throw Error();
+        return data;
       },
       catch: () =>
         new StateStoreError({

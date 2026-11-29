@@ -1,4 +1,7 @@
-import type { PersistedState } from "alchemy/State/State";
+import type {
+  CreatingResourceState,
+  ResourceState,
+} from "alchemy/State/ResourceState";
 import type { BucketAttributes } from "../providers/oci/bucket.ts";
 import type { ProbeReceipt } from "../providers/oci/trial-object.ts";
 import {
@@ -11,7 +14,10 @@ import {
   ledgerResult,
   type TrialRecord,
 } from "./ledger.ts";
-import type { AllowanceException } from "./preflight.ts";
+import {
+  type AllowanceException,
+  isRetainedAllowanceException,
+} from "./preflight.ts";
 /** Closed durable phase vocabulary; terminal status comes from the ledger, not a local cache. */
 export type Phase = "bucket" | "object" | "observe" | "cleanup";
 /** One fixed operation checkpoint, owned by the same fence as all ledger requests. */
@@ -68,6 +74,139 @@ function isBucket(
   );
 }
 
+const bucketStateKeys = new Set([
+  "resourceType",
+  "namespace",
+  "fqn",
+  "logicalId",
+  "instanceId",
+  "providerVersion",
+  "status",
+  "downstream",
+  "bindings",
+  "props",
+  "attr",
+  "old",
+  "kind",
+  "removalPolicy",
+  "providerMode",
+]);
+
+/** Alchemy checkpoint with the exact persisted identity still typed after validation. */
+type BucketState = ResourceState & { attr?: BucketAttributes | undefined };
+
+/** Fixed SQL checkpoint mutations that acknowledge with JSON null. */
+type CheckpointWrite =
+  | "bucket"
+  | "pending-upload"
+  | "receipt"
+  | "phase"
+  | "failed"
+  | "reason"
+  | "object-removed"
+  | "set-state"
+  | "delete-state";
+
+/** Bucket properties can identify only the current ledger operation. */
+function bucketProps(
+  value: unknown,
+  operation: string,
+): value is { operation: string } {
+  return (
+    isLedgerRecord(value) &&
+    Object.keys(value).length === 1 &&
+    value.operation === operation
+  );
+}
+
+/** Alchemy can retain a full prior resource or just its applied data. */
+function bucketPredecessor(
+  value: unknown,
+  operation: string,
+  marker: string,
+  depth: number,
+) {
+  if (depth > 4 || !isLedgerRecord(value)) return undefined;
+  if (
+    Object.keys(value).length === 3 &&
+    bucketProps(value.props, operation) &&
+    isBucket(value.attr, operation) &&
+    value.attr.marker === marker &&
+    Array.isArray(value.bindings) &&
+    value.bindings.length === 0
+  )
+    return { props: value.props, bindings: [], attr: value.attr };
+  const old = decodeBucketState(value, operation, marker, depth);
+  if (!old?.props || !old.attr) return undefined;
+  return { ...old, props: old.props, attr: old.attr };
+}
+
+/** Decode the fenced bucket before Alchemy or an inventory projection can use it. */
+function decodeBucketState(
+  value: unknown,
+  operation: string,
+  marker: string,
+  depth = 0,
+): BucketState | undefined {
+  if (
+    depth > 4 ||
+    !isLedgerRecord(value) ||
+    Object.keys(value).some((key) => !bucketStateKeys.has(key)) ||
+    value.resourceType !== "Berth.OCI.Bucket" ||
+    value.namespace != null ||
+    value.fqn !== "bucket" ||
+    value.logicalId !== "bucket" ||
+    typeof value.instanceId !== "string" ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(value.instanceId) ||
+    value.providerVersion !== 1 ||
+    !Array.isArray(value.downstream) ||
+    value.downstream.length !== 0 ||
+    !Array.isArray(value.bindings) ||
+    value.bindings.length !== 0 ||
+    (value.props !== undefined && !bucketProps(value.props, operation)) ||
+    (value.attr != null &&
+      (!isBucket(value.attr, operation) || value.attr.marker !== marker)) ||
+    (value.kind !== undefined && value.kind !== "resource") ||
+    (value.removalPolicy !== undefined && value.removalPolicy !== "destroy") ||
+    (value.providerMode !== undefined && value.providerMode !== "live") ||
+    (Object.hasOwn(value, "old") && value.status !== "updating")
+  )
+    return undefined;
+  const { status, props, attr } = value;
+  const base = {
+    resourceType: value.resourceType,
+    namespace: undefined,
+    fqn: value.fqn,
+    logicalId: value.logicalId,
+    instanceId: value.instanceId,
+    providerVersion: value.providerVersion,
+    downstream: [],
+    bindings: [],
+    ...(value.kind && { kind: value.kind }),
+    ...(value.removalPolicy && { removalPolicy: value.removalPolicy }),
+    ...(value.providerMode && { providerMode: value.providerMode }),
+  } satisfies Omit<CreatingResourceState, "status" | "props">;
+  if (status === "deleting") {
+    return {
+      ...base,
+      status,
+      attr: attr ?? undefined,
+      ...(props && { props }),
+    };
+  }
+  if (!props) return undefined;
+  if (status === "creating")
+    return { ...base, status, props, ...(attr && { attr }) };
+  if (status === "updating") {
+    const old = bucketPredecessor(value.old, operation, marker, depth + 1);
+    if (!old) return undefined;
+    return { ...base, status, props, ...(attr && { attr }), old };
+  }
+  if ((status === "created" || status === "updated") && attr)
+    return { ...base, status, props, attr };
+  return undefined;
+}
+
 /** SQL accepts an opaque, nonempty provider revision with at most 256 characters. */
 function validRevision(value: unknown): value is string {
   return (
@@ -93,12 +232,29 @@ function isReceipt(
   );
 }
 
+const feasibilityKeys = new Set([
+  "mode",
+  "policyVersion",
+  "functionsUsage",
+  "unknownAllowanceAccepted",
+  "manualRecoveryReady",
+  "allowanceException",
+  "verdict",
+  "functionsAllowance",
+  "hardSpendingCap",
+  "scenario",
+  "scenarioCapacitySeconds",
+  "scenarioInvocations",
+  "shutdownBy",
+]);
+
 /** Owner-installed reports carry one of two retained Functions qualifications. */
 function isFeasibility(
   value: unknown,
 ): value is NonNullable<ExecutionSnapshot["feasibility"]> {
   return (
     isLedgerRecord(value) &&
+    Object.keys(value).every((key) => feasibilityKeys.has(key)) &&
     (value.mode === "free-functions-one-trial" ||
       value.mode === "free-plan-unknown-v1") &&
     value.verdict === "partial" &&
@@ -115,6 +271,9 @@ function isFeasibility(
       value.unknownAllowanceAccepted === true) &&
     (value.manualRecoveryReady === undefined ||
       value.manualRecoveryReady === true) &&
+    (value.allowanceException === undefined ||
+      (value.mode === "free-plan-unknown-v1" &&
+        isRetainedAllowanceException(value.allowanceException))) &&
     typeof value.shutdownBy === "number" &&
     Number.isFinite(value.shutdownBy)
   );
@@ -308,12 +467,40 @@ export function executorStore(db: LedgerDatabase) {
         claim.owner,
         claim.generation,
       ]),
-    /** Guarded checkpoint commands and closed Alchemy bucket state. */
-    access: async <T = unknown>(
+    /** The SQL checkpoint write must return its explicit acknowledgement. */
+    access: async (
       claim: LedgerClaim,
-      command: string,
+      command: CheckpointWrite,
       value: unknown = null,
-    ) => (await access(claim, command, value)) as T,
+    ) => {
+      if ((await access(claim, command, value)) !== null) throw executorError();
+    },
+    /** SQL null means no resource state under the current immutable fence. */
+    bucketState: async (claim: LedgerClaim, marker: string) => {
+      const result = await access(claim, "get-state");
+      if (result === null) return null;
+      const state = decodeBucketState(result, claim.operation, marker);
+      if (!state) throw executorError();
+      return state;
+    },
+    /** Read or write the proof-only external service through its fixed SQL contract. */
+    synthetic: async (
+      claim: LedgerClaim,
+      value?: { bucket: boolean; object: boolean },
+    ) => {
+      const result = await access(claim, "synthetic", value ?? null);
+      if (
+        !isLedgerRecord(result) ||
+        Object.keys(result).length !== 2 ||
+        typeof result.bucket !== "boolean" ||
+        typeof result.object !== "boolean" ||
+        (result.object && !result.bucket) ||
+        (value !== undefined &&
+          (result.bucket !== value.bucket || result.object !== value.object))
+      )
+        throw executorError();
+      return { bucket: result.bucket, object: result.object };
+    },
     /** Decode the current checkpoint under the same fence as its writes. */
     snapshot: async (claim: LedgerClaim) => {
       const snapshot = decodeSnapshot(
@@ -340,6 +527,3 @@ export function executorStore(db: LedgerDatabase) {
     },
   };
 }
-
-/** Public Alchemy payload accepted only by the closed SQL validator. */
-export type BucketState = PersistedState;

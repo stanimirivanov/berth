@@ -16,7 +16,12 @@ import {
   executorStore,
   type Phase,
 } from "./executor-store.ts";
-import { type LedgerDatabase, makeLedger, type TrialAction } from "./ledger.ts";
+import {
+  isMutationAction,
+  type LedgerDatabase,
+  makeLedger,
+  type TrialAction,
+} from "./ledger.ts";
 import { collectUsage, usageStore } from "./warnings.ts";
 
 /** Fixed cadence/deadlines; one minute work plus five-minute delivery margin fits each slot. */
@@ -164,12 +169,7 @@ export async function runExecutor(
       (a) =>
         a.action === action &&
         a.outcome === "open" &&
-        ![
-          "create_bucket",
-          "put_object",
-          "delete_object",
-          "delete_bucket",
-        ].includes(action),
+        !isMutationAction(action),
     );
     return old?.id ?? (await ledger.begin(claim, randomUUID(), action));
   }

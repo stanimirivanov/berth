@@ -70,6 +70,11 @@ const actions: TrialAction[] = [
   "invoke",
 ];
 
+/** Only the actions that can mutate provider resources require one-send handling. */
+export function isMutationAction(action: TrialAction): boolean {
+  return mutations.has(action);
+}
+
 /** PostgreSQL UUIDs in the JSON document use canonical lowercase text. */
 export function isLedgerId(value: unknown): value is string {
   return typeof value === "string" && uuid.test(value);
@@ -86,7 +91,7 @@ export function isLedgerRecord(
   );
 }
 
-/** A scalar SELECT must return one result column, including any explicit SQL null. */
+/** A scalar SELECT must return one row with its result, including any explicit SQL null. */
 export async function ledgerResult(
   db: LedgerDatabase,
   sql: string,
@@ -257,7 +262,7 @@ function decodeJournal(value: unknown, claim: LedgerClaim) {
     if (
       typeof attempt !== "string" ||
       !action ||
-      mutation !== mutations.has(action) ||
+      mutation !== isMutationAction(action) ||
       (outcome !== "unresolved" &&
         outcome !== "succeeded" &&
         outcome !== "rejected")
@@ -295,18 +300,19 @@ export function makeLedger(db: LedgerDatabase) {
   /** Captured claim fields are passed with every guarded operation. */
   const identity = (c: LedgerClaim) => [c.operation, c.owner, c.generation];
   /** Fixed control commands share the authoritative SQL fence. */
-  const control = (
+  const control = async (
     c: LedgerClaim,
-    op: string,
+    op: "read" | "end" | "finish" | "renew" | "release",
     id: string | null = null,
     outcome: string | null = null,
-  ) =>
-    call("SELECT berth_ledger.control($1,$2,$3,$4,$5,$6) AS result", [
-      ...identity(c),
-      op,
-      id,
-      outcome,
-    ]);
+  ) => {
+    const result = await call(
+      "SELECT berth_ledger.control($1,$2,$3,$4,$5,$6) AS result",
+      [...identity(c), op, id, outcome],
+    );
+    if (op !== "read" && result !== null) throw ledgerError();
+    return result;
+  };
   return {
     /** Idempotent matching intent creation; a different active trial is rejected. */
     start: async (i: TrialIntent) => {

@@ -221,10 +221,8 @@ test("SQL checkpoint vocabulary rejects null status and non-string revisions", (
     });
     const opened = await store.open(trial.operation, randomUUID(), delivery(2));
     if (opened.kind !== "claimed") throw Error();
-    const state = await store.access<Record<string, unknown>>(
-      opened.claim,
-      "get-state",
-    );
+    const state = await store.bucketState(opened.claim, trial.marker);
+    assert.ok(state);
     await assert.rejects(
       store.access(opened.claim, "set-state", { ...state, status: null }),
     );
@@ -360,7 +358,7 @@ test("hosted synthetic service shares real ledger and Alchemy while persisting n
               bucket: snapshot.trial.bucket,
               marker: snapshot.trial.marker,
             },
-            (value) => store.access(claim, "synthetic", value ?? null),
+            (value) => store.synthetic(claim, value),
           ),
       });
     assert.deepEqual(await run(1), { phase: "object" });
