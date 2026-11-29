@@ -891,7 +891,6 @@ test("observed monthly expiry and collection overdue survive clock rollback and 
   await expect(outbound).not.toContainText("threshold reached");
   expect(requestsSent).toEqual(Array(2).fill("GET /api/inventory/oci-storage"));
 
-  const newObservation = "2026-11-28T14:12:06.000Z";
   saved = {
     ...pending,
     gap: "oci-unavailable",
@@ -902,8 +901,8 @@ test("observed monthly expiry and collection overdue survive clock rollback and 
         gap: null,
         reading: {
           ...pending.monthly.requests.reading,
-          observedAt: newObservation,
           expiresAt: "2026-11-28T14:12:11.000Z",
+          used: 42_000,
         },
       },
       outbound: { ...pending.monthly.outbound, gap: "oci-unavailable" },
@@ -912,6 +911,7 @@ test("observed monthly expiry and collection overdue survive clock rollback and 
   await refreshAllowances(page).click();
   await expect(collectionStatus(page)).toHaveCount(0);
   await expect(requests.getByRole("status")).toContainText("Current");
+  await expect(requests).toContainText("8,000 requests");
   await expect(outbound.getByRole("status")).toContainText("Stale");
 });
 
@@ -945,12 +945,30 @@ test("pending monthly evidence dates each last settled gap separately from the p
           expiresAt: "2026-11-28T14:10:00.000Z",
         },
       },
-      outbound: { gap: "outbound-scope-unverified", reading: null },
+      outbound: {
+        gap: "outbound-scope-unverified",
+        reading: {
+          sku: "B88327",
+          used: 9_500_000,
+          source: "OCI Usage API",
+          coverage: "complete",
+          periodStart: "2026-10-01T00:00:00.000Z",
+          periodEnd: "2026-11-01T00:00:00.000Z",
+          observedAt: "2026-10-31T23:55:00.000Z",
+          respondedAt: "2026-10-31T23:55:00.000Z",
+          reportedThrough: "2026-10-31T23:55:00.000Z",
+          accountingCutoff: "2026-10-31T23:55:00.000Z",
+          expiresAt: "2026-11-01T00:00:00.000Z",
+        },
+      },
     },
   };
   let saved: unknown = fixture;
+  let unavailable = false;
   await page.route("**/api/inventory/oci-storage", (route) =>
-    route.fulfill({ json: saved }),
+    unavailable
+      ? route.fulfill({ status: 503 })
+      : route.fulfill({ json: saved }),
   );
   await openInfrastructure(page);
   await connect(page);
@@ -980,6 +998,26 @@ test("pending monthly evidence dates each last settled gap separately from the p
     "multiple outbound pricing zones",
   );
 
+  unavailable = true;
+  await refreshAllowances(page).click();
+  await expect(storagePanel(page).getByRole("status")).toContainText(
+    "Saved OCI storage evidence could not be read.",
+  );
+  await expect(requests.getByRole("status")).toContainText("expired");
+  await expect(outbound.getByRole("status")).toContainText(
+    "Previous billing period.",
+  );
+  await expect(collectionStatus(page)).toContainText("Collection pending.");
+  await expect(requests).toContainText(
+    "Last settled result OCI could not provide a monthly usage reading.",
+  );
+  await expect(
+    page.getByText("Saved OCI monthly evidence could not be read.", {
+      exact: true,
+    }),
+  ).toHaveCount(1);
+
+  unavailable = false;
   saved = {
     ...fixture,
     provenance: {

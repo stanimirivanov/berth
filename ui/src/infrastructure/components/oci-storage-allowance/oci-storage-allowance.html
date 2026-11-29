@@ -70,6 +70,9 @@
     }
   </section>
 
+  @if (unavailable() && !loading()) {
+    <p role="status">Saved OCI monthly evidence could not be read.</p>
+  }
   @for (meter of monthly(); track meter.meter) {
     <section class="oci-monthly-panel" [attr.aria-labelledby]="'oci-' + meter.meter + '-title'" [attr.aria-describedby]="collectionMessage() ? 'oci-collection-status' : null">
       <h3 [id]="'oci-' + meter.meter + '-title'">{{ meter.title }}</h3>
@@ -86,7 +89,7 @@
           @if (meter.reason; as reason) { {{ reason }} }
         }
       </p>
-      @if (meter.reading && pending()) {
+      @if (meter.previousObservation) {
         <h4>Previous observation</h4>
       }
       @if (meter.reading || meter.meter === "outbound") {
@@ -145,9 +148,9 @@
           <p class="oci-storage-warning"><strong>{{ warning }}</strong></p>
         }
       }
-      @if (meter.lastSettledReason; as result) {
-        <p><strong>Last settled result</strong> {{ result }}</p>
-        <p>Last settled collection slot <time [attr.datetime]="meter.lastSettledAt">{{ meter.lastSettledAt | date: "medium" : "UTC" }} UTC</time></p>
+      @if (meter.lastSettled; as result) {
+        <p><strong>Last settled result</strong> {{ result.message }}</p>
+        <p>Last settled collection slot <time [attr.datetime]="result.attemptedAt">{{ result.attemptedAt | date: "medium" : "UTC" }} UTC</time></p>
       }
     </section>
   }

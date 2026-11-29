@@ -391,19 +391,40 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
     );
     const update = fixtureSlot(6);
     assert.equal(await repository.claim(update), true);
+    const reported = {
+      ...monthly.requests.reading,
+      used: 100,
+      observedAt: update,
+      respondedAt: update,
+      reportedThrough: update,
+      accountingCutoff: null,
+      coverage: "partial",
+      expiresAt: new Date(
+        Math.min(Date.parse(update) + 7_200_000, Date.parse(periodEnd)),
+      ).toISOString(),
+    } as const;
     // Call the SQL boundary directly so independent validation still runs on untyped input.
     const invalidRequests = [
       {
-        gap: null,
-        reading: { ...monthly.requests.reading, sku: "B88327" },
+        requests: {
+          gap: "accounting-cutoff-unverified",
+          reading: { ...reported, sku: "B88327" },
+        },
+        message: "Invalid monthly OCI reading",
       },
-      { gap: "oci-unavailable", reading: monthly.requests.reading },
       {
-        gap: "accounting-cutoff-unverified",
-        reading: { ...monthly.requests.reading, coverage: "partial" },
+        requests: { gap: "oci-unavailable", reading: reported },
+        message: "Invalid monthly OCI outcome",
+      },
+      {
+        requests: {
+          gap: "accounting-cutoff-unverified",
+          reading: { ...reported, accountingCutoff: update },
+        },
+        message: "Invalid monthly OCI reading",
       },
     ];
-    for (const requests of invalidRequests) {
+    for (const { requests, message } of invalidRequests) {
       await assert.rejects(
         restricted.query(
           "SELECT berth_oci_allowances.finish_storage($1,$2,$3,$4)",
@@ -414,23 +435,12 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
             { storage: null, monthly: { ...monthly, requests } },
           ],
         ),
-        /Invalid monthly OCI (reading|outcome)/,
+        { message },
       );
     }
     const previous = await repository.read();
     assert.ok(previous.provenance?.pending);
     assert.deepEqual(previous.monthly, monthly);
-    const reported = {
-      ...monthly.requests.reading,
-      used: 100,
-      observedAt: update,
-      respondedAt: update,
-      accountingCutoff: null,
-      coverage: "partial",
-      expiresAt: new Date(
-        Math.min(Date.parse(update) + 7_200_000, Date.parse(periodEnd)),
-      ).toISOString(),
-    } as const;
     const reportedOutbound = {
       ...reported,
       sku: "B88327",

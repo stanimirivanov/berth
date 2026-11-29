@@ -47,8 +47,6 @@ function monthlyReasonMessage(
   reason: MonthlyMeterView["reason"],
 ) {
   switch (reason) {
-    case "saved-read-unavailable":
-      return "Saved OCI monthly evidence could not be read.";
     case "previous-period":
       return "Previous billing period.";
     case "awaiting-observation":
@@ -197,21 +195,24 @@ export class OciStorageAllowance {
     monthlyMeters.map((display) => {
       const {
         reading,
+        previousObservation,
         status,
         reason,
+        lastSettledGap,
         applicableAllowance,
         remaining,
         warning,
       } = this.monthlyReadings()[display.meter];
-      const lastSettledAt = this.pending() ? this.lastSettledAt() : null;
-      const gap = this.snapshot()?.monthly?.[display.meter].gap ?? null;
       return {
         ...display,
-        lastSettledAt,
-        lastSettledReason: lastSettledAt
-          ? monthlyReasonMessage(display.meter, gap)
+        lastSettled: lastSettledGap
+          ? {
+              attemptedAt: lastSettledGap.attemptedAt,
+              message: monthlyReasonMessage(display.meter, lastSettledGap.gap),
+            }
           : null,
         reading,
+        previousObservation,
         status,
         reason: monthlyReasonMessage(display.meter, reason),
         zone:

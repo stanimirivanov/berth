@@ -8,12 +8,13 @@ import {
 } from "@ngrx/signals";
 import type {
   MonthlyMeter,
+  MonthlyReading,
   StorageSnapshot,
 } from "../../contracts/oci-storage";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import {
   type CollectionView,
-  monthlyEligibilityAt,
+  monthlyDeadlines,
   monthlyMeterView,
 } from "./oci-allowance-model";
 import { readOciStorage } from "./oci-storage-data-access";
@@ -36,6 +37,9 @@ const initial: State = {
   _observedThrough: { storage: 0, requests: 0, outbound: 0 },
   _claimOverdue: false,
 };
+
+/** Both storage and monthly readings use the same clock tracking. */
+type SavedReading = StorageSnapshot["reading"] | MonthlyReading | undefined;
 
 /** A clock rollback cannot undo deadlines observed for an unchanged reading or claim. */
 function observeClock(
@@ -79,16 +83,22 @@ function observeClock(
   };
 }
 
-/** Restart freshness tracking when the saved observation changes. */
+/**
+ * Keep freshness deadlines tied to an unchanged reading. Timer updates reuse
+ * the same object, while the decoder gives refreshed readings a fixed field order.
+ */
 function readingClock(
-  previous: { observedAt: string } | null | undefined,
-  reading: { observedAt: string } | null | undefined,
+  previous: SavedReading,
+  reading: SavedReading,
   observedThrough: number,
   now: number,
 ): number {
-  return reading && reading.observedAt === previous?.observedAt
-    ? Math.max(observedThrough, now)
-    : now;
+  const unchanged =
+    reading != null &&
+    (reading === previous ||
+      (previous != null &&
+        JSON.stringify(reading) === JSON.stringify(previous)));
+  return unchanged ? Math.max(observedThrough, now) : now;
 }
 
 /** Let Infrastructure read storage without changing the inventory list or hosting usage. */
@@ -125,11 +135,13 @@ export const OciStorageStore = signalStore(
       expired: computed(() => _observedThrough().storage >= expiry()),
       collection,
       monthly: computed(() => {
-        const evidence = snapshot()?.monthly;
+        const saved = snapshot();
+        const evidence = saved?.monthly;
         const context = {
           now: _clock(),
           unavailable: unavailable(),
           collection: collection(),
+          lastSettledAttemptAt: saved?.provenance?.lastSettledAttemptAt ?? null,
         };
         return {
           requests: monthlyMeterView("requests", evidence?.requests, {
@@ -154,10 +166,10 @@ export const OciStorageStore = signalStore(
           if (!reading) {
             continue;
           }
-          const expiresAt = Date.parse(reading.expiresAt);
-          const periodEnd = Date.parse(reading.periodEnd);
+          const { eligibleAt, expiresAt, periodEnd } =
+            monthlyDeadlines(reading);
           if (observed[meter] < expiresAt) {
-            deadlines.push(expiresAt, monthlyEligibilityAt(reading));
+            deadlines.push(expiresAt, eligibleAt);
           }
           if (observed[meter] < periodEnd) {
             deadlines.push(periodEnd);
