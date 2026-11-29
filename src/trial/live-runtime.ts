@@ -152,7 +152,7 @@ export async function executeLive(
     // second deterministic subdelivery safely resumes upload within the same deadline.
     if (
       ["object", "duplicate"].includes(first.phase) &&
-      (await store.report(e.operation)).phase === "object"
+      (await store.report(e.operation))?.phase === "object"
     )
       return await step(1);
     return first;
@@ -201,6 +201,7 @@ async function withLiveDatabase<T>(
       snapshot = await store.report(e.operation),
       trial = snapshot?.trial;
     if (
+      !snapshot ||
       !trial ||
       trial.operation !== e.operation ||
       trial.compartment !== e.compartment ||

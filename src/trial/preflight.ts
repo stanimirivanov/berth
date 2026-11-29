@@ -252,7 +252,130 @@ function validFunctionsPolicy(
   );
 }
 
-/** A waiver is explicit and narrow; unknown data never passes through the strict validator as fake quota. */
+/** A retained allowance snapshot has the same units and bounded meter values as admission. */
+const allowanceMeterRules = {
+  neonSharedTransfer: {
+    minimum: 1048576,
+    cap: 5000000000,
+    units: { bytes: 1 },
+  },
+  ociObjectRequests: {
+    minimum: 200,
+    cap: 50000,
+    units: { requests: 1, "10K Requests": 10000 },
+  },
+  ociOutboundTransfer: {
+    minimum: 1048576,
+    cap: 10000000000000,
+    units: { bytes: 1, GB: 1000000000, "GB Months": 0 },
+  },
+  ociMonitoringIngestion: {
+    minimum: 1,
+    cap: 500000000,
+    units: { datapoints: 1, "Million Datapoints": 1000000 },
+  },
+  ociMonitoringRetrieval: {
+    minimum: 100,
+    cap: 1000000000,
+    units: { datapoints: 1, "Million Datapoints": 1000000 },
+  },
+} satisfies Record<
+  keyof AllowanceException["meters"],
+  { minimum: number; cap: number; units: Record<string, number> }
+>;
+
+/** Evidence properties are read only from JSON objects. */
+function evidenceRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+/** Check the persisted meter contract without reevaluating observation age. */
+function validAllowanceMeter(
+  value: unknown,
+  {
+    minimum,
+    cap,
+    units,
+  }: { minimum: number; cap: number; units: Record<string, number> },
+) {
+  if (
+    !evidenceRecord(value) ||
+    typeof value.required !== "number" ||
+    !Number.isSafeInteger(value.required) ||
+    value.required < minimum ||
+    value.required > cap ||
+    value.knownInsufficient !== false ||
+    !evidenceReference(value.sourceRef) ||
+    !evidenceReference(value.periodRef) ||
+    !Number.isSafeInteger(value.checkedAt)
+  )
+    return false;
+  if (value.observed === "not-exposed")
+    return (
+      value.unit === "not-exposed" &&
+      value.remaining === "unknown" &&
+      value.coverage === "unavailable"
+    );
+  if (
+    typeof value.observed !== "number" ||
+    !Number.isFinite(value.observed) ||
+    value.observed < 0 ||
+    value.observed > Number.MAX_SAFE_INTEGER ||
+    typeof value.unit !== "string" ||
+    !Object.hasOwn(units, value.unit)
+  )
+    return false;
+  const factor = units[value.unit];
+  if (factor === undefined) return false;
+  const consumed =
+    factor > 0 ? normalizedConsumption(value.observed, factor, cap) : 0;
+  if (factor > 0 && consumed + value.required > cap) return false;
+  if (value.remaining === "unknown") return value.coverage === "partial";
+  return (
+    factor > 0 &&
+    value.coverage === "complete" &&
+    evidenceReference(value.normalizationRef) &&
+    typeof value.remaining === "number" &&
+    Number.isSafeInteger(value.remaining) &&
+    value.remaining >= value.required &&
+    value.remaining <= cap - consumed
+  );
+}
+
+/** Retained owner evidence must be safe to project even when its timestamps have aged. */
+export function isRetainedAllowanceException(
+  value: unknown,
+): value is AllowanceException {
+  if (
+    !evidenceRecord(value) ||
+    value.version !== "issue76-once-v1" ||
+    value.issue !== 76 ||
+    !evidenceReference(value.approvalRef) ||
+    value.unknownActivityAccepted !== true ||
+    value.quotaFailureAccepted !== true
+  )
+    return false;
+  const { ociFree, meters } = value;
+  const rules = Object.entries(allowanceMeterRules);
+  return (
+    evidenceRecord(ociFree) &&
+    ociFree.status === "free-tier" &&
+    (ociFree.source === "owner-console" || ociFree.source === "provider-api") &&
+    Number.isSafeInteger(ociFree.checkedAt) &&
+    Number.isSafeInteger(ociFree.billingReviewedAt) &&
+    evidenceReference(ociFree.evidence) &&
+    evidenceReference(ociFree.billingEvidence) &&
+    evidenceRecord(meters) &&
+    Object.keys(meters).length === rules.length &&
+    rules.every(([key, rule]) => validAllowanceMeter(meters[key], rule))
+  );
+}
+
+/** A waiver is explicit and narrow. Only admission evaluates freshness against the trial window. */
 function validBoundedAllowance(
   c: TrialConfiguration,
   e: Partial<Headroom>,
@@ -260,111 +383,26 @@ function validBoundedAllowance(
   p?: PreparedTrial,
 ) {
   const x = e.allowanceException;
-  const fresh = (v: unknown) =>
-    typeof v === "number" &&
-    Number.isSafeInteger(v) &&
-    v <= now &&
-    v + 86400000 >= (p?.startedAt ?? Infinity) + 1800000;
-  if (
-    !x ||
-    e.functionsMode !== "free-plan-unknown-v1" ||
-    e.accountType !== "always-free" ||
-    c.monitoringLimit !== 20 ||
-    !Number.isSafeInteger(e.checkedAt) ||
-    !Number.isSafeInteger(e.storageBytes) ||
-    (e.storageBytes ?? 0) < 10485760 ||
-    ["objectRequests", "transferBytes", "monitoringRequests"].some(
+  const fresh = (value: number) =>
+    value <= now && value + 86400000 >= (p?.startedAt ?? Infinity) + 1800000;
+  return (
+    e.functionsMode === "free-plan-unknown-v1" &&
+    e.accountType === "always-free" &&
+    c.monitoringLimit === 20 &&
+    Number.isSafeInteger(e.checkedAt) &&
+    Number.isSafeInteger(e.storageBytes) &&
+    (e.storageBytes ?? 0) >= 10485760 &&
+    !["objectRequests", "transferBytes", "monitoringRequests"].some(
       (k) => k in e,
-    ) ||
-    !validFunctionsPolicy(c, e, now, p, true) ||
-    x.version !== "issue76-once-v1" ||
-    x.issue !== 76 ||
-    !evidenceReference(x.approvalRef) ||
-    x.unknownActivityAccepted !== true ||
-    x.quotaFailureAccepted !== true ||
-    x.ociFree?.status !== "free-tier" ||
-    !["owner-console", "provider-api"].includes(x.ociFree.source) ||
-    !fresh(x.ociFree.checkedAt) ||
-    !fresh(x.ociFree.billingReviewedAt) ||
-    !evidenceReference(x.ociFree.evidence) ||
-    !evidenceReference(x.ociFree.billingEvidence)
-  )
-    return false;
-  const floors = {
-    neonSharedTransfer:
-      e.functionsPolicy?.allowances.requiredSharedTransferBytes ?? Infinity,
-    ociObjectRequests: 200,
-    ociOutboundTransfer: 1048576,
-    ociMonitoringIngestion: 1,
-    ociMonitoringRetrieval: 100,
-  };
-  if (
-    !x.meters ||
-    Object.keys(x.meters).sort().join(",") !==
-      Object.keys(floors).sort().join(",")
-  )
-    return false;
-  return Object.entries(floors).every(([key, minimum]) => {
-    const m = x.meters[key as keyof typeof floors];
-    const units: Record<string, Record<string, number>> = {
-      neonSharedTransfer: { bytes: 1 },
-      ociObjectRequests: { requests: 1, "10K Requests": 10000 },
-      ociOutboundTransfer: { bytes: 1, GB: 1000000000, "GB Months": 0 },
-      ociMonitoringIngestion: { datapoints: 1, "Million Datapoints": 1000000 },
-      ociMonitoringRetrieval: { datapoints: 1, "Million Datapoints": 1000000 },
-    };
-    const caps: Record<string, number> = {
-      neonSharedTransfer: 5000000000,
-      ociObjectRequests: 50000,
-      ociOutboundTransfer: 10000000000000,
-      ociMonitoringIngestion: 500000000,
-      ociMonitoringRetrieval: 1000000000,
-    };
-    if (
-      !m ||
-      !Number.isSafeInteger(m.required) ||
-      m.required < minimum ||
-      m.required > (caps[key] ?? 0) ||
-      m.knownInsufficient !== false ||
-      !evidenceReference(m.sourceRef) ||
-      !evidenceReference(m.periodRef) ||
-      !fresh(m.checkedAt)
-    )
-      return false;
-    if (m.observed === "not-exposed")
-      return (
-        m.unit === "not-exposed" &&
-        m.remaining === "unknown" &&
-        m.coverage === "unavailable"
-      );
-    const meterUnits = units[key];
-    if (
-      typeof m.observed !== "number" ||
-      !Number.isFinite(m.observed) ||
-      m.observed < 0 ||
-      m.observed > Number.MAX_SAFE_INTEGER ||
-      typeof m.unit !== "string" ||
-      !meterUnits ||
-      !Object.hasOwn(meterUnits, m.unit)
-    )
-      return false;
-    const factor = meterUnits[m.unit];
-    if (factor === undefined) return false;
-    const consumed =
-      factor > 0
-        ? normalizedConsumption(m.observed, factor, caps[key] ?? 0)
-        : 0;
-    if (factor > 0 && consumed + m.required > (caps[key] ?? 0)) return false;
-    if (m.remaining === "unknown") return m.coverage === "partial";
-    return (
-      factor > 0 &&
-      m.coverage === "complete" &&
-      evidenceReference(m.normalizationRef) &&
-      Number.isSafeInteger(m.remaining) &&
-      m.remaining >= m.required &&
-      m.remaining <= (caps[key] ?? 0) - consumed
-    );
-  });
+    ) &&
+    validFunctionsPolicy(c, e, now, p, true) &&
+    isRetainedAllowanceException(x) &&
+    fresh(x.ociFree.checkedAt) &&
+    fresh(x.ociFree.billingReviewedAt) &&
+    Object.values(x.meters).every((meter) => fresh(meter.checkedAt)) &&
+    x.meters.neonSharedTransfer.required >=
+      (e.functionsPolicy?.allowances.requiredSharedTransferBytes ?? Infinity)
+  );
 }
 
 /** Match SQL numeric/ceil exactly; binary float rounding must not change a quota boundary. */

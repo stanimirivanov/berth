@@ -1,11 +1,6 @@
 import { apply, Plan, Stack, Stage } from "alchemy";
 import type { StackSpec } from "alchemy/Stack";
-import {
-  type PersistedState,
-  State,
-  type StateService,
-  StateStoreError,
-} from "alchemy/State/State";
+import { State, type StateService, StateStoreError } from "alchemy/State/State";
 import * as Effect from "effect/Effect";
 import {
   type BucketAttributes,
@@ -28,9 +23,9 @@ export async function bucketLifecycle(
   presence?: (bucket: BucketAttributes) => Promise<void>,
 ) {
   /** No reacquisition or cached state: every persistent operation crosses the SQL fence. */
-  const call = <T>(command: string, value: unknown = null) =>
+  const call = <T>(work: () => Promise<T>) =>
     Effect.tryPromise({
-      try: () => store.access<T>(claim, command, value),
+      try: work,
       catch: () =>
         new StateStoreError({ message: "Executor state unavailable" }),
     });
@@ -51,7 +46,7 @@ export async function bucketLifecycle(
     )
       throw Error("State target rejected");
   };
-  const get = () => call<PersistedState | null>("get-state");
+  const get = () => call(() => store.bucketState(claim, intent.marker));
   const state: StateService = {
     id: "berth-executor-fenced",
     getVersion: () => Effect.succeed(1),
@@ -70,15 +65,21 @@ export async function bucketLifecycle(
     },
     set: (r) => {
       target(r);
-      return call("set-state", r.value).pipe(Effect.as(r.value));
+      return call(() => store.access(claim, "set-state", r.value)).pipe(
+        Effect.as(r.value),
+      );
     },
     delete: (r) => {
       target(r);
-      return call("delete-state").pipe(Effect.asVoid);
+      return call(() => store.access(claim, "delete-state")).pipe(
+        Effect.asVoid,
+      );
     },
     deleteStack: (r) => {
       target(r);
-      return call("delete-state").pipe(Effect.asVoid);
+      return call(() => store.access(claim, "delete-state")).pipe(
+        Effect.asVoid,
+      );
     },
     list: (r) => {
       target(r);
@@ -111,9 +112,9 @@ export async function bucketLifecycle(
   );
   await Effect.runPromise(program);
   if (!destroy) {
-    const row = await store.access<PersistedState>(claim, "get-state");
-    if (!row || !("attr" in row)) throw Error("Missing bucket identity");
-    const attributes = row.attr as BucketAttributes;
+    const row = await store.bucketState(claim, intent.marker);
+    const attributes = row?.attr;
+    if (!attributes) throw Error("Missing bucket identity");
     await presence?.(attributes);
     await store.access(claim, "bucket", attributes);
   }

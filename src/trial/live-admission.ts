@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { makeTrialApi } from "./api.ts";
 import { executorStore } from "./executor-store.ts";
-import { type LedgerDatabase, makeLedger } from "./ledger.ts";
+import {
+  isLedgerRecord,
+  type LedgerDatabase,
+  ledgerResult,
+  makeLedger,
+} from "./ledger.ts";
 import type { liveEnvironment } from "./live-environment.ts";
 import { preflight } from "./preflight.ts";
 
@@ -24,18 +29,42 @@ export async function admissionStatus(
   db: LedgerDatabase,
   e: ReturnType<typeof liveEnvironment>,
 ) {
-  return (
-    await db.query("SELECT berth_executor.admission_status($1,$2) AS result", [
-      e.operation,
-      JSON.stringify(admissionBinding(e)),
-    ])
-  ).rows[0]?.result as {
-    admitted: boolean;
-    authorizationVersion?: number;
-    evidenceBound?: boolean;
-    verifiedAt: number | null;
-    evidence: unknown;
-  };
+  try {
+    const result = await ledgerResult(
+      db,
+      "SELECT berth_executor.admission_status($1,$2) AS result",
+      [e.operation, JSON.stringify(admissionBinding(e))],
+    );
+    if (!isLedgerRecord(result)) throw Error();
+    const {
+      admitted,
+      authorizationVersion,
+      evidenceBound,
+      verifiedAt,
+      evidence,
+    } = result;
+    if (
+      typeof admitted !== "boolean" ||
+      (verifiedAt !== null &&
+        (typeof verifiedAt !== "number" || !Number.isFinite(verifiedAt))) ||
+      (authorizationVersion !== undefined &&
+        (typeof authorizationVersion !== "number" ||
+          !Number.isSafeInteger(authorizationVersion))) ||
+      (evidenceBound !== undefined && typeof evidenceBound !== "boolean") ||
+      !Object.hasOwn(result, "evidence") ||
+      evidence === undefined
+    )
+      throw Error();
+    return {
+      admitted,
+      verifiedAt,
+      evidence,
+      ...(authorizationVersion !== undefined && { authorizationVersion }),
+      ...(evidenceBound !== undefined && { evidenceBound }),
+    };
+  } catch {
+    throw Error("Admission state unavailable; reconcile without retry");
+  }
 }
 
 /** Each admitted HTTP call spends a Neon reservation; provider-side rejected invocations remain outside this app cap. */
@@ -66,8 +95,8 @@ export async function verifyAdmission(
     if (
       status.admitted ||
       (status.verifiedAt !== null &&
-        Date.now() >= Number(status.verifiedAt) &&
-        Date.now() - Number(status.verifiedAt) < 300000)
+        Date.now() >= status.verifiedAt &&
+        Date.now() - status.verifiedAt < 300000)
     )
       return true;
     if (Date.now() >= e.startedAt + 300000) return false;
@@ -144,7 +173,7 @@ export function liveAdmissionApi(
         return null;
       if (evidence?.functionsMode === "free-functions-one-trial") {
         const qualification = (await executorStore(db).report(e.operation))
-          .feasibility;
+          ?.feasibility;
         if (
           qualification?.mode !== "free-functions-one-trial" ||
           qualification.verdict !== "partial" ||
@@ -178,7 +207,10 @@ export function liveAdmissionApi(
           e.operation,
           JSON.stringify(admissionBinding(e)),
         ]);
-        return (await executorStore(db).report(e.operation)).trial;
+        const snapshot = await executorStore(db).report(e.operation);
+        if (!snapshot)
+          throw Error("Executor state unavailable; reconcile without retry");
+        return snapshot.trial;
       },
     },
     admitCleanup: async (operation) => {

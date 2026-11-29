@@ -52,6 +52,236 @@ export interface Reservation {
   fresh: boolean;
 }
 
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const mutations = new Set([
+  "create_bucket",
+  "put_object",
+  "delete_object",
+  "delete_bucket",
+]);
+const actions: TrialAction[] = [
+  "create_bucket",
+  "put_object",
+  "delete_object",
+  "delete_bucket",
+  "inspect",
+  "inspect_cleanup",
+  "monitor",
+  "invoke",
+];
+
+/** Only the actions that can mutate provider resources require one-send handling. */
+export function isMutationAction(action: TrialAction): boolean {
+  return mutations.has(action);
+}
+
+/** PostgreSQL UUIDs in the JSON document use canonical lowercase text. */
+export function isLedgerId(value: unknown): value is string {
+  return typeof value === "string" && uuid.test(value);
+}
+
+/** A PostgreSQL JSON object is a plain record. */
+export function isLedgerRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+/** A scalar SELECT must return one row with its result, including any explicit SQL null. */
+export async function ledgerResult(
+  db: LedgerDatabase,
+  sql: string,
+  values: unknown[],
+) {
+  const { rows } = await db.query(sql, values);
+  const row = rows[0];
+  if (
+    rows.length !== 1 ||
+    !row ||
+    !Object.hasOwn(row, "result") ||
+    row.result === undefined
+  )
+    throw Error("Ledger result unavailable");
+  return row.result;
+}
+
+/** Decode only a claim that identifies the requested operation and owner. */
+export function decodeLedgerClaim(
+  value: unknown,
+  operation: string,
+  owner: string,
+): LedgerClaim | undefined {
+  if (
+    !isLedgerRecord(value) ||
+    typeof value.operation !== "string" ||
+    !uuid.test(value.operation) ||
+    typeof value.owner !== "string" ||
+    !uuid.test(value.owner) ||
+    value.operation !== operation.toLowerCase() ||
+    value.owner !== owner.toLowerCase() ||
+    typeof value.generation !== "string" ||
+    !/^[1-9][0-9]{0,18}$/.test(value.generation) ||
+    BigInt(value.generation) > 9223372036854775807n
+  )
+    return undefined;
+  return Object.freeze({
+    operation: value.operation,
+    owner: value.owner,
+    generation: value.generation,
+  });
+}
+
+/** Project the retained trial identity and window without trusting a cast. */
+export function decodeTrialRecord(
+  value: unknown,
+  operation: string,
+): TrialRecord | undefined {
+  if (!isLedgerRecord(value)) return undefined;
+  const {
+    operation: id,
+    compartment,
+    region,
+    namespace,
+    digest,
+    outcome,
+    marker,
+    bucket,
+    object_name,
+    started_at,
+    expires_at,
+  } = value;
+  if (
+    typeof id !== "string" ||
+    !uuid.test(id) ||
+    id !== operation.toLowerCase() ||
+    typeof compartment !== "string" ||
+    !/^ocid1\.compartment\.oc1\.\.[A-Za-z0-9]{1,128}$/.test(compartment) ||
+    typeof region !== "string" ||
+    !/^[a-z]{2}-[a-z]+-[1-9]$/.test(region) ||
+    typeof namespace !== "string" ||
+    !/^[A-Za-z0-9_-]{1,64}$/.test(namespace) ||
+    typeof digest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(digest) ||
+    (outcome !== "active" &&
+      outcome !== "needs-reconciliation" &&
+      outcome !== "succeeded" &&
+      outcome !== "failed") ||
+    typeof marker !== "string" ||
+    !uuid.test(marker) ||
+    typeof bucket !== "string" ||
+    !/^berth-[a-f0-9]{32}$/.test(bucket) ||
+    object_name !== "trial.bin" ||
+    typeof started_at !== "string" ||
+    !Number.isFinite(Date.parse(started_at)) ||
+    typeof expires_at !== "string" ||
+    !Number.isFinite(Date.parse(expires_at))
+  )
+    return undefined;
+  return {
+    ...value,
+    operation: id,
+    compartment,
+    region,
+    namespace,
+    digest,
+    outcome,
+    marker,
+    bucket,
+    object_name,
+    started_at,
+    expires_at,
+  };
+}
+
+/** Read-only attempts can carry across claim generations. */
+interface AttemptRecord {
+  id: string;
+  action: TrialAction;
+  outcome: "open" | "succeeded" | "failed";
+}
+
+/** A durable request is reconciliation evidence and cannot grant dispatch. */
+interface RequestRecord {
+  id: string;
+  attempt: string;
+  mutation: boolean;
+  outcome: "unresolved" | "succeeded" | "rejected";
+}
+
+/** Both journal tables encode generation as a JSON number, unlike claim results. */
+function journalIdentity(
+  value: unknown,
+  claim: LedgerClaim,
+): value is Record<string, unknown> & { id: string } {
+  return (
+    isLedgerRecord(value) &&
+    typeof value.id === "string" &&
+    uuid.test(value.id) &&
+    value.operation === claim.operation &&
+    typeof value.generation === "number" &&
+    Number.isSafeInteger(value.generation) &&
+    value.generation > 0 &&
+    BigInt(value.generation) <= BigInt(claim.generation)
+  );
+}
+
+/** Validate the fields used for settlement and check that each request joins its attempt. */
+function decodeJournal(value: unknown, claim: LedgerClaim) {
+  if (
+    !isLedgerRecord(value) ||
+    !isLedgerRecord(value.trial) ||
+    value.trial.operation !== claim.operation ||
+    !Array.isArray(value.attempts) ||
+    !Array.isArray(value.requests)
+  )
+    return undefined;
+  const attempts: Map<string, AttemptRecord> = new Map();
+  for (const item of value.attempts as unknown[]) {
+    if (!journalIdentity(item, claim) || attempts.has(item.id))
+      return undefined;
+    const { id, outcome } = item;
+    const action = actions.find((candidate) => candidate === item.action);
+    if (
+      !action ||
+      (outcome !== "open" && outcome !== "succeeded" && outcome !== "failed")
+    )
+      return undefined;
+    attempts.set(id, { ...item, id, action, outcome });
+  }
+  const requests: Map<string, RequestRecord> = new Map();
+  for (const item of value.requests as unknown[]) {
+    if (!journalIdentity(item, claim) || requests.has(item.id))
+      return undefined;
+    const { id, attempt, mutation, outcome } = item;
+    const action =
+      typeof attempt === "string" ? attempts.get(attempt)?.action : undefined;
+    if (
+      typeof attempt !== "string" ||
+      !action ||
+      mutation !== isMutationAction(action) ||
+      (outcome !== "unresolved" &&
+        outcome !== "succeeded" &&
+        outcome !== "rejected")
+    )
+      return undefined;
+    requests.set(id, { ...item, id, attempt, mutation, outcome });
+  }
+  return {
+    trial: value.trial,
+    attempts: [...attempts.values()],
+    requests: [...requests.values()],
+  };
+}
+
+/** A missing or malformed acknowledgement is also an uncertain outcome. */
+function ledgerError() {
+  return Error("Ledger rejected or outcome uncertain; reconcile without retry");
+}
+
 /**
  * Thin ledger boundary. No cloud calls, DDL, retries, counter refunds or implicit
  * reacquisition. A failed response may have committed; reconcile stable IDs.
@@ -59,35 +289,34 @@ export interface Reservation {
  */
 export function makeLedger(db: LedgerDatabase) {
   /** Discard all database/provider details; uncertainty must never trigger blind retry. */
-  async function call<T>(sql: string, values: unknown[]): Promise<T> {
+  async function call(sql: string, values: unknown[]) {
     try {
-      return (await db.query(sql, values)).rows[0]?.result as T;
+      return await ledgerResult(db, sql, values);
     } catch {
-      throw Error(
-        "Ledger rejected or outcome uncertain; reconcile without retry",
-      );
+      throw ledgerError();
     }
   }
 
   /** Captured claim fields are passed with every guarded operation. */
   const identity = (c: LedgerClaim) => [c.operation, c.owner, c.generation];
   /** Fixed control commands share the authoritative SQL fence. */
-  const control = (
+  const control = async (
     c: LedgerClaim,
-    op: string,
+    op: "read" | "end" | "finish" | "renew" | "release",
     id: string | null = null,
     outcome: string | null = null,
-  ) =>
-    call<unknown>("SELECT berth_ledger.control($1,$2,$3,$4,$5,$6) AS result", [
-      ...identity(c),
-      op,
-      id,
-      outcome,
-    ]);
+  ) => {
+    const result = await call(
+      "SELECT berth_ledger.control($1,$2,$3,$4,$5,$6) AS result",
+      [...identity(c), op, id, outcome],
+    );
+    if (op !== "read" && result !== null) throw ledgerError();
+    return result;
+  };
   return {
     /** Idempotent matching intent creation; a different active trial is rejected. */
-    start: (i: TrialIntent) =>
-      call<TrialRecord>(
+    start: async (i: TrialIntent) => {
+      const result = await call(
         "SELECT berth_ledger.start_trial($1,$2,$3,$4,$5,$6,$7) AS result",
         [
           i.operation,
@@ -98,27 +327,51 @@ export function makeLedger(db: LedgerDatabase) {
           i.monitoringLimit,
           i.neonLimit,
         ],
-      ),
+      );
+      const trial = decodeTrialRecord(result, i.operation);
+      if (!trial) throw ledgerError();
+      return trial;
+    },
     /** Explicit claim; repeating an active owner observes the claim without extending it. */
-    claim: async (operation: string, owner: string, ttl = 30) =>
-      Object.freeze(
-        await call<LedgerClaim>(
-          "SELECT berth_ledger.claim($1,$2,$3) AS result",
-          [operation, owner, ttl],
-        ),
-      ),
+    claim: async (operation: string, owner: string, ttl = 30) => {
+      const result = await call(
+        "SELECT berth_ledger.claim($1,$2,$3) AS result",
+        [operation, owner, ttl],
+      );
+      const claim = decodeLedgerClaim(result, operation, owner);
+      if (!claim) throw ledgerError();
+      return claim;
+    },
     /** Charges one of three action attempts even if the caller crashes before dispatch. */
-    begin: (c: LedgerClaim, id: string, action: TrialAction) =>
-      call<string>(
+    begin: async (c: LedgerClaim, id: string, action: TrialAction) => {
+      const result = await call(
         "SELECT berth_ledger.begin_attempt($1,$2,$3,$4,$5) AS result",
         [...identity(c), id, action],
-      ),
+      );
+      if (result !== id.toLowerCase() || !uuid.test(result))
+        throw ledgerError();
+      return result;
+    },
     /** Charges one underlying request before dispatch; unknown delivery remains unresolved and spent. */
-    reserve: (c: LedgerClaim, attempt: string, id: string) =>
-      call<Reservation>(
+    reserve: async (
+      c: LedgerClaim,
+      attempt: string,
+      id: string,
+    ): Promise<Reservation> => {
+      const result = await call(
         "SELECT berth_ledger.reserve($1,$2,$3,$4,$5) AS result",
         [...identity(c), attempt, id],
-      ),
+      );
+      if (
+        !isLedgerRecord(result) ||
+        typeof result.id !== "string" ||
+        result.id !== id.toLowerCase() ||
+        !uuid.test(result.id) ||
+        typeof result.fresh !== "boolean"
+      )
+        throw ledgerError();
+      return { id: result.id, fresh: result.fresh };
+    },
     /** Only definite responses or independently established reconciliation may settle a request. */
     settle: (
       c: LedgerClaim,
@@ -130,7 +383,7 @@ export function makeLedger(db: LedgerDatabase) {
         | "read-only-interruption"
         | "not-dispatched",
     ) =>
-      call<unknown>("SELECT berth_ledger.settle($1,$2,$3,$4,$5,$6) AS result", [
+      call("SELECT berth_ledger.settle($1,$2,$3,$4,$5,$6) AS result", [
         ...identity(c),
         id,
         outcome,
@@ -145,7 +398,11 @@ export function makeLedger(db: LedgerDatabase) {
       outcome: "succeeded" | "failed" | "needs-reconciliation",
     ) => control(c, "finish", null, outcome),
     /** Read bounded durable evidence under the current generation. */
-    read: (c: LedgerClaim) => control(c, "read"),
+    read: async (c: LedgerClaim) => {
+      const journal = decodeJournal(await control(c, "read"), c);
+      if (!journal) throw ledgerError();
+      return journal;
+    },
     /** Renew only a still-valid execution; never resurrect an expired generation. */
     renew: (c: LedgerClaim) => control(c, "renew"),
     /** Release ownership without clearing attempts, reservations or unknown mutations. */

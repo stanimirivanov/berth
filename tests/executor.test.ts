@@ -1,9 +1,297 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Client } from "pg";
-import { boundedObjectSdk } from "../src/providers/oci/client.ts";
-import { nextPhase, timing } from "../src/trial/executor.ts";
+import { boundedObjectSdk, bucketClient } from "../src/providers/oci/client.ts";
+import { nextPhase, runExecutor, timing } from "../src/trial/executor.ts";
+import { bucketLifecycle } from "../src/trial/executor-resources.ts";
+import { executorStore } from "../src/trial/executor-store.ts";
 import { syntheticSdk } from "../src/trial/executor-synthetic.ts";
+
+const operation = "00000000-0000-4000-8000-000000000001";
+const owner = "00000000-0000-4000-8000-000000000002";
+const delivery = "1".repeat(64);
+const unavailable = {
+  message: "Executor state unavailable; reconcile without retry",
+};
+
+test("executor SQL differentiates named refusal and absent reports from malformed results", async () => {
+  const store = (rows: Record<string, unknown>[]) =>
+    executorStore({ query: async () => ({ rows }) });
+  for (const rows of [
+    [],
+    [{ result: null }],
+    [{ result: { kind: "private payload canary" } }],
+    [
+      {
+        result: {
+          kind: "claimed",
+          claim: { operation, owner, generation: "1" },
+        },
+      },
+    ],
+    [
+      {
+        result: {
+          kind: "claimed",
+          claim: { operation, owner, generation: 1 },
+          snapshot: {},
+        },
+      },
+    ],
+  ]) {
+    await assert.rejects(
+      store(rows).open(operation, owner, delivery),
+      unavailable,
+    );
+  }
+  for (const kind of ["terminal", "duplicate", "busy", "expired"]) {
+    assert.deepEqual(
+      await store([{ result: { kind } }]).open(operation, owner, delivery),
+      { kind },
+    );
+  }
+  assert.equal(await store([{ result: null }]).report(operation), null);
+  await assert.rejects(store([]).report(operation), unavailable);
+});
+
+test("executor checkpoint reads require a closed Alchemy state and exact bucket identity", async () => {
+  const claim = { operation, owner, generation: "1" };
+  const marker = "00000000-0000-4000-8000-000000000003";
+  const attr = {
+    id: "ocid1.bucket.oc1..fixture",
+    etag: "opaque-etag",
+    operation,
+    marker,
+  };
+  const state = {
+    resourceType: "Berth.OCI.Bucket",
+    fqn: "bucket",
+    logicalId: "bucket",
+    instanceId: "fixture",
+    providerVersion: 1,
+    status: "created",
+    downstream: [],
+    bindings: [],
+    props: { operation },
+    attr,
+  };
+  const read = async (result: unknown) => {
+    const store = executorStore({
+      query: async (sql, values) => {
+        assert.match(sql, /berth_executor[.]access/);
+        assert.deepEqual(values, [operation, owner, "1", "get-state", "null"]);
+        return { rows: [{ result }] };
+      },
+    });
+    return store.bucketState(claim, marker);
+  };
+  const old = { props: { operation }, bindings: [], attr };
+  assert.equal(await read(null), null);
+  assert.deepEqual(
+    (await read({ ...state, status: "deleting", attr: null }))?.attr,
+    undefined,
+  );
+  assert.deepEqual(
+    (await read({ ...state, status: "creating", attr: null }))?.attr,
+    undefined,
+  );
+  assert.deepEqual(await read(state), { ...state, namespace: undefined });
+  assert.deepEqual(await read({ ...state, status: "updating", old }), {
+    ...state,
+    namespace: undefined,
+    status: "updating",
+    old,
+  });
+  for (const result of [
+    undefined,
+    "private payload canary",
+    {},
+    { ...state, attr: { ...attr, marker: owner } },
+    { ...state, attr: { ...attr, operation: owner } },
+    { ...state, attr: { ...attr, etag: 123 } },
+    { ...state, attr: { ...attr, extra: "private payload canary" } },
+    { ...state, props: { operation: owner } },
+    { ...state, status: "replaced" },
+    { ...state, status: "updating", old: { ...old, bindings: [{}] } },
+  ]) {
+    await assert.rejects(read(result), unavailable);
+  }
+});
+
+test("Alchemy refuses corrupted checkpoint state before provider work or presence recording", async () => {
+  const claim = { operation, owner, generation: "1" };
+  const intent = {
+    operation,
+    marker: "00000000-0000-4000-8000-000000000003",
+    compartment: "ocid1.compartment.oc1..synthetic",
+    namespace: "berthsynthetic",
+    region: "eu-frankfurt-1",
+    bucket: `berth-${operation.replaceAll("-", "")}`,
+  };
+  const store = executorStore({
+    query: async (_sql, values) => {
+      assert.deepEqual(values, [operation, owner, "1", "get-state", "null"]);
+      return { rows: [{ result: "private payload canary" }] };
+    },
+  });
+  const client = bucketClient(
+    syntheticSdk(intent, async () =>
+      assert.fail("unexpected synthetic request"),
+    ),
+    { dispatch: async () => assert.fail("malformed state reached dispatch") },
+    intent.region,
+  );
+  await assert.rejects(
+    bucketLifecycle(store, claim, intent, client, false, undefined, async () =>
+      assert.fail("malformed state reached presence recording"),
+    ),
+    { _tag: "StateStoreError", message: "Executor state unavailable" },
+  );
+});
+
+test("executor checkpoint writes and the synthetic service reject malformed SQL results", async () => {
+  const claim = { operation, owner, generation: "1" };
+  for (const result of [
+    null,
+    { bucket: true, object: true },
+    { bucket: false, object: true },
+    { bucket: "private payload canary", object: false },
+    { bucket: true, object: false, extra: true },
+  ]) {
+    const store = executorStore({
+      query: async () => ({ rows: [{ result }] }),
+    });
+    if (result === null) await store.access(claim, "delete-state");
+    else await assert.rejects(store.access(claim, "delete-state"), unavailable);
+    if (result?.bucket === true && result.object === true) {
+      assert.deepEqual(await store.synthetic(claim), result);
+      assert.deepEqual(await store.synthetic(claim, result), result);
+      await assert.rejects(
+        store.synthetic(claim, { bucket: true, object: false }),
+        unavailable,
+      );
+    } else {
+      await assert.rejects(store.synthetic(claim), unavailable);
+    }
+  }
+});
+
+test("executor refuses malformed scope before dispatch and releases a valid claim after journal failure", async () => {
+  const start = Date.now();
+  const expiresAt = start + timing.expiryMs;
+  const trial = {
+    operation,
+    compartment: "ocid1.compartment.oc1..synthetic",
+    namespace: "berthsynthetic",
+    region: "eu-frankfurt-1",
+    digest: "a".repeat(64),
+    marker: "00000000-0000-4000-8000-000000000003",
+    bucket: `berth-${operation.replaceAll("-", "")}`,
+    object_name: "trial.bin",
+    started_at: new Date(start).toISOString(),
+    expires_at: new Date(expiresAt).toISOString(),
+    outcome: "active",
+  };
+  const snapshot = {
+    trial,
+    phase: "bucket",
+    bucket: null,
+    receipt: null,
+    pending_upload: false,
+    failed: false,
+    cleanup_requested: false,
+    object_removed: false,
+    reason: null,
+  };
+  const options = {
+    operation,
+    delivery,
+    expiresAt,
+    sdk: () => assert.fail("invalid SQL must never reach the provider"),
+  };
+  const open = (claimOwner: unknown, row: unknown) => ({
+    rows: [
+      {
+        result: {
+          kind: "claimed",
+          claim: { operation, owner: claimOwner, generation: "1" },
+          snapshot: row,
+        },
+      },
+    ],
+  });
+  const invalidOpen = async (row: unknown) =>
+    runExecutor(
+      {
+        query: async (sql, values) => {
+          assert.match(sql, /berth_executor\.open/);
+          return open(values?.[1], row);
+        },
+      },
+      options,
+    );
+  await assert.rejects(
+    invalidOpen({ ...snapshot, cleanup_requested: "false" }),
+    unavailable,
+  );
+  await assert.rejects(
+    invalidOpen({ ...snapshot, trial: { ...trial, operation: owner } }),
+    unavailable,
+  );
+
+  const calls: unknown[] = [];
+  const result = await runExecutor(
+    {
+      query: async (sql, values) => {
+        if (sql.includes("berth_executor.open"))
+          return open(values?.[1], snapshot);
+        const command = values?.[3];
+        calls.push(
+          sql.includes("berth_ledger.control") ||
+            sql.includes("berth_executor.access")
+            ? command
+            : sql,
+        );
+        if (sql.includes("berth_ledger.control")) {
+          if (command === "read")
+            return {
+              rows: [
+                {
+                  result: {
+                    trial,
+                    attempts: [
+                      {
+                        id:
+                          delivery.slice(0, 8) +
+                          "-1111-1111-1111-" +
+                          "1".repeat(12),
+                        operation,
+                        generation: 1,
+                        action: "invoke",
+                        outcome: "private payload canary",
+                      },
+                    ],
+                    requests: [],
+                  },
+                },
+              ],
+            };
+        }
+        return { rows: [{ result: null }] };
+      },
+    },
+    options,
+  );
+  assert.deepEqual(result, { phase: "needs-reconciliation" });
+  assert.deepEqual(calls, [
+    "renew",
+    "read",
+    "failed",
+    "reason",
+    "finish",
+    "release",
+  ]);
+});
 
 test("creation ends at minute thirty and cleanup starts no later than hour three", () => {
   assert.equal(nextPhase("bucket", 0, 0, false), "bucket");

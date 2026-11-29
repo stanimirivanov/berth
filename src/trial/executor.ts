@@ -16,7 +16,12 @@ import {
   executorStore,
   type Phase,
 } from "./executor-store.ts";
-import { type LedgerDatabase, makeLedger, type TrialAction } from "./ledger.ts";
+import {
+  isMutationAction,
+  type LedgerDatabase,
+  makeLedger,
+  type TrialAction,
+} from "./ledger.ts";
 import { collectUsage, usageStore } from "./warnings.ts";
 
 /** Fixed cadence/deadlines; one minute work plus five-minute delivery margin fits each slot. */
@@ -53,20 +58,6 @@ export function nextPhase(
   return phase;
 }
 
-/** Durable ledger request projection used only for reconciliation, never dispatch authorization. */
-interface RequestRecord {
-  id: string;
-  attempt: string;
-  mutation: boolean;
-  outcome: string;
-  generation: string;
-}
-/** Read-only attempts remain open across ticks so the three-attempt cap is not spent per tick. */
-interface AttemptRecord {
-  id: string;
-  action: TrialAction;
-  outcome: string;
-}
 /** One explicit operation; SDK is injected, and must use the supplied deadline AbortSignal. */
 export interface ExecutorOptions {
   operation: string;
@@ -169,11 +160,7 @@ export async function runExecutor(
   }
 
   /** Re-read the persisted request journal under the captured generation. */
-  const journal = () =>
-    ledger.read(claim) as Promise<{
-      attempts: AttemptRecord[];
-      requests: RequestRecord[];
-    }>;
+  const journal = () => ledger.read(claim);
 
   /** Stable open inspection/invocation attempts are resumed; each mutation gets one bounded attempt. */
   async function attempt(action: TrialAction) {
@@ -182,12 +169,7 @@ export async function runExecutor(
       (a) =>
         a.action === action &&
         a.outcome === "open" &&
-        ![
-          "create_bucket",
-          "put_object",
-          "delete_object",
-          "delete_bucket",
-        ].includes(action),
+        !isMutationAction(action),
     );
     return old?.id ?? (await ledger.begin(claim, randomUUID(), action));
   }
@@ -391,7 +373,7 @@ export async function runExecutor(
         if (!confirmed) throw Error("Unresolved");
         await recordInventoryPresence(confirmed);
         await store.access(claim, "bucket", confirmed);
-        snapshot = await store.access<ExecutionSnapshot>(claim, "snapshot");
+        snapshot = await store.snapshot(claim);
       }
       for (const r of pending) {
         const action = j.attempts.find((a) => a.id === r.attempt)?.action;
@@ -460,7 +442,7 @@ export async function runExecutor(
         await ledger.settle(claim, r.id, "succeeded", "reconciled-provider");
         await ledger.end(claim, r.attempt, "succeeded");
       }
-      snapshot = await store.access<ExecutionSnapshot>(claim, "snapshot");
+      snapshot = await store.snapshot(claim);
     }
 
     try {

@@ -6,7 +6,7 @@ import {
 } from "../storage/postgres/runtime-access.ts";
 import { runExecutor } from "./executor.ts";
 import { executorStore } from "./executor-store.ts";
-import { type SyntheticCloud, syntheticSdk } from "./executor-synthetic.ts";
+import { syntheticSdk } from "./executor-synthetic.ts";
 import { scheduledHandler } from "./scheduled.ts";
 
 /** Restricted proof-only connection; neither administrator nor OCI credentials are accepted. */
@@ -55,6 +55,8 @@ export async function execute(
     await assertRuntimePrivileges(db);
     if (!delivery) {
       const snapshot = await executorStore(db).report(e.operation);
+      if (!snapshot)
+        throw Error("Executor state unavailable; reconcile without retry");
       return {
         phase: snapshot.phase,
         status: snapshot.trial.outcome,
@@ -81,8 +83,7 @@ export async function execute(
             bucket: snapshot.trial.bucket,
             marker: snapshot.trial.marker,
           },
-          (value) =>
-            store.access<SyntheticCloud>(claim, "synthetic", value ?? null),
+          (value) => store.synthetic(claim, value),
         ),
     });
   } finally {
