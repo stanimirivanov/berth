@@ -11,11 +11,13 @@ import type {
   BucketObservation,
   BucketProvider,
   BucketTarget,
+  BucketVerificationObserver,
   ScopedBucketReviewReader,
 } from "../../src/application/bucket-provisioning/contract.ts";
 import { bucketProvisioning } from "../../src/application/bucket-provisioning/provisioning.ts";
 import { bucketRetryActions } from "../../src/application/bucket-provisioning/retry.ts";
 import { bucketProvisioningSchedule } from "../../src/application/bucket-provisioning/scheduled.ts";
+import { verifyBucket } from "../../src/application/bucket-provisioning/verification.ts";
 import { retryApi } from "../../src/application/retry/api.ts";
 import { postgresBucketProvisioning } from "../../src/storage/postgres/bucket-provisioning.ts";
 import type { BucketDatabase } from "../../src/storage/postgres/bucket-retry.ts";
@@ -105,6 +107,7 @@ export async function bucketProvisioningFixture(
     user: "berth_bucket_fixture_removal",
   });
   let clockOffset = 0;
+  const now = () => Date.now() + clockOffset;
   try {
     const migrations = process.cwd().endsWith("/ui")
       ? "../migrations"
@@ -140,26 +143,35 @@ export async function bucketProvisioningFixture(
     await installer.query(
       await readFile(`${migrations}/020_bucket_retry.sql`, "utf8"),
     );
+    await installer.query(
+      await readFile(`${migrations}/021_bucket_verification.sql`, "utf8"),
+    );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_removal LOGIN NOINHERIT PASSWORD '${options.password}';
       GRANT USAGE ON SCHEMA berth_bucket TO
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
-      GRANT SELECT ON ALL TABLES IN SCHEMA berth_bucket TO
+      GRANT SELECT ON berth_bucket.plan, berth_bucket.operation, berth_bucket.delivery,
+        berth_bucket.request, berth_bucket.retry TO
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT SELECT ON berth_bucket.verification TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
+      GRANT SELECT (operation, observed_at, provider_id) ON berth_bucket.verification TO berth_bucket_fixture_removal;
       GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
         ON berth_bucket.plan TO berth_bucket_fixture_writer;
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, lease, action, retry, dispatched_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
-      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at, retry_closed_at)
+      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at, retry_closed_at, verification_resolved_at)
         ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT UPDATE (charged_at, observation, resolved_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, session, scope, source, started_at, deadline)
         ON berth_bucket.retry TO berth_bucket_fixture_writer;
       GRANT UPDATE (proof, observed_at, proposal_at, approve_by, creation_cutoff, expires_at, approved_at, phase, evidence_key, headroom)
         ON berth_bucket.retry TO berth_bucket_fixture_writer;
+      GRANT INSERT (operation, started_at, deadline) ON berth_bucket.verification TO berth_bucket_fixture_writer;
+      GRANT UPDATE (settled_at, observed_at, provider_id, result, resolved_uncertainty)
+        ON berth_bucket.verification TO berth_bucket_fixture_writer;
       GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO berth_bucket_fixture_removal;
       COMMIT;`);
   } catch (error) {
@@ -204,12 +216,14 @@ export async function bucketProvisioningFixture(
     storeScope = scope,
     applicationScope = storeScope,
     beforeReservation,
+    observeVerification,
   }: {
     writeAsReader?: boolean;
     removalAsWriter?: boolean;
     storeScope?: typeof scope;
     applicationScope?: typeof scope;
     beforeReservation?: (claim: BucketClaim) => Promise<void>;
+    observeVerification?: BucketVerificationObserver;
   } = {}) {
     const store = postgresBucketProvisioning(
       {
@@ -226,11 +240,23 @@ export async function bucketProvisioningFixture(
       cancel: store.cancel,
       history: store.history,
       inventory: store.inventory,
+      verify: verifyBucket(
+        store.verification,
+        observeVerification ??
+          (async (target, signal) => ({
+            kind: "present",
+            authority: "authoritative",
+            coverage: "complete",
+            observation: await provider.get(target, signal),
+            observedAt: new Date(now()).toISOString(),
+          })),
+        workflow.qualifiesVerification,
+      ),
     });
     const retry = retryApi(
       fixtureRetryOwner,
       bucketRetryActions(store.retry, provider, workflow.qualifies),
-      () => Date.now() + clockOffset,
+      now,
       (operation, proposal, session) =>
         store.retry.continuation(
           operation,
@@ -292,6 +318,7 @@ export async function bucketProvisioningFixture(
   return {
     restart,
     retainApprovals,
+    now,
     /** Advance only the disposable ledger clock and the evidence time supplied from it. */
     advanceClock(milliseconds: number) {
       clockOffset += milliseconds;

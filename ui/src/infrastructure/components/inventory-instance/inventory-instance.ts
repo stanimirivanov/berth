@@ -6,14 +6,13 @@ import {
   input,
   ViewEncapsulation,
 } from "@angular/core";
-import { MatListModule } from "@angular/material/list";
 import { RouterLink } from "@angular/router";
 import type { InventoryInstance as RetainedInstance } from "../../inventory-model";
 
 /** Present the last retained evidence and link to the operation that recorded it. */
 @Component({
   selector: "berth-inventory-instance",
-  imports: [DatePipe, MatListModule, RouterLink],
+  imports: [DatePipe, RouterLink],
   templateUrl: "./inventory-instance.html",
   styleUrl: "./inventory-instance.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -21,6 +20,22 @@ import type { InventoryInstance as RetainedInstance } from "../../inventory-mode
 })
 export class InventoryInstance {
   readonly instance = input.required<RetainedInstance>();
+  protected readonly uncertaintyReason = computed(() => {
+    const { uncertainty } = this.instance();
+    return uncertainty === null
+      ? null
+      : {
+          "create-unresolved": "Creation remains unresolved.",
+          "delete-unresolved": "Deletion remains unresolved.",
+          "verification-inconclusive":
+            "The provider response could not establish presence.",
+          "verification-mismatch":
+            "The provider response did not match the saved bucket.",
+          "verification-stale":
+            "Observation was outside the verification window.",
+          "verification-unavailable": "The provider check did not complete.",
+        }[uncertainty];
+  });
   protected readonly consoleUrl = computed(() => {
     const row = this.instance();
     return row.presence === "verified-present" && row.namespace

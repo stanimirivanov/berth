@@ -1,5 +1,5 @@
 @let row = instance();
-<a mat-list-item class="inventory-row" href="/operations" [routerLink]="['/operations', row.operation]">
+<a class="inventory-row" href="/operations" [routerLink]="['/operations', row.operation]">
 <div class="instance-heading">
   <h3>{{ row.displayName }}</h3>
   <span class="presence" [class.uncertain]="row.presence === 'uncertain'">
@@ -29,7 +29,7 @@
   }
 </dl>
 @if (row.presence === "uncertain") {
-  <p class="uncertainty">{{ row.uncertainty === "delete-unresolved" ? "Deletion remains unresolved." : "Creation remains unresolved." }}</p>
+  <p class="uncertainty">{{ uncertaintyReason() }}</p>
 }
 <span class="review-label">Review operation</span>
 </a>

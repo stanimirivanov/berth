@@ -6,8 +6,12 @@ import {
   bucketApprovalPath,
   bucketCancellationPath,
   bucketReviewPath,
+  bucketVerificationPath,
 } from "../contracts/bucket-review-path.ts";
-import type { InventoryInstance } from "../contracts/inventory.ts";
+import type {
+  BucketVerificationResult,
+  InventoryInstance,
+} from "../contracts/inventory.ts";
 import {
   type StorageSnapshot,
   storageAllowance,
@@ -226,6 +230,7 @@ interface BucketWorkflow {
   review(name: string): Promise<BucketPlanReview>;
   approve(id: string): Promise<BucketApproval | null>;
   cancel(operation: string): Promise<boolean>;
+  verify(instance: string): Promise<BucketVerificationResult | null>;
   history: HistoryRead;
   inventory: InventoryReader;
 }
@@ -241,6 +246,7 @@ export function bucketReviewFixtureApi(
       ((name) => reviewBucket(name, bucketReviewFixtureReader, clock)),
     workflow?.approve,
     workflow?.cancel,
+    workflow?.verify,
   );
   const records = [record(provisioning), record(managed)];
   const historyRead: HistoryRead = {
@@ -307,7 +313,8 @@ export function bucketReviewFixtureApi(
       if (
         path === bucketReviewPath ||
         path === bucketApprovalPath ||
-        (path === bucketCancellationPath && workflow)
+        ((path === bucketCancellationPath || path === bucketVerificationPath) &&
+          workflow)
       )
         return review.fetch(request);
       if (path === "/api/inventory") return inventory.fetch(request);

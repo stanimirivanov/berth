@@ -7,6 +7,7 @@ export interface Operation {
   operation: string;
   kind?: "bucket-provisioning";
   provisioning?: { state: BucketProvisioningState; changedAt: string };
+  bucketVerifiedAt?: string;
   startedAt: string;
   expiresAt: string;
   outcome: string;

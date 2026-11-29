@@ -19,7 +19,11 @@ import {
   usagePeriod,
 } from "../../../contracts/oci-storage.ts";
 import { eligibilityExpiry, isStorageTarget } from "../oci-storage/contract.ts";
-import type { BucketReviewReader, RequestActivity } from "./contract.ts";
+import type {
+  BucketReviewReader,
+  RequestActivity,
+  ReviewEvidence,
+} from "./contract.ts";
 
 const observationAge = 15 * 60_000;
 const entryId = /^[A-Za-z0-9_-]{1,128}$/;
@@ -160,6 +164,72 @@ function adjustedRequests(
     : { status: "unknown" };
 }
 
+/** Qualify current allowance readings for the observed account and scope. */
+function allowanceEvidence(evidence: ReviewEvidence, now: number) {
+  const snapshot =
+    evidence.allowances && decodeStorageSnapshot(evidence.allowances);
+  const accountUntil = eligibilityExpiry(
+    evidence.account,
+    evidence.target,
+    now,
+  );
+  const accountVerified =
+    accountUntil > now &&
+    (!snapshot ||
+      (!accountEligibilityUnverified(snapshot) &&
+        (snapshot.ownerEvidenceTarget === undefined ||
+          snapshot.ownerEvidenceTarget === evidence.target.tenancy)));
+  const meters =
+    accountVerified && snapshot ? qualifiedOciAllowances(snapshot, now) : null;
+  const pending = snapshot?.provenance?.pending?.overdueAt;
+  const pendingUntil = pending ? Date.parse(pending) : Infinity;
+  return { snapshot, accountUntil, accountVerified, meters, pendingUntil };
+}
+
+/** Apply the same request cutoff, dispatch and reserve accounting to every normal admission. */
+function requestHeadroom(
+  evidence: ReviewEvidence,
+  now: number,
+  {
+    snapshot,
+    meters,
+    accountUntil,
+    pendingUntil,
+  }: ReturnType<typeof allowanceEvidence>,
+): RequestHeadroom {
+  return meters?.requests?.accountingCutoff
+    ? adjustedRequests(
+        "used" in meters.requests
+          ? meters.requests.used
+          : Number(meters.requests.amount),
+        meters.requests.accountingCutoff,
+        evidence.requests,
+        now,
+        allowanceDeadline(meters.requests, accountUntil, pendingUntil),
+        evidence.externalRequestObservedAt,
+      )
+    : unavailableMeter(
+        snapshot &&
+          (snapshot.ownerEvidence?.requests ||
+            snapshot.monthly?.requests.reading?.accountingCutoff),
+      );
+}
+
+/** Allow a normal Verify request only beyond all existing holds. */
+export function verificationRequestDeadline(
+  evidence: ReviewEvidence,
+  now: number,
+): number | null {
+  const requests = requestHeadroom(
+    evidence,
+    now,
+    allowanceEvidence(evidence, now),
+  );
+  return requests.status === "current" && requests.remaining >= 1
+    ? Date.parse(requests.expiresAt)
+    : null;
+}
+
 /** Review one name with saved evidence. No operation is saved, authorized, or dispatched. */
 export async function reviewBucket(
   name: string,
@@ -186,23 +256,9 @@ export async function reviewBucket(
       ? { kind: "history", name, operation: found.instance.operation }
       : { kind: "inventory", name, instance: found.instance };
   }
-  const snapshot =
-    evidence.allowances && decodeStorageSnapshot(evidence.allowances);
-  const accountUntil = eligibilityExpiry(
-    evidence.account,
-    evidence.target,
-    now,
-  );
-  const accountVerified =
-    accountUntil > now &&
-    (!snapshot ||
-      (!accountEligibilityUnverified(snapshot) &&
-        (snapshot.ownerEvidenceTarget === undefined ||
-          snapshot.ownerEvidenceTarget === evidence.target.tenancy)));
-  const meters =
-    accountVerified && snapshot ? qualifiedOciAllowances(snapshot, now) : null;
-  const pending = snapshot?.provenance?.pending?.overdueAt;
-  const pendingUntil = pending ? Date.parse(pending) : Infinity;
+  const allowances = allowanceEvidence(evidence, now);
+  const { snapshot, accountUntil, accountVerified, meters, pendingUntil } =
+    allowances;
   const storage = meters?.storage
     ? headroom(
         "usedBytes" in meters.storage
@@ -216,22 +272,7 @@ export async function reviewBucket(
           (snapshot.ownerEvidence?.storage ||
             snapshot.reading?.accountingCutoff),
       );
-  const requests = meters?.requests?.accountingCutoff
-    ? adjustedRequests(
-        "used" in meters.requests
-          ? meters.requests.used
-          : Number(meters.requests.amount),
-        meters.requests.accountingCutoff,
-        evidence.requests,
-        now,
-        allowanceDeadline(meters.requests, accountUntil, pendingUntil),
-        evidence.externalRequestObservedAt,
-      )
-    : unavailableMeter(
-        snapshot &&
-          (snapshot.ownerEvidence?.requests ||
-            snapshot.monthly?.requests.reading?.accountingCutoff),
-      );
+  const requests = requestHeadroom(evidence, now, allowances);
   const outbound = meters?.outbound
     ? headroom(
         meters.outbound.used,

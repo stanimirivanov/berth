@@ -11,3 +11,6 @@ export const bucketApprovalPath: string | null = null;
 
 /** Release builds cannot withdraw a provisioning approval. */
 export const bucketCancellationPath: string | null = null;
+
+/** Release builds omit managed bucket verification. */
+export const bucketVerificationPath: string | null = null;

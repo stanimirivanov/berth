@@ -21,6 +21,9 @@ function record(value: unknown): Operation {
       item.outcome,
     ) ||
     ![null, "bucket", "object", "observe", "cleanup"].includes(item.phase) ||
+    (item.bucketVerifiedAt !== undefined &&
+      (item.kind !== "bucket-provisioning" ||
+        !validTimestamp(item.bucketVerifiedAt))) ||
     !validTimestamp(item.startedAt) ||
     !validTimestamp(item.expiresAt) ||
     [item.pendingUpload, item.cleanupRequested, item.objectRemoved].some(

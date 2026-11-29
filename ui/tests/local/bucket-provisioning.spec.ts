@@ -148,7 +148,7 @@ test("the owner approves in Infrastructure and returns to verified presence and 
     await returned.getByLabel("Owner access token").fill(fixtureOwner);
     await returned.getByRole("button", { name: "Connect" }).click();
 
-    const managed = returned.getByRole("navigation", {
+    const managed = returned.getByRole("list", {
       name: "Managed instances",
     });
     const row = managed
@@ -429,6 +429,93 @@ test("History Retry shows exact post-expiry work and restores its linked result 
         .locator("time"),
     ).toHaveAttribute("datetime", originalCutoff ?? "");
     await expectNoAxeViolations(page);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("Verify bucket retains uncertainty and then puts dated proof on the linked History operation", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      await fake.provider.create(target, configuration, signal, dispatch);
+      throw Error("Synthetic create reply was lost");
+    },
+  });
+  try {
+    let inconclusive = true;
+    let checks = 0;
+    const arrived = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const { api, schedule } = fixture.restart({
+      async observeVerification(target, signal) {
+        checks++;
+        if (inconclusive) {
+          arrived.resolve();
+          await finish.promise;
+        }
+        return inconclusive
+          ? { kind: "inconclusive" }
+          : {
+              kind: "present",
+              authority: "authoritative",
+              coverage: "complete",
+              observation: await fake.provider.get(target, signal),
+              observedAt: new Date(fixture.now()).toISOString(),
+            };
+      },
+    });
+    await bindOwnerRoutes(page, api);
+    const name = "Fixture.VerifyHistory";
+    const operation = await approveFromInfrastructure(page, name);
+    const savedLink = await operation.getAttribute("href");
+    expect(
+      (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
+    ).toBe("needs-reconciliation");
+    await page.getByRole("button", { name: "Refresh inventory" }).click();
+    const inventory = page.getByRole("list", {
+      name: "Managed instances",
+    });
+    const group = inventory.getByRole("listitem").filter({ hasText: name });
+    const row = group.getByRole("link", { name: /Review operation/ });
+    await expect(row).toContainText("Creation remains unresolved.");
+    const verify = group.getByRole("button", { name: `Verify bucket ${name}` });
+    await expect(
+      inventory.getByRole("button", { name: /^Verify bucket/ }),
+    ).toHaveCount(1);
+    await verify.focus();
+    await verify.press("Enter");
+    await arrived.promise;
+    await expect(page.getByText("Checking bucket presence…")).toBeVisible();
+    try {
+      await expect(verify).toBeFocused({ timeout: 1000 });
+      await expect(verify).toHaveAttribute("aria-disabled", "true");
+      await verify.press("Enter");
+    } finally {
+      finish.resolve();
+    }
+    await expect(verify).toBeFocused();
+    expect(checks).toBe(1);
+    await expect(row).toContainText(
+      "The provider response could not establish presence.",
+    );
+    await expect(row).toContainText("No verified observation");
+    inconclusive = false;
+    fixture.advanceClock(6000);
+    await verify.click();
+    await expect(row).toContainText("Verified present");
+    await expect(row.locator("time")).toHaveAttribute("datetime", /T/);
+    await expectNoAxeViolations(page);
+    await row.click();
+    await expect(page).toHaveURL(new RegExp(`${savedLink}$`));
+    const detail = page.getByRole("region", { name: "Selected operation" });
+    await expect(detail.getByText("Bucket presence verified")).toBeVisible();
+    await expect(
+      detail.getByText("needs-reconciliation", { exact: true }),
+    ).toBeVisible();
   } finally {
     await fixture.close();
   }

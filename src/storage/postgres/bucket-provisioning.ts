@@ -1,5 +1,8 @@
 import { bucketRequestLimits } from "../../../contracts/bucket-review.ts";
-import type { InventoryInstance } from "../../../contracts/inventory.ts";
+import type {
+  InventoryInstance,
+  VerificationUncertainty,
+} from "../../../contracts/inventory.ts";
 import { usagePeriod } from "../../../contracts/oci-storage.ts";
 import {
   type BucketClaim,
@@ -16,6 +19,10 @@ import type { HistoryDetail } from "../../application/history/contract.ts";
 import { untilAborted } from "../../http/bounded-json.ts";
 
 import { type BucketDatabase, postgresBucketRetry } from "./bucket-retry.ts";
+import {
+  bucketCanObserve,
+  postgresBucketVerification,
+} from "./bucket-verification.ts";
 
 /** Acquire a dedicated connection for one ledger read or transaction. */
 type BucketConnection = <T>(
@@ -47,11 +54,15 @@ interface OperationRow {
     | "cancelled";
   region: string;
   namespace: string;
+  compartment: string;
   approved_at: Date;
   expires_at: Date;
   changed_at: Date;
-  verified_at: Date | null;
-  retry_verified_at: Date | null;
+  last_verified_at: Date | null;
+  verification_resolved_at: Date | null;
+  verification_failed_at: Date | null;
+  verification_failure: VerificationUncertainty | null;
+  can_verify: boolean;
   spent: number;
   unresolved: number;
   mutations: number;
@@ -59,8 +70,12 @@ interface OperationRow {
 
 const { operation: normalLimit, cleanup: cleanupLimit } = bucketRequestLimits;
 const operationProjection = `
-  SELECT o.*, p.region, p.namespace, p.execution_expires_at AS expires_at,
-    r.spent, r.unresolved, r.mutations
+  SELECT o.*, p.region, p.namespace, p.compartment, p.execution_expires_at AS expires_at,
+    r.spent, r.unresolved, r.mutations,
+    evidence.last_verified_at,
+    failed.started_at AS verification_failed_at,
+    COALESCE(failed.result, 'verification-unavailable') AS verification_failure,
+    (${bucketCanObserve}) AS can_verify
   FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
   CROSS JOIN LATERAL (
     SELECT (count(*) FILTER (WHERE a.scope IS DISTINCT FROM 'after-expiry')
@@ -71,6 +86,19 @@ const operationProjection = `
         AND charged_at IS NULL AND resolved_at IS NULL AND action = 'create')::int AS mutations
     FROM berth_bucket.request q LEFT JOIN berth_bucket.retry a ON a.id = q.retry WHERE q.operation = o.id
   ) r
+  CROSS JOIN LATERAL (
+    SELECT max(observed_at) AS verification_at
+    FROM berth_bucket.verification WHERE operation = o.id AND provider_id IS NOT NULL
+  ) v
+  CROSS JOIN LATERAL (
+    SELECT GREATEST(o.verified_at, o.retry_verified_at, v.verification_at) AS last_verified_at
+  ) evidence
+  LEFT JOIN LATERAL (
+    SELECT started_at, result FROM berth_bucket.verification
+    WHERE operation = o.id AND (settled_at IS NOT NULL OR deadline <= clock_timestamp())
+    ORDER BY started_at DESC, id DESC LIMIT 1
+  ) failed ON failed.result IS DISTINCT FROM 'verified-present'
+    AND (evidence.last_verified_at IS NULL OR failed.started_at > evidence.last_verified_at)
 `;
 const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
   p.reviewed_at, p.expires_at, p.execution_expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
@@ -111,7 +139,7 @@ const maxEvidenceChecks = 30;
 const evidenceIntervalMs = 30_000;
 
 /** Project current state through the pre-existing History contract. */
-function history(row: OperationRow): HistoryDetail {
+function history(row: OperationRow, detail = false): HistoryDetail {
   const { state } = row;
   const requiresApproval = state === "changed" || state === "expired";
   const cancelled = state === "cancelled";
@@ -123,6 +151,9 @@ function history(row: OperationRow): HistoryDetail {
     operation: row.id,
     kind: "bucket-provisioning",
     ...(provisioning ? { provisioning } : {}),
+    ...(detail && row.verification_resolved_at
+      ? { bucketVerifiedAt: row.verification_resolved_at.toISOString() }
+      : {}),
     startedAt: row.approved_at.toISOString(),
     expiresAt: row.expires_at.toISOString(),
     outcome:
@@ -147,22 +178,30 @@ function history(row: OperationRow): HistoryDetail {
 }
 
 /** Use dated exact bucket evidence and the existing Inventory identity. */
-function instance(row: OperationRow): InventoryInstance {
-  const verifiedAt = row.retry_verified_at ?? row.verified_at;
+function instance(row: OperationRow, scope: BucketScope): InventoryInstance {
+  const verifiedAt = row.last_verified_at;
+  const failed = row.verification_failed_at;
+  const uncertainty = failed ? row.verification_failure : null;
   const identity = {
     instance: row.instance,
     operation: row.id,
     displayName: row.name,
     region: row.region,
     namespace: row.namespace,
-    observedAt: (verifiedAt ?? row.changed_at).toISOString(),
+    observedAt: (failed ?? verifiedAt ?? row.changed_at).toISOString(),
+    ...(row.can_verify &&
+    row.namespace === scope.namespace &&
+    row.region === scope.region &&
+    row.compartment === scope.compartment
+      ? { canVerify: true as const }
+      : {}),
   };
-  return verifiedAt === null
+  return verifiedAt === null || uncertainty !== null
     ? {
         ...identity,
         presence: "uncertain",
-        lastVerifiedAt: null,
-        uncertainty: "create-unresolved",
+        lastVerifiedAt: verifiedAt?.toISOString() ?? null,
+        uncertainty: uncertainty ?? "create-unresolved",
       }
     : {
         ...identity,
@@ -186,7 +225,7 @@ async function activity(
     requests: number;
   }>(
     `WITH live AS (
-      SELECT o.id, o.state, o.retry_verified_at, p.execution_expires_at FROM berth_bucket.operation o
+      SELECT o.id, o.state, o.retry_verified_at, o.verification_resolved_at, p.execution_expires_at FROM berth_bucket.operation o
       JOIN berth_bucket.plan p ON p.id = o.plan
       WHERE o.tenancy = $1 AND o.removed_at IS NULL AND o.retry_closed_at IS NULL AND o.state IN ${retained}
     )
@@ -194,10 +233,12 @@ async function activity(
       WHERE $4::boolean OR id IS DISTINCT FROM $2::uuid
     UNION ALL
     SELECT id::text, $6::int FROM live WHERE id IS DISTINCT FROM $2::uuid
-      AND state <> 'succeeded' AND retry_verified_at IS NULL AND execution_expires_at > $3
+      AND state <> 'succeeded' AND retry_verified_at IS NULL AND verification_resolved_at IS NULL
+      AND execution_expires_at > $3
     UNION ALL
     SELECT a.id::text, $7::int FROM berth_bucket.retry a JOIN live o ON o.id = a.operation
-      WHERE o.id IS DISTINCT FROM $2::uuid AND o.retry_verified_at IS NULL AND a.approved_at IS NOT NULL
+      WHERE o.id IS DISTINCT FROM $2::uuid AND o.retry_verified_at IS NULL
+      AND o.verification_resolved_at IS NULL AND a.approved_at IS NOT NULL
       AND a.phase IN ('queued','creating','created')
       AND (CASE WHEN a.phase = 'queued' THEN a.creation_cutoff ELSE a.expires_at END) > $3
     LIMIT 100001`,
@@ -226,6 +267,11 @@ async function activity(
       SELECT c.id, CASE WHEN c.scope = 'original-window' THEN c.operation END, c.started_at,
         CASE WHEN c.proof->>'kind' <> 'inconclusive' THEN c.observed_at END
         FROM berth_bucket.retry c JOIN berth_bucket.operation o ON o.id = c.operation WHERE o.tenancy = $1
+      UNION ALL
+      SELECT v.id, NULL, v.started_at,
+        CASE WHEN v.result IN ('verified-present','verification-inconclusive','verification-mismatch','verification-stale')
+          THEN v.settled_at END
+        FROM berth_bucket.verification v JOIN berth_bucket.operation o ON o.id = v.operation WHERE o.tenancy = $1
       ) charges WHERE charged_at IS NULL OR charged_at >= $2 OR reserve::text = ANY($3::text[]) LIMIT 100001`,
     [tenancy, periodStart, activeReserves.map(({ id }) => id)],
   );
@@ -351,6 +397,28 @@ export function postgresBucketProvisioning(
 
   return {
     retry,
+    verification: postgresBucketVerification(
+      scope,
+      transaction,
+      async (sql, name, now, qualifies) => {
+        await sql.query("SET LOCAL statement_timeout = '2000ms'");
+        const current = await activity(sql, tenancy, now);
+        try {
+          return await untilAborted(AbortSignal.timeout(2000), () =>
+            qualifies(name, now, current),
+          );
+        } catch {
+          return null;
+        }
+      },
+      async (sql, id) => {
+        const { rows } = await sql.query<OperationRow>(
+          `${operationProjection}WHERE o.tenancy = $1 AND o.instance = $2 AND o.removed_at IS NULL`,
+          [tenancy, id],
+        );
+        return rows[0] ? instance(rows[0], scope) : null;
+      },
+    ),
     scope: { tenancy, namespace, region, compartment },
     /** Review and approve against one locked tenancy view, including unmetered request charges. */
     admission<T>(project: (view: ProvisioningAdmission) => Promise<T>) {
@@ -375,8 +443,8 @@ export function postgresBucketProvisioning(
             );
             const row = result.rows[0];
             return row
-              ? row.verified_at || row.retry_verified_at
-                ? { instance: instance(row) }
+              ? row.last_verified_at
+                ? { instance: instance(row, scope) }
                 : { operation: row.id }
               : null;
           },
@@ -650,8 +718,10 @@ export function postgresBucketProvisioning(
           `UPDATE berth_bucket.operation o SET removed_at = $6, removal = $7
             FROM berth_bucket.plan p WHERE p.id = o.plan AND o.instance = $1
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
-              AND o.provider_id = $8 AND o.name = $9 AND (o.state = 'succeeded' OR o.retry_verified_at IS NOT NULL)
-              AND o.removed_at IS NULL AND $6 > COALESCE(o.retry_verified_at, o.verified_at) AND $6 <= clock_timestamp()`,
+              AND o.provider_id = $8 AND o.name = $9 AND o.removed_at IS NULL
+              AND $6 > GREATEST(o.retry_verified_at, o.verified_at,
+                (SELECT max(observed_at) FROM berth_bucket.verification v WHERE v.operation = o.id AND v.provider_id = $8))
+              AND $6 <= clock_timestamp()`,
           [
             target.instance,
             tenancy,
@@ -687,7 +757,7 @@ export function postgresBucketProvisioning(
                 ORDER BY o.approved_at DESC, o.id DESC LIMIT $4`,
             [tenancy, before, approvedAt, limit + 1],
           );
-          const items = rows.slice(0, limit).map(history);
+          const items = rows.slice(0, limit).map((row) => history(row));
           return {
             items,
             next:
@@ -702,7 +772,7 @@ export function postgresBucketProvisioning(
             `${operationProjection}WHERE o.tenancy = $1 AND o.id = $2`,
             [tenancy, operation],
           );
-          return rows[0] ? history(rows[0]) : null;
+          return rows[0] ? history(rows[0], true) : null;
         });
       },
     },
@@ -718,7 +788,7 @@ export function postgresBucketProvisioning(
               ORDER BY o.instance LIMIT $3`,
             [tenancy, after, limit + 1],
           );
-          const items = rows.slice(0, limit).map(instance);
+          const items = rows.slice(0, limit).map((row) => instance(row, scope));
           return {
             items,
             next: rows.length > limit ? (items.at(-1)?.instance ?? null) : null,

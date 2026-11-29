@@ -7,6 +7,33 @@ export function isInventoryCursor(value: unknown): value is string {
   return typeof value === "string" && value.length === 36 && cursor.test(value);
 }
 
+const verificationUncertainties = [
+  "verification-unavailable",
+  "verification-inconclusive",
+  "verification-mismatch",
+  "verification-stale",
+] as const;
+
+/** Why the latest owner-requested observation could not establish current presence. */
+export type VerificationUncertainty =
+  (typeof verificationUncertainties)[number];
+
+/** A verification response carries only public presence or uncertainty. */
+export type BucketVerificationResult =
+  | { kind: "verified-present"; item: InventoryInstance }
+  | {
+      kind: "uncertain";
+      reason: VerificationUncertainty;
+      item: InventoryInstance;
+    };
+
+/** Match the bounded public reasons accepted from the server. */
+function isVerificationUncertainty(
+  value: unknown,
+): value is VerificationUncertainty {
+  return verificationUncertainties.some((reason) => reason === value);
+}
+
 /** Retained presence and observation evidence for one Berth-managed instance. */
 export type InventoryInstance = {
   instance: string;
@@ -14,6 +41,7 @@ export type InventoryInstance = {
   displayName: string;
   region: string;
   namespace?: string;
+  canVerify?: true;
   observedAt: string;
 } & (
   | {
@@ -24,7 +52,10 @@ export type InventoryInstance = {
   | {
       presence: "uncertain";
       lastVerifiedAt: string | null;
-      uncertainty: "create-unresolved" | "delete-unresolved";
+      uncertainty:
+        | "create-unresolved"
+        | "delete-unresolved"
+        | VerificationUncertainty;
     }
 );
 
@@ -51,6 +82,7 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
     displayName,
     region,
     namespace,
+    canVerify,
     presence,
     observedAt,
     lastVerifiedAt,
@@ -68,6 +100,7 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
         !/^[A-Za-z0-9._-]{1,256}$/.test(displayName) ||
         displayName === "." ||
         displayName === "..")) ||
+    (canVerify !== undefined && canVerify !== true) ||
     !validTimestamp(observedAt)
   )
     throw Error("Invalid Inventory instance");
@@ -78,6 +111,7 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
     region,
     observedAt,
     ...(namespace === undefined ? {} : { namespace }),
+    ...(canVerify === true ? { canVerify: true as const } : {}),
   };
   if (
     presence === "verified-present" &&
@@ -88,7 +122,9 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
   if (
     presence === "uncertain" &&
     (lastVerifiedAt === null || validTimestamp(lastVerifiedAt)) &&
-    (uncertainty === "create-unresolved" || uncertainty === "delete-unresolved")
+    (uncertainty === "create-unresolved" ||
+      uncertainty === "delete-unresolved" ||
+      isVerificationUncertainty(uncertainty))
   )
     return { ...identity, presence, lastVerifiedAt, uncertainty };
   throw Error("Invalid Inventory presence");
@@ -118,4 +154,21 @@ export function decodeInventoryPage(
   )
     throw Error("Invalid Inventory page");
   return { offering, coverage, items: decodedItems, next };
+}
+
+/** Decode the result of one explicit verification. */
+export function decodeBucketVerification(
+  value: unknown,
+  instance: string,
+): BucketVerificationResult | { kind: "rejected" } {
+  const { kind, reason, item } = record(value);
+  if (kind === "rejected") return { kind };
+  const row = decodeInventoryInstance(item);
+  if (row.instance !== instance)
+    throw Error("Invalid bucket verification instance");
+  if (kind === "verified-present" && row.presence === "verified-present")
+    return { kind, item: row };
+  if (kind === "uncertain" && isVerificationUncertainty(reason))
+    return { kind, reason, item: row };
+  throw Error("Invalid bucket verification result");
 }

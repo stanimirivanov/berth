@@ -1,9 +1,11 @@
 import { computed, InjectionToken, signal } from "@angular/core";
+import { isInventoryCursor } from "../../contracts/inventory";
 import { isOperationId } from "../operation-id";
 import {
   bucketApprovalPath,
   bucketCancellationPath,
   bucketReviewPath,
+  bucketVerificationPath,
   readBucketReviewName,
 } from "./bucket-review-path";
 import { ownerEvidencePath } from "./owner-evidence-path";
@@ -227,6 +229,31 @@ export function createOwnerSession(
     );
   }
 
+  const canVerifyBucket = computed(
+    () => bucketVerificationPath !== null && status() === "verified",
+  );
+
+  /** Request one read for the exact instance using the current verified owner session. */
+  function verifyBucket<T>(
+    instance: string,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    if (
+      bucketVerificationPath === null ||
+      !canVerifyBucket() ||
+      !isInventoryCursor(instance)
+    ) {
+      return Promise.resolve({ kind: "unavailable" });
+    }
+    return protectedRequest(
+      bucketVerificationPath,
+      JSON.stringify({ instance }),
+      decode,
+      isCurrent,
+    );
+  }
+
   return {
     status,
     canRead,
@@ -238,6 +265,8 @@ export function createOwnerSession(
     approveBucket,
     canCancelBucket,
     cancelBucket,
+    canVerifyBucket,
+    verifyBucket,
   };
 }
 

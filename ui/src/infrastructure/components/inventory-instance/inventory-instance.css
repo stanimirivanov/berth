@@ -2,12 +2,11 @@ berth-inventory-instance {
   display: block;
   overflow-wrap: anywhere;
   .inventory-row {
-    height: auto;
-    padding-block: 0.875rem;
+    display: block;
+    padding: 0.875rem 1rem;
     border-top: 1px solid var(--line);
-  }
-  .inventory-row .mdc-list-item__primary-text {
-    white-space: normal;
+    color: inherit;
+    text-decoration: none;
   }
   .review-label {
     color: var(--accent);

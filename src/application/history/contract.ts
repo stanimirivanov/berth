@@ -27,6 +27,7 @@ const record = Schema.Struct({
       changedAt: timestamp,
     }),
   ),
+  bucketVerifiedAt: Schema.optionalKey(timestamp),
   startedAt: timestamp,
   expiresAt: timestamp,
   outcome: Schema.Literals([
@@ -55,10 +56,11 @@ const record = Schema.Struct({
     Schema.makeFilter(({ requests, mutations }) => mutations <= requests),
   ),
 }).check(
-  Schema.makeFilter(({ kind, budgets, provisioning }) =>
+  Schema.makeFilter(({ kind, budgets, provisioning, bucketVerifiedAt }) =>
     kind === "bucket-provisioning"
       ? budgets.monitoring === undefined && budgets.neon === undefined
-      : provisioning === undefined &&
+      : bucketVerifiedAt === undefined &&
+        provisioning === undefined &&
         budgets.monitoring !== undefined &&
         budgets.neon !== undefined,
   ),

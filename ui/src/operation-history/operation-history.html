@@ -133,7 +133,7 @@
             @if (detail(); as detail) {
               @let selected = detail.record;
               @let managedRetry = selected.kind === "bucket-provisioning";
-              @let showRetry = retryAccessLabel && (!managedRetry || selected.outcome === "needs-reconciliation" || selected.unresolved.mutations > 0 || (selected.outcome === "active" && selected.phase === "bucket" && retryOriginalExpired()));
+              @let showRetry = retryAccessLabel && !selected.bucketVerifiedAt && (!managedRetry || selected.outcome === "needs-reconciliation" || selected.unresolved.mutations > 0 || (selected.outcome === "active" && selected.phase === "bucket" && retryOriginalExpired()));
               @if (reasons().length || showRetry) {
                 <section [class.attention-reasons]="reasons().length > 0" [attr.aria-label]="reasons().length ? 'Attention reasons' : retryAccessLabel">
                   @if (reasons().length) {
@@ -204,6 +204,10 @@
                 } @else if (store.cancellation() === "unavailable") {
                   <p role="alert">Cancellation could not be confirmed. Check the recorded status for the latest result.</p>
                 }
+              }
+              @if (selected.bucketVerifiedAt; as verifiedAt) {
+                <h3>Bucket presence verified</h3>
+                <p>A provider check confirmed the managed instance at <time [attr.datetime]="verifiedAt">{{ verifiedAt | date: 'medium' : 'UTC' }} UTC</time>.</p>
               }
               <h3>Execution window (UTC)</h3>
               <dl>

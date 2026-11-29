@@ -28,11 +28,21 @@ interface Read {
 /** Keep successful data available independently of the next read's outcome. */
 interface State {
   snapshot: Snapshot | null;
+  match: InventoryInstance | null;
   loading: ReadKind | null;
   failure: Read | null;
+  verifying: string | null;
+  verificationNotice: string | null;
 }
 
-const initial: State = { snapshot: null, loading: null, failure: null };
+const initial: State = {
+  snapshot: null,
+  match: null,
+  loading: null,
+  failure: null,
+  verifying: null,
+  verificationNotice: null,
+};
 
 /** Put uncertain instances first and keep the remaining ordering deterministic. */
 function compare(left: InventoryInstance, right: InventoryInstance): number {
@@ -45,11 +55,24 @@ function compare(left: InventoryInstance, right: InventoryInstance): number {
   );
 }
 
+/** A successful keyset page can account for a missing identity inside its bounds. */
+function covers(
+  page: InventoryPage,
+  after: string | null,
+  id: string,
+): boolean {
+  return (
+    page.coverage === "complete" &&
+    (!after || id > after) &&
+    (!page.next || id <= page.next)
+  );
+}
+
 /** Keep rows outside a partial refresh until the reader reaches the end of the offering. */
 function merge(
   previous: Snapshot | null,
   page: InventoryPage,
-  kind: ReadKind,
+  { kind, after }: Read,
 ): Snapshot {
   const earlier = kind === "more" ? previous?.items : undefined;
   const rows = new Map(earlier?.map((row) => [row.instance, row]));
@@ -64,7 +87,10 @@ function merge(
     ...page,
     items: [...rows.values()],
     unrefreshed: page.next
-      ? retained.filter((row) => !rows.has(row.instance))
+      ? retained.filter(
+          (row) =>
+            !rows.has(row.instance) && !covers(page, after, row.instance),
+        )
       : [],
     coverage:
       kind === "more" && previous?.coverage === "incomplete"
@@ -80,10 +106,15 @@ function merge(
 /** Keep read progress and retained browser snapshots private to Infrastructure. */
 export const InventoryStore = signalStore(
   withState(initial),
-  withComputed(({ snapshot }) => ({
+  withComputed(({ snapshot, match }) => ({
     rows: computed(() => {
       const value = snapshot();
-      return value ? [...value.items, ...value.unrefreshed].sort(compare) : [];
+      const reviewed = match();
+      const rows = value ? [...value.items, ...value.unrefreshed] : [];
+      if (reviewed && !rows.some((row) => row.instance === reviewed.instance)) {
+        rows.push(reviewed);
+      }
+      return rows.sort(compare);
     }),
   })),
   withMethods((store) => {
@@ -92,10 +123,12 @@ export const InventoryStore = signalStore(
     let current: Read | null = null;
     let pending: Read | null = null;
     let active = false;
+    let currentVerification: object | null = null;
 
     const unsubscribe = owner.onClear(() => {
       current = null;
       pending = null;
+      currentVerification = null;
       patchState(store, initial);
     });
     inject(DestroyRef).onDestroy(unsubscribe);
@@ -108,14 +141,25 @@ export const InventoryStore = signalStore(
       }
       active = true;
       const isCurrent = () => current === job;
+      const match = store.match();
       try {
         const result = await reader.page(job.after, isCurrent);
         if (!isCurrent() || result.kind === "discarded") {
           return;
         }
         if (result.kind === "success") {
+          const page = result.value;
           patchState(store, {
-            snapshot: merge(store.snapshot(), result.value, job.kind),
+            snapshot: merge(store.snapshot(), page, job),
+            ...(match &&
+            match === store.match() &&
+            covers(page, job.after, match.instance)
+              ? {
+                  match:
+                    page.items.find((row) => row.instance === match.instance) ??
+                    null,
+                }
+              : {}),
           });
         } else {
           patchState(store, { failure: job });
@@ -140,7 +184,7 @@ export const InventoryStore = signalStore(
 
     /** Issue one explicit read for the authorized session. */
     function start(job: Read) {
-      if (!owner.canRead() || store.loading()) {
+      if (!owner.canRead() || store.loading() || store.verifying()) {
         return;
       }
       current = job;
@@ -149,6 +193,69 @@ export const InventoryStore = signalStore(
     }
 
     return {
+      /** Retain the result of an owned-name lookup until a later inventory read covers it. */
+      setMatch(match: InventoryInstance | null) {
+        patchState(store, { match });
+      },
+      /** Reflect the server-returned projection for the same selected row, including paginated rows. */
+      async verify(row: InventoryInstance) {
+        if (
+          !row.canVerify ||
+          !owner.canVerifyBucket() ||
+          store.loading() ||
+          currentVerification
+        ) {
+          return;
+        }
+        const request = {};
+        currentVerification = request;
+        patchState(store, {
+          verifying: row.instance,
+          verificationNotice: null,
+        });
+        try {
+          const result = await reader.verify(
+            row.instance,
+            () => currentVerification === request,
+          );
+          if (currentVerification !== request || result.kind === "discarded") {
+            return;
+          }
+          if (result.kind !== "success" || result.value.kind === "rejected") {
+            patchState(store, {
+              verificationNotice: "Verification could not complete.",
+            });
+            return;
+          }
+          const updated = result.value.item;
+          const snapshot = store.snapshot();
+          const replace = (item: InventoryInstance) =>
+            item.instance === updated.instance ? updated : item;
+          patchState(store, {
+            ...(store.match()?.instance === updated.instance
+              ? { match: updated }
+              : {}),
+            ...(snapshot
+              ? {
+                  snapshot: {
+                    ...snapshot,
+                    items: snapshot.items.map(replace),
+                    unrefreshed: snapshot.unrefreshed.map(replace),
+                  },
+                }
+              : {}),
+            verificationNotice:
+              result.value.kind === "verified-present"
+                ? "Bucket presence verified."
+                : "Check inconclusive.",
+          });
+        } finally {
+          if (currentVerification === request) {
+            currentVerification = null;
+            patchState(store, { verifying: null });
+          }
+        }
+      },
       open() {
         if (!store.snapshot() && !store.failure()) {
           start({ kind: "refresh", after: null });

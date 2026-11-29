@@ -42,6 +42,7 @@ interface RetryRow {
   state: string;
   provider_id: string | null;
   retry_verified_at: Date | null;
+  verification_resolved_at: Date | null;
   removed_at: Date | null;
   retry_closed_at: Date | null;
   latest_retry_create_unresolved: boolean;
@@ -111,7 +112,7 @@ export function postgresBucketRetry(
   ) {
     const { rows } = await sql.query<RetryRow>(
       `SELECT o.id AS operation, o.instance, o.name, o.state, o.provider_id, o.retry_verified_at,
-         o.removed_at, o.retry_closed_at, o.approved_at AS original_approved_at,
+         o.removed_at, o.retry_closed_at, o.verification_resolved_at, o.approved_at AS original_approved_at,
          p.execution_expires_at AS original_cutoff, clock_timestamp() AS now, check_run.*,
          COALESCE(latest.retry IS NOT NULL AND latest.charged_at IS NULL AND latest.resolved_at IS NULL, false)
            AS latest_retry_create_unresolved,
@@ -146,6 +147,15 @@ export function postgresBucketRetry(
       observedAt: row.observed_at?.toISOString() ?? null,
       checks: { used: row.checks, limit: 2 },
     } as const;
+    if (row.verification_resolved_at)
+      return {
+        ...common,
+        stage: "completed",
+        observedAt: row.verification_resolved_at.toISOString(),
+        result: "owned-instance",
+        reason: null,
+        ownerProcedure: null,
+      };
     if (row.id && !row.proof && row.deadline && row.deadline > row.now)
       return {
         ...common,
@@ -321,6 +331,7 @@ export function postgresBucketRetry(
         if (
           row?.state !== "uncertain" ||
           row.retry_verified_at ||
+          row.verification_resolved_at ||
           row.retry_closed_at ||
           row.removed_at ||
           row.phase === "queued" ||
@@ -351,6 +362,8 @@ export function postgresBucketRetry(
                ORDER BY dispatched_at DESC, id DESC LIMIT 1)
              AND NOT EXISTS (SELECT FROM berth_bucket.retry q WHERE q.operation = $1
                  AND q.observed_at IS NULL AND q.deadline > clock_timestamp())
+             AND NOT EXISTS (SELECT FROM berth_bucket.verification v WHERE v.operation = $1
+                 AND v.settled_at IS NULL AND v.deadline > clock_timestamp())
              AND (SELECT count(*) FROM berth_bucket.retry q WHERE q.operation = $1 AND q.scope = $3 AND q.source = source.id) < 2
              AND ($3 = 'after-expiry'
                OR (SELECT count(*) FROM berth_bucket.retry q WHERE q.operation = $1 AND q.scope = $3)
@@ -385,7 +398,9 @@ export function postgresBucketRetry(
           row.proof ||
           row.state !== "uncertain" ||
           row.retry_verified_at ||
-          row.removed_at
+          row.verification_resolved_at ||
+          row.removed_at ||
+          row.provider_id !== read.expectedId
         )
           return row ? status(row) : null;
         const observed = await sql.query<{ observed_at: Date }>(
@@ -485,6 +500,7 @@ export function postgresBucketRetry(
             row.source !== row.proof.dispatch ||
             row.provider_id ||
             row.retry_verified_at ||
+            row.verification_resolved_at ||
             row.removed_at
           )
             return null;
@@ -520,7 +536,7 @@ export function postgresBucketRetry(
         const row = await current(sql, operation);
         if (!row) return null;
         const approved = authorization(row);
-        if (approved) return approved;
+        if (approved && !row.verification_resolved_at) return approved;
         const check = status(row);
         if (check.stage === "completed" && check.result === "owned-instance")
           return {
@@ -629,7 +645,8 @@ export function postgresBucketRetry(
           lease_until = LEAST(a.expires_at, clock_timestamp() + $5::integer * interval '1 millisecond')
           FROM berth_bucket.retry a, berth_bucket.plan p WHERE a.operation = o.id AND p.id = o.plan
             AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
-            AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
+            AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.verification_resolved_at IS NULL
+            AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
             AND a.phase IN ('queued','created') AND a.expires_at > clock_timestamp()
             AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
           RETURNING o.id AS operation, o.lease, a.id AS retry`,
@@ -679,7 +696,8 @@ export function postgresBucketRetry(
               FROM berth_bucket.operation o JOIN berth_bucket.retry a ON a.operation = o.id
                 JOIN berth_bucket.request prior ON prior.id = a.source AND prior.operation = o.id
               WHERE o.id = $1 AND o.lease = $2 AND a.id = $3
-                AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
+                AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.verification_resolved_at IS NULL
+                AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
                 AND a.phase IN ('queued','created') AND a.expires_at > clock_timestamp()
                 AND $4::timestamptz > clock_timestamp() AND o.lease_until > clock_timestamp()
                 AND prior.resolved_at IS NOT NULL AND a.proof->>'kind' = 'create-cannot-complete'
@@ -743,6 +761,7 @@ export function postgresBucketRetry(
               WHERE p.id = o.plan AND (p.tenancy, p.namespace, p.region, p.compartment) = ($6,$7,$8,$9)
                 AND a.id = $3 AND a.operation = o.id AND o.id = $1
                 AND o.lease = $2 AND o.lease_until > clock_timestamp() AND a.expires_at > clock_timestamp()
+                AND o.verification_resolved_at IS NULL
                 AND q.id = $4 AND q.operation = o.id AND q.retry = a.id AND q.lease = $2
                 AND q.charged_at IS NULL AND q.resolved_at IS NULL
                 AND (q.action = 'create' AND a.phase = 'creating' AND o.provider_id IS NULL

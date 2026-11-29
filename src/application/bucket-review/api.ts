@@ -8,10 +8,15 @@ import {
   bucketApprovalPath,
   bucketCancellationPath,
   bucketReviewPath,
+  bucketVerificationPath,
   readBucketReviewName,
 } from "../../../contracts/bucket-review-path.ts";
-
 import { isOperationId } from "../../../contracts/history-fields.ts";
+import {
+  type BucketVerificationResult,
+  decodeBucketVerification,
+  isInventoryCursor,
+} from "../../../contracts/inventory.ts";
 import { boundedJson, requestBodySignal } from "../../http/bounded-json.ts";
 
 const tokenShape = /^[A-Za-z0-9_-]{32,128}$/;
@@ -22,6 +27,7 @@ export function bucketReviewApi(
   review: (name: string) => Promise<BucketPlanReview>,
   approve?: (id: string) => Promise<BucketApproval | null>,
   cancel?: (operation: string) => Promise<boolean>,
+  verify?: (instance: string) => Promise<BucketVerificationResult | null>,
 ) {
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const expected = digest(`Bearer ${token}`);
@@ -49,7 +55,15 @@ export function bucketReviewApi(
                 run: async (id: string) =>
                   (await cancel(id)) ? { kind: "cancelled" } : null,
               }
-            : undefined;
+            : url.pathname === bucketVerificationPath && verify
+              ? {
+                  field: "instance",
+                  run: async (instance: string) => {
+                    const result = await verify(instance);
+                    return result && decodeBucketVerification(result, instance);
+                  },
+                }
+              : undefined;
       if (url.pathname !== bucketReviewPath && !action)
         return reply({ error: "not-found" }, 404);
       const method = action ? "POST" : "GET";
@@ -92,7 +106,13 @@ export function bucketReviewApi(
           )
             throw Error();
           id = (body as Record<string, unknown>)[action.field];
-          if (!isOperationId(id)) throw Error();
+          if (
+            typeof id !== "string" ||
+            !(action.field === "instance"
+              ? isInventoryCursor(id)
+              : isOperationId(id))
+          )
+            throw Error();
         } catch {
           return reply({ kind: "rejected" }, 400);
         }

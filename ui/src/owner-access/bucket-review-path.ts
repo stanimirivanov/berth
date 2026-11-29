@@ -3,5 +3,6 @@ export {
   bucketApprovalPath,
   bucketCancellationPath,
   bucketReviewPath,
+  bucketVerificationPath,
   readBucketReviewName,
 } from "../../contracts/bucket-review-path";

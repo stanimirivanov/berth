@@ -11,11 +11,15 @@ import type {
   RequestActivity,
   ReviewEvidence,
 } from "../bucket-review/contract.ts";
-import { reviewBucket } from "../bucket-review/review.ts";
+import {
+  reviewBucket,
+  verificationRequestDeadline,
+} from "../bucket-review/review.ts";
 import { isStorageTarget } from "../oci-storage/contract.ts";
 import {
   type BucketScope,
   type ProvisioningStore,
+  type QualifyBucketVerification,
   type QualifyCreation,
   type ScopedBucketReviewEvidence,
   type ScopedBucketReviewReader,
@@ -163,8 +167,24 @@ export function bucketProvisioning(
     };
   };
 
+  /** Verify uses current tenancy request evidence for an instance already selected by the ledger. */
+  const qualifiesVerification: QualifyBucketVerification = async (
+    name,
+    now,
+    activity,
+  ) => {
+    const source = await evidenceReader.read(name, now);
+    if (
+      source.target.tenancy !== scope.tenancy ||
+      source.target.region !== scope.region
+    )
+      return null;
+    return verificationRequestDeadline(withLedger(source, activity), now);
+  };
+
   return {
     qualifies,
+    qualifiesVerification,
     /** Keep known managed names linked to the original instance or its unresolved operation. */
     review(name: string): Promise<BucketPlanReview> {
       return store.admission(async (view) => {
