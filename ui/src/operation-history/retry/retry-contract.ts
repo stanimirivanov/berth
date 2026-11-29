@@ -1,4 +1,8 @@
 import {
+  monthlyAllowance,
+  storageAllowance,
+} from "../../../../contracts/oci-storage.js";
+import {
   validApprovalChronology,
   validProposalChronology,
   validRetryTimestamp,
@@ -61,6 +65,8 @@ export const reasons = {
   "read-access-unavailable":
     "The provider read credential could not verify this operation.",
   "normal-budget-exhausted": "The original normal request budget is exhausted.",
+  "retry-capacity-exhausted":
+    "The provider confirmed that the earlier create cannot complete. The bounded Retry attempts are spent.",
   "ownership-conflict":
     "The provider evidence does not establish ownership of this bucket.",
   "evidence-unavailable": "Berth could not confirm the retained evidence.",
@@ -124,6 +130,7 @@ type RetryProposal = ProposalFields &
           reference: string;
         };
         limits: { normal: 2; cleanup: 40 };
+        headroom: { storageBytes: number; monthlyRequests: number };
       }
     | {
         kind?: never;
@@ -171,9 +178,8 @@ export type RetryStatus =
       scope: "original-window" | "after-expiry";
       observedAt: string;
     }
-  | {
+  | ({
       operation: string;
-      kind?: "bucket-provisioning";
       observedAt?: string;
       stage: "continuing-provisioning" | "completed" | "needs-attention";
       scope: "after-expiry";
@@ -185,7 +191,13 @@ export type RetryStatus =
       approvedAt: string;
       startsAt: string;
       expiresAt: string;
-    };
+    } & (
+      | {
+          kind: "bucket-provisioning";
+          requests: { spent: number; unresolved: number };
+        }
+      | { kind?: never }
+    ));
 
 /** Require an object before reading a wire field. */
 function object(value: unknown): Record<string, unknown> {
@@ -285,17 +297,23 @@ export function retryStatus(
     ) {
       throw Error();
     }
-    const approval = {
+    const approvalBase = {
       operation,
       continuation: id,
       scope: "after-expiry",
       authorization: "approved",
       ownerProcedure: link,
-      ...(managed ? { kind: "bucket-provisioning" as const } : {}),
       approvedAt,
       startsAt,
       expiresAt,
     } as const;
+    const approval = managed
+      ? {
+          ...approvalBase,
+          kind: "bucket-provisioning" as const,
+          requests: retryAccounting(value.requests),
+        }
+      : approvalBase;
     if (stage === "completed" && progress === "completed" && reason === null) {
       if (managed && !validRetryTimestamp(value.observedAt)) {
         throw Error();
@@ -411,7 +429,13 @@ function decodeProposal(
     approveBy,
   };
   if (managed) {
-    if (limits.normal !== 2 || !isOperationId(reference)) {
+    const { storageBytes, monthlyRequests } = object(value.headroom);
+    if (
+      limits.normal !== 2 ||
+      !isOperationId(reference) ||
+      !wholeNumber(storageBytes, 1, storageAllowance) ||
+      !wholeNumber(monthlyRequests, limits.normal, monthlyAllowance.requests)
+    ) {
       throw Error();
     }
     return {
@@ -419,6 +443,7 @@ function decodeProposal(
       kind: "bucket-provisioning",
       limits: { normal: limits.normal, cleanup: limits.cleanup },
       evidence: { observedAt, allowanceCheckedAt, reference },
+      headroom: { storageBytes, monthlyRequests },
     };
   }
   if (
@@ -443,6 +468,29 @@ function decodeProposal(
       attemptsPerAction: limits.attemptsPerAction,
     },
   };
+}
+
+/** Accept a nonnegative integer within the limits of the projected meter or request budget. */
+function wholeNumber(
+  value: unknown,
+  min: number,
+  max: number,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
+/** Validate the recorded request spend of the separately authorized action. */
+function retryAccounting(raw: unknown) {
+  const { spent, unresolved } = object(raw);
+  if (!wholeNumber(spent, 0, 2) || !wholeNumber(unresolved, 0, spent)) {
+    throw Error();
+  }
+  return { spent, unresolved };
 }
 
 /** Convert a known code to a displayable reason without accepting text from upstream. */
@@ -506,7 +554,8 @@ export function canCheckProvider(
       (!("checksUsed" in snapshot) ||
         snapshot.checksUsed !== 2 ||
         (snapshot.checkedScope === "original-window" && originalExpired)) &&
-      snapshot.reason !== "operation-completed"
+      snapshot.reason !== "operation-completed" &&
+      snapshot.reason !== "retry-capacity-exhausted"
     );
   }
   return (

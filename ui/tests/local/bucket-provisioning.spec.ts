@@ -396,6 +396,8 @@ test("History Retry shows exact post-expiry work and restores its linked result 
     await expect(retry).toContainText("Create the private Standard bucket");
     await expect(retry).toContainText("Verify the exact bucket");
     await expect(retry).toContainText("Protected cleanup reserve");
+    await expect(retry).toContainText("3,000,000,000 bytes");
+    await expect(retry).toContainText("2,448 requests");
     await expectNoAxeViolations(page);
     await retry.getByRole("button", { name: "Approve proposal" }).click();
     await expect(retry).toContainText("Continuing provisioning");

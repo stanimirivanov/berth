@@ -3,6 +3,10 @@ import {
   type BucketPlanReview,
   bucketExecutionWindowMs,
 } from "../../../contracts/bucket-review.ts";
+import {
+  decodeStorageSnapshot,
+  qualifiedOciAllowances,
+} from "../../../contracts/oci-storage.ts";
 import type {
   RequestActivity,
   ReviewEvidence,
@@ -116,18 +120,38 @@ export function bucketProvisioning(
       minimumRequests,
     );
     if (review.kind !== "plan") return { kind: "changed" };
-    if (review.validUntil === null) return { kind: "waiting" };
-    const meter = current.allowances?.monthly?.requests.reading;
+    if (
+      review.validUntil === null ||
+      review.storage.status !== "current" ||
+      review.requests.status !== "current" ||
+      !current.allowances
+    )
+      return { kind: "waiting" };
+    const meters = qualifiedOciAllowances(
+      decodeStorageSnapshot(current.allowances),
+      now,
+    );
+    const headroom = {
+      storageBytes: review.storage.remaining,
+      monthlyRequests: review.requests.remaining,
+    };
     const evidenceKey = createHash("sha256")
       .update(
         JSON.stringify([
-          current.bucket?.kind,
-          current.allowances?.reading?.usedBytes,
-          current.allowances?.reading?.source,
-          meter?.periodStart,
-          meter?.used,
-          meter?.source,
-          meter?.coverage,
+          plan.scope,
+          plan.name,
+          review.access,
+          review.tier,
+          review.limits.cleanup,
+          current.bucket?.observedAt,
+          review.accountExpiresAt,
+          meters.storage,
+          meters.requests,
+          headroom,
+          review.requests.unreported,
+          review.requests.uncertain,
+          review.requests.reserved,
+          minimumRequests,
         ]),
       )
       .digest("hex");
@@ -135,6 +159,7 @@ export function bucketProvisioning(
       kind: "qualified",
       deadline: Date.parse(review.validUntil),
       evidenceKey,
+      headroom,
     };
   };
 

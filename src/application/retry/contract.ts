@@ -61,6 +61,7 @@ const status = Schema.Union([
       "read-scope-unavailable",
       "read-access-unavailable",
       "normal-budget-exhausted",
+      "retry-capacity-exhausted",
       "ownership-conflict",
       "evidence-unavailable",
       "newer-removal-recorded",

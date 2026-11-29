@@ -6,10 +6,10 @@ import type {
   BucketRetryLedger,
   BucketRetryProof,
   BucketScope,
+  CreationQualification,
   QualifyCreation,
 } from "../../application/bucket-provisioning/contract.ts";
 import type { RetryStatus } from "../../application/retry/contract.ts";
-import { untilAborted } from "../../http/bounded-json.ts";
 
 /** The entry point injects one connection per read or short write transaction. */
 export interface BucketDatabase {
@@ -24,6 +24,15 @@ const ownerProcedure =
 const continuationProcedure =
   "https://github.com/stanimirivanov/berth/blob/main/docs/trial/retry-continuation.md";
 const maxReadMs = 2500;
+const activeRetryPhases = "('queued','creating','created')";
+const expiredRetry = `a.phase IN ${activeRetryPhases}
+  AND (a.expires_at <= clock_timestamp()
+    OR a.phase = 'queued' AND a.creation_cutoff <= clock_timestamp()
+    OR (o.lease_until <= clock_timestamp()
+      AND EXISTS (SELECT FROM berth_bucket.request q
+        WHERE q.retry = a.id AND q.charged_at IS NULL AND q.resolved_at IS NULL)))`;
+const stoppedPhase =
+  "CASE WHEN a.phase = 'queued' THEN 'stopped' ELSE 'uncertain' END";
 
 /** Retain the operation and the latest check as a single status view. */
 interface RetryRow {
@@ -34,6 +43,8 @@ interface RetryRow {
   provider_id: string | null;
   retry_verified_at: Date | null;
   removed_at: Date | null;
+  retry_closed_at: Date | null;
+  latest_retry_create_unresolved: boolean;
   original_approved_at: Date;
   original_cutoff: Date;
   now: Date;
@@ -58,6 +69,11 @@ interface RetryRow {
   expires_at: Date | null;
   approved_at: Date | null;
   evidence_key: string | null;
+  headroom:
+    | Extract<CreationQualification, { kind: "qualified" }>["headroom"]
+    | null;
+  spent: 0 | 1 | 2;
+  unresolved: 0 | 1 | 2;
   checks: 0 | 1 | 2;
 }
 
@@ -95,15 +111,24 @@ export function postgresBucketRetry(
   ) {
     const { rows } = await sql.query<RetryRow>(
       `SELECT o.id AS operation, o.instance, o.name, o.state, o.provider_id, o.retry_verified_at,
-         o.removed_at, o.approved_at AS original_approved_at, p.execution_expires_at AS original_cutoff,
-         clock_timestamp() AS now, check_run.*,
+         o.removed_at, o.retry_closed_at, o.approved_at AS original_approved_at,
+         p.execution_expires_at AS original_cutoff, clock_timestamp() AS now, check_run.*,
+         COALESCE(latest.retry IS NOT NULL AND latest.charged_at IS NULL AND latest.resolved_at IS NULL, false)
+           AS latest_retry_create_unresolved,
          (SELECT count(*)::int FROM berth_bucket.retry c
-           WHERE c.operation = o.id AND c.scope = check_run.scope AND c.source = check_run.source) AS checks
+           WHERE c.operation = o.id AND c.scope = check_run.scope AND c.source = check_run.source) AS checks,
+         (SELECT count(*)::int FROM berth_bucket.request q WHERE q.retry = check_run.id) AS spent,
+         (SELECT count(*)::int FROM berth_bucket.request q
+           WHERE q.retry = check_run.id AND q.charged_at IS NULL AND q.resolved_at IS NULL) AS unresolved
        FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
-       LEFT JOIN LATERAL (SELECT r.id, r.scope, r.source, r.started_at, r.deadline, r.observed_at, r.proof,
-           r.phase, r.proposal_at, r.approve_by, r.creation_cutoff, r.expires_at, r.approved_at, r.evidence_key
-           FROM berth_bucket.retry r WHERE r.operation = o.id AND ($6::uuid IS NULL OR r.id = $6)
-           ORDER BY r.started_at DESC, r.id DESC LIMIT 1) check_run ON true
+       LEFT JOIN LATERAL (SELECT q.retry, q.charged_at, q.resolved_at
+           FROM berth_bucket.request q WHERE q.operation = o.id AND q.action = 'create'
+           ORDER BY q.dispatched_at DESC, q.id DESC LIMIT 1) latest ON true
+       LEFT JOIN LATERAL (SELECT a.id, a.scope, a.source, a.started_at, a.deadline, a.observed_at, a.proof,
+           CASE WHEN ${expiredRetry} THEN ${stoppedPhase} ELSE a.phase END AS phase,
+           a.proposal_at, a.approve_by, a.creation_cutoff, a.expires_at, a.approved_at, a.evidence_key, a.headroom
+           FROM berth_bucket.retry a WHERE a.operation = o.id AND ($6::uuid IS NULL OR a.id = $6)
+           ORDER BY a.started_at DESC, a.id DESC LIMIT 1) check_run ON true
        WHERE o.id = $1 AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)`,
       [operation, ...target, retry],
     );
@@ -130,6 +155,8 @@ export function postgresBucketRetry(
         ownerProcedure: null,
       };
     if (
+      !row.latest_retry_create_unresolved &&
+      !row.retry_closed_at &&
       row.observed_at &&
       (row.proof?.kind === "present" ||
         row.proof?.kind === "create-cannot-complete")
@@ -150,54 +177,84 @@ export function postgresBucketRetry(
       reason:
         row.proof?.kind === "ownership-conflict"
           ? "ownership-conflict"
-          : row.id && !row.proof
-            ? "check-interrupted"
-            : row.proof
-              ? "unresolved-prior-write"
-              : row.state === "uncertain"
-                ? "unresolved-prior-write"
-                : row.state === "succeeded"
-                  ? "operation-completed"
-                  : "operation-busy",
+          : row.latest_retry_create_unresolved
+            ? "unresolved-prior-write"
+            : row.retry_closed_at
+              ? "retry-capacity-exhausted"
+              : row.id && !row.proof
+                ? "check-interrupted"
+                : row.proof
+                  ? "unresolved-prior-write"
+                  : row.state === "uncertain"
+                    ? "unresolved-prior-write"
+                    : row.state === "succeeded"
+                      ? "operation-completed"
+                      : "operation-busy",
       ownerProcedure,
     };
   }
 
-  /** Keep a qualification read within the short transaction even when its source stalls. */
-  async function currentQualification(
+  /** Qualify using bounded SQL reads followed by the evidence callback. */
+  function currentQualification(
     sql: BucketDatabase,
     row: RetryRow,
     qualifies: QualifyCreation,
   ) {
-    try {
-      return await untilAborted(AbortSignal.timeout(maxReadMs), () =>
-        access.qualify(
-          sql,
-          row.operation,
-          row.now.getTime(),
-          qualifies,
-          row.scope === "after-expiry",
-        ),
-      );
-    } catch {
-      return { kind: "waiting" } as const;
-    }
+    return access.qualify(
+      sql,
+      row.operation,
+      row.now.getTime(),
+      qualifies,
+      row.scope === "after-expiry",
+    );
   }
 
-  /** Close expired Retry authority and retain any send which may still complete. */
+  /** Release only exact terminal absence with no remaining proposal, authority or eligible check. */
+  async function closeResolved(sql: BucketDatabase) {
+    await sql.query(
+      `WITH closable AS (
+        SELECT o.id
+        FROM berth_bucket.operation o
+        JOIN berth_bucket.plan p ON p.id = o.plan
+        JOIN LATERAL (
+          SELECT q.id, q.resolved_at
+          FROM berth_bucket.request q WHERE q.operation = o.id AND q.action = 'create'
+          ORDER BY q.dispatched_at DESC, q.id DESC LIMIT 1
+        ) latest ON true
+        JOIN LATERAL (
+          SELECT a.proof, a.source
+          FROM berth_bucket.retry a WHERE a.operation = o.id
+          ORDER BY a.started_at DESC, a.id DESC LIMIT 1
+        ) observed ON true
+        WHERE o.tenancy = $1 AND o.state = 'uncertain' AND o.retry_verified_at IS NULL
+          AND o.retry_closed_at IS NULL AND o.removed_at IS NULL AND o.provider_id IS NULL
+          AND latest.resolved_at IS NOT NULL AND observed.source = latest.id
+          AND observed.proof->>'kind' = 'create-cannot-complete'
+          AND observed.proof->>'dispatch' = latest.id::text
+          AND NOT EXISTS (SELECT FROM berth_bucket.request q
+            WHERE q.operation = o.id AND q.action = 'create' AND q.charged_at IS NULL AND q.resolved_at IS NULL)
+          AND NOT EXISTS (SELECT FROM berth_bucket.retry a WHERE a.operation = o.id
+            AND (a.phase IN ${activeRetryPhases}
+              OR a.phase IS NULL AND a.headroom IS NOT NULL AND a.approve_by > clock_timestamp()))
+          AND ((SELECT count(*) FROM berth_bucket.request q WHERE q.operation = o.id AND q.action = 'create') >= 3
+            OR p.execution_expires_at <= clock_timestamp() AND (SELECT count(*) FROM berth_bucket.retry a
+              WHERE a.operation = o.id AND a.scope = 'after-expiry' AND a.source = latest.id) >= 2)
+      ) UPDATE berth_bucket.operation o
+        SET retry_closed_at = clock_timestamp(), lease = NULL, lease_until = NULL
+        FROM closable WHERE o.id = closable.id`,
+      [scope.tenancy],
+    );
+  }
+
+  /** Close expired Retry authority while retaining any send which may still complete. */
   async function expireRetry(sql: BucketDatabase) {
     await sql.query(
-      `UPDATE berth_bucket.retry a SET phase = CASE WHEN phase = 'queued' THEN 'stopped' ELSE 'uncertain' END
-        FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
-        WHERE a.operation = o.id AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
-          AND a.phase IN ('queued','creating','created')
-          AND (a.expires_at <= clock_timestamp()
-            OR a.phase = 'queued' AND a.creation_cutoff <= clock_timestamp()
-            OR (o.lease_until <= clock_timestamp()
-              AND EXISTS (SELECT FROM berth_bucket.request q
-                WHERE q.retry = a.id AND q.charged_at IS NULL AND q.resolved_at IS NULL)))`,
-      target,
+      `UPDATE berth_bucket.retry a SET phase = ${stoppedPhase}
+        FROM berth_bucket.operation o
+        WHERE a.operation = o.id AND o.tenancy = $1 AND ${expiredRetry}`,
+      [scope.tenancy],
     );
+    await closeResolved(sql);
   }
 
   /** Project one immutable linked authorization with its current recorded progress. */
@@ -214,6 +271,7 @@ export function postgresBucketRetry(
       startsAt: row.proposal_at.toISOString(),
       expiresAt: row.expires_at.toISOString(),
       ownerProcedure: continuationProcedure,
+      requests: { spent: row.spent, unresolved: row.unresolved },
     } as const;
     if (row.phase === "succeeded")
       return {
@@ -234,7 +292,9 @@ export function postgresBucketRetry(
         ...common,
         stage: "needs-attention",
         progress: "stopped",
-        reason: "execution-stopped",
+        reason: row.latest_retry_create_unresolved
+          ? "unresolved-prior-write"
+          : "execution-stopped",
       } as const;
     return {
       ...common,
@@ -261,11 +321,15 @@ export function postgresBucketRetry(
         if (
           row?.state !== "uncertain" ||
           row.retry_verified_at ||
+          row.retry_closed_at ||
           row.removed_at ||
           row.phase === "queued" ||
           row.phase === "creating" ||
           row.phase === "created" ||
-          (row.approve_by && row.approve_by > row.now && row.phase === null)
+          (row.headroom &&
+            row.approve_by &&
+            row.approve_by > row.now &&
+            row.phase === null)
         )
           return null;
         const now = row.now.getTime();
@@ -378,7 +442,7 @@ export function postgresBucketRetry(
               const cutoff = Math.min(expires - 1000, qualification.deadline);
               await sql.query(
                 `UPDATE berth_bucket.retry SET proposal_at = $2, approve_by = $3,
-                  creation_cutoff = $4, expires_at = $5, evidence_key = $6
+                  creation_cutoff = $4, expires_at = $5, evidence_key = $6, headroom = $7
                   WHERE id = $1 AND $3 > clock_timestamp()`,
                 [
                   read.id,
@@ -387,18 +451,22 @@ export function postgresBucketRetry(
                   new Date(cutoff),
                   new Date(expires),
                   qualification.evidenceKey,
+                  qualification.headroom,
                 ],
               );
             }
           }
         }
-        return status({ ...row, proof, observed_at: at });
+        await closeResolved(sql);
+        const retained = await current(sql, operation);
+        return retained ? status(retained) : null;
       });
     },
     /** Restore Retry without provider I/O or approve one current, exact saved proposal. */
     continuation(operation, proposal, session, qualifies) {
       if (proposal) {
         return access.transaction(async (sql) => {
+          await expireRetry(sql);
           const retained = await current(sql, operation, proposal);
           if (!retained || retained.id !== proposal) return null;
           const receipt = authorization(retained);
@@ -410,6 +478,8 @@ export function postgresBucketRetry(
             session.expiresAt <= row.now.getTime() ||
             session.issuedAt < row.original_cutoff.getTime() ||
             !row.approve_by ||
+            !row.headroom ||
+            row.retry_closed_at ||
             row.approve_by <= row.now ||
             row.proof?.kind !== "create-cannot-complete" ||
             row.source !== row.proof.dispatch ||
@@ -427,6 +497,7 @@ export function postgresBucketRetry(
               "UPDATE berth_bucket.retry SET phase = 'stopped' WHERE id = $1",
               [proposal],
             );
+            await closeResolved(sql);
             return null;
           }
           const { rows } = await sql.query<{ approved_at: Date }>(
@@ -488,6 +559,7 @@ export function postgresBucketRetry(
           row.approve_by &&
           row.creation_cutoff &&
           row.expires_at &&
+          row.headroom &&
           row.observed_at &&
           row.approve_by > row.now &&
           row.phase === null
@@ -508,6 +580,7 @@ export function postgresBucketRetry(
               reference: row.id,
             },
             limits: { normal: 2, cleanup: 40 },
+            headroom: row.headroom,
             steps: ["create-bucket", "verify-bucket"],
           };
         if (check.stage === "checking-provider")
@@ -517,16 +590,21 @@ export function postgresBucketRetry(
             reason: "reconciliation-in-progress",
             ownerProcedure: continuationProcedure,
           };
-        const stopped =
-          row.phase === "stopped" && row.proposal_at
-            ? "preparation-changed"
-            : row.approve_by && row.approve_by <= row.now
-              ? "proposal-expired"
-              : row.proof?.kind === "create-cannot-complete"
-                ? "allowance-evidence-unqualified"
-                : row.id
-                  ? "reconciliation-stopped"
-                  : "reconciliation-required";
+        const stopped = row.latest_retry_create_unresolved
+          ? "unresolved-prior-write"
+          : row.retry_closed_at
+            ? "retry-capacity-exhausted"
+            : row.phase === "stopped"
+              ? row.proposal_at
+                ? "preparation-changed"
+                : "execution-stopped"
+              : row.approve_by && row.approve_by <= row.now
+                ? "proposal-expired"
+                : row.proof?.kind === "create-cannot-complete"
+                  ? "allowance-evidence-unqualified"
+                  : row.id
+                    ? "reconciliation-stopped"
+                    : "reconciliation-required";
         return {
           operation,
           stage: "needs-attention",
@@ -539,6 +617,7 @@ export function postgresBucketRetry(
 
   return {
     ...ledger,
+    expire: expireRetry,
     /** Lease one eligible Retry under the same delivery receipt and tenancy lock. */
     async claim(
       sql: BucketDatabase,
@@ -550,7 +629,7 @@ export function postgresBucketRetry(
           lease_until = LEAST(a.expires_at, clock_timestamp() + $5::integer * interval '1 millisecond')
           FROM berth_bucket.retry a, berth_bucket.plan p WHERE a.operation = o.id AND p.id = o.plan
             AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
-            AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.removed_at IS NULL
+            AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
             AND a.phase IN ('queued','created') AND a.expires_at > clock_timestamp()
             AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
           RETURNING o.id AS operation, o.lease, a.id AS retry`,
@@ -580,7 +659,8 @@ export function postgresBucketRetry(
             ? row.expires_at
             : qualification?.kind === "qualified" &&
                 (row.scope === "original-window" ||
-                  row.evidence_key === qualification.evidenceKey)
+                  (row.headroom !== null &&
+                    row.evidence_key === qualification.evidenceKey))
               ? new Date(
                   Math.min(
                     qualification.deadline,
@@ -599,7 +679,7 @@ export function postgresBucketRetry(
               FROM berth_bucket.operation o JOIN berth_bucket.retry a ON a.operation = o.id
                 JOIN berth_bucket.request prior ON prior.id = a.source AND prior.operation = o.id
               WHERE o.id = $1 AND o.lease = $2 AND a.id = $3
-                AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.removed_at IS NULL
+                AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
                 AND a.phase IN ('queued','created') AND a.expires_at > clock_timestamp()
                 AND $4::timestamptz > clock_timestamp() AND o.lease_until > clock_timestamp()
                 AND prior.resolved_at IS NOT NULL AND a.proof->>'kind' = 'create-cannot-complete'
@@ -644,6 +724,7 @@ export function postgresBucketRetry(
             [claim.operation, claim.lease, claim.retry],
           );
         }
+        await closeResolved(sql);
         return null;
       });
     },

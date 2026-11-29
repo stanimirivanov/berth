@@ -1,6 +1,10 @@
 import * as Schema from "effect/Schema";
 import { isBucketName } from "../../../contracts/bucket-review-path.ts";
 import {
+  monthlyAllowance,
+  storageAllowance,
+} from "../../../contracts/oci-storage.ts";
+import {
   validApprovalChronology,
   validProposalChronology,
 } from "../../../contracts/retry-timing.ts";
@@ -37,6 +41,9 @@ const stop = Schema.Union([
       "allowance-evidence-unqualified",
       "credential-evidence-unqualified",
       "cleanup-evidence-unqualified",
+      "unresolved-prior-write",
+      "retry-capacity-exhausted",
+      "execution-stopped",
     ]),
     ownerProcedure,
   }),
@@ -110,6 +117,18 @@ const bucketProposal = Schema.Struct({
     Schema.Literal("create-bucket"),
     Schema.Literal("verify-bucket"),
   ]),
+  headroom: Schema.Struct({
+    storageBytes: Schema.Number.check(
+      Schema.isInt(),
+      Schema.isGreaterThan(0),
+      Schema.isLessThanOrEqualTo(storageAllowance),
+    ),
+    monthlyRequests: Schema.Number.check(
+      Schema.isInt(),
+      Schema.isGreaterThanOrEqualTo(2),
+      Schema.isLessThanOrEqualTo(monthlyAllowance.requests),
+    ),
+  }),
 }).check(Schema.makeFilter(validProposalChronology));
 const approvalFields = {
   operation: retryId,
@@ -121,6 +140,12 @@ const approvalFields = {
   expiresAt: retryTimestamp,
   ownerProcedure,
   kind: Schema.optionalKey(Schema.Literal("bucket-provisioning")),
+  requests: Schema.optionalKey(
+    Schema.Struct({
+      spent: Schema.Literals([0, 1, 2]),
+      unresolved: Schema.Literals([0, 1, 2]),
+    }).check(Schema.makeFilter(({ spent, unresolved }) => unresolved <= spent)),
+  ),
 };
 const approval = Schema.Union([
   Schema.Struct({
@@ -145,16 +170,23 @@ const approval = Schema.Union([
       "source-changed",
       "activation-expired",
       "execution-stopped",
+      "unresolved-prior-write",
     ]),
   }),
-]).check(Schema.makeFilter(validApprovalChronology));
+]).check(
+  Schema.makeFilter(validApprovalChronology),
+  Schema.makeFilter(
+    ({ kind, requests }) =>
+      (kind === "bucket-provisioning") === (requests !== undefined),
+  ),
+);
 
 /** Decode a status read, keeping private retained and provider fields out of the UI. */
 export const decodeContinuation = Schema.decodeUnknownSync(
   Schema.NullOr(
     Schema.Union([
-      stop,
       approval,
+      stop,
       Schema.Struct({
         operation: retryId,
         stage: Schema.Literals(["continuing-provisioning", "completed"]),

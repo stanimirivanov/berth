@@ -1,4 +1,4 @@
-import { DatePipe } from "@angular/common";
+import { DatePipe, DecimalPipe } from "@angular/common";
 import {
   afterRenderEffect,
   ChangeDetectionStrategy,
@@ -26,7 +26,13 @@ import { RetryStore } from "./retry-store";
 /** Owner-only Retry controls scoped to one History detail. */
 @Component({
   selector: "berth-retry-panel",
-  imports: [DatePipe, MatButtonModule, MatFormFieldModule, MatInputModule],
+  imports: [
+    DatePipe,
+    DecimalPipe,
+    MatButtonModule,
+    MatFormFieldModule,
+    MatInputModule,
+  ],
   providers: [RetryStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./retry-panel.html",

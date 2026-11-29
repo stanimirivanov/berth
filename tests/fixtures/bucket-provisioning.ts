@@ -58,9 +58,30 @@ export function bucketProviderFixture() {
   return { provider, calls, observations };
 }
 
+/** Retain one saved synthetic observation between collection runs. */
+export function savedBucketReviewFixtureReader() {
+  const observations = new Map<
+    string,
+    {
+      at: number;
+      evidence: Awaited<ReturnType<typeof bucketReviewFixtureReader.read>>;
+    }
+  >();
+  return {
+    async read(name: string, now: number) {
+      const saved = observations.get(name);
+      if (saved && now - saved.at < 120_000)
+        return structuredClone(saved.evidence);
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      observations.set(name, { at: now, evidence });
+      return structuredClone(evidence);
+    },
+  };
+}
+
 /** Install the local schema on the explicitly selected disposable loopback database. */
 export async function bucketProvisioningFixture(
-  evidence: ScopedBucketReviewReader = bucketReviewFixtureReader,
+  evidence: ScopedBucketReviewReader = savedBucketReviewFixtureReader(),
   provider: BucketProvider = bucketProviderFixture().provider,
   leaseMs = 20_000,
   legacyApproval?: { operation: string; name: string; expiresAt: string },
@@ -132,12 +153,12 @@ export async function bucketProvisioningFixture(
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, lease, action, retry, dispatched_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
-      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at)
+      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at, retry_closed_at)
         ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT UPDATE (charged_at, observation, resolved_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, session, scope, source, started_at, deadline)
         ON berth_bucket.retry TO berth_bucket_fixture_writer;
-      GRANT UPDATE (proof, observed_at, proposal_at, approve_by, creation_cutoff, expires_at, approved_at, phase, evidence_key)
+      GRANT UPDATE (proof, observed_at, proposal_at, approve_by, creation_cutoff, expires_at, approved_at, phase, evidence_key, headroom)
         ON berth_bucket.retry TO berth_bucket_fixture_writer;
       GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO berth_bucket_fixture_removal;
       COMMIT;`);

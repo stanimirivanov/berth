@@ -28,6 +28,7 @@ export function bucketRetryActions(
       const signal = AbortSignal.timeout(remaining);
       try {
         proof = await untilAborted(signal, async () => {
+          if (performance.now() - started >= read.remainingMs) throw Error();
           const observed: BucketCheck = provider.inspect
             ? await provider.inspect(read.target, read.source, signal)
             : {

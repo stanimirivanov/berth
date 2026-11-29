@@ -44,6 +44,12 @@
       }
       @if ("continuation" in snapshot) {
         <p>Recorded continuation <span class="identifier">{{ snapshot.continuation }}</span></p>
+        @if (snapshot.kind === "bucket-provisioning") {
+          <dl>
+            <dt>Retry execution requests spent</dt><dd>{{ snapshot.requests.spent }} / 2</dd>
+            <dt>Unresolved Retry execution requests</dt><dd>{{ snapshot.requests.unresolved }}</dd>
+          </dl>
+        }
         @if (snapshot.progress === "awaiting-activation") {
           <p>Approval recorded. The separately authorized executor still needs activation.</p>
         }
@@ -74,6 +80,13 @@
           }
           <dt>Evidence reference</dt><dd class="identifier">{{ snapshot.evidence.reference }}</dd>
         </dl>
+        @if (snapshot.kind === "bucket-provisioning") {
+          <h5>Verified shared headroom</h5>
+          <dl>
+            <dt>Storage remaining</dt><dd>{{ snapshot.headroom.storageBytes | number }} bytes</dd>
+            <dt>Monthly Object Storage requests remaining</dt><dd>{{ snapshot.headroom.monthlyRequests | number }} requests</dd>
+          </dl>
+        }
         <h5>Request limits</h5>
         <dl>
           <dt>Normal Object Storage</dt><dd>{{ snapshot.limits.normal }}</dd>

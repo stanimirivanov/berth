@@ -116,7 +116,12 @@ export interface SavedBucketPlan {
 
 /** A current reading either permits a bounded commit, blocks it, or supersedes the exact plan. */
 export type CreationQualification =
-  | { kind: "qualified"; deadline: number; evidenceKey: string }
+  | {
+      kind: "qualified";
+      deadline: number;
+      evidenceKey: string;
+      headroom: { storageBytes: number; monthlyRequests: number };
+    }
   | { kind: "waiting" | "changed" };
 
 /** Evaluate the currently saved evidence before committing the exact approved write. */
