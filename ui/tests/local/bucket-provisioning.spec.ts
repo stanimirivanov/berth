@@ -433,3 +433,73 @@ test("History Retry shows exact post-expiry work and restores its linked result 
     await fixture.close();
   }
 });
+
+test("Verify bucket retains uncertainty and then puts dated proof on the linked History operation", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      await fake.provider.create(target, configuration, signal, dispatch);
+      throw Error("Synthetic create reply was lost");
+    },
+  });
+  try {
+    let inconclusive = true;
+    const { api, schedule } = fixture.restart({
+      async observeVerification(target, signal) {
+        return inconclusive
+          ? { kind: "inconclusive" }
+          : {
+              kind: "present",
+              authority: "authoritative",
+              coverage: "complete",
+              observation: await fake.provider.get(target, signal),
+              observedAt: new Date(fixture.now()).toISOString(),
+            };
+      },
+    });
+    await bindOwnerRoutes(page, api);
+    const name = "Fixture.VerifyHistory";
+    const operation = await approveFromInfrastructure(page, name);
+    const savedLink = await operation.getAttribute("href");
+    expect(
+      (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
+    ).toBe("needs-reconciliation");
+    await page.getByRole("button", { name: "Refresh inventory" }).click();
+    const inventory = page.getByRole("navigation", {
+      name: "Managed instances",
+    });
+    const row = inventory
+      .getByRole("link", { name: /Review operation/ })
+      .filter({ hasText: name });
+    await expect(row).toContainText("Creation remains unresolved.");
+    const verify = inventory.getByRole("button", {
+      name: `Verify bucket ${name}`,
+    });
+    await expect(
+      inventory.getByRole("button", { name: /^Verify bucket/ }),
+    ).toHaveCount(1);
+    await verify.click();
+    await expect(row).toContainText(
+      "The provider response could not establish presence.",
+    );
+    await expect(row).toContainText("No verified observation");
+    inconclusive = false;
+    fixture.advanceClock(6000);
+    await verify.click();
+    await expect(row).toContainText("Verified present");
+    await expect(row.locator("time")).toHaveAttribute("datetime", /T/);
+    await expectNoAxeViolations(page);
+    await row.click();
+    await expect(page).toHaveURL(new RegExp(`${savedLink}$`));
+    const detail = page.getByRole("region", { name: "Selected operation" });
+    await expect(detail.getByText("Bucket presence verified")).toBeVisible();
+    await expect(
+      detail.getByText("needs-reconciliation", { exact: true }),
+    ).toBeVisible();
+  } finally {
+    await fixture.close();
+  }
+});

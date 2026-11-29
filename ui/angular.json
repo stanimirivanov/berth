@@ -62,6 +62,10 @@
                   "with": "src/infrastructure/read-only/bucket-review-panel.ts"
                 },
                 {
+                  "replace": "src/infrastructure/components/verify-bucket-button.ts",
+                  "with": "src/infrastructure/read-only/verify-bucket-button.ts"
+                },
+                {
                   "replace": "src/operation-history/components/cancel-provisioning-button.ts",
                   "with": "src/operation-history/read-only/cancel-provisioning-button.ts"
                 },

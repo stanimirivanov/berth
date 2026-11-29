@@ -23,3 +23,6 @@ export const bucketApprovalPath = "/api/inventory/bucket-approval";
 
 /** The local owner can withdraw pending provisioning by operation identity from History. */
 export const bucketCancellationPath = "/api/history/cancel-provisioning";
+
+/** The local owner can request one read of an exact managed bucket. */
+export const bucketVerificationPath = "/api/inventory/verify-bucket";

@@ -351,6 +351,8 @@ export function postgresBucketRetry(
                ORDER BY dispatched_at DESC, id DESC LIMIT 1)
              AND NOT EXISTS (SELECT FROM berth_bucket.retry q WHERE q.operation = $1
                  AND q.observed_at IS NULL AND q.deadline > clock_timestamp())
+             AND NOT EXISTS (SELECT FROM berth_bucket.verification v WHERE v.operation = $1
+                 AND v.settled_at IS NULL AND v.deadline > clock_timestamp())
              AND (SELECT count(*) FROM berth_bucket.retry q WHERE q.operation = $1 AND q.scope = $3 AND q.source = source.id) < 2
              AND ($3 = 'after-expiry'
                OR (SELECT count(*) FROM berth_bucket.retry q WHERE q.operation = $1 AND q.scope = $3)
@@ -385,7 +387,8 @@ export function postgresBucketRetry(
           row.proof ||
           row.state !== "uncertain" ||
           row.retry_verified_at ||
-          row.removed_at
+          row.removed_at ||
+          row.provider_id !== read.expectedId
         )
           return row ? status(row) : null;
         const observed = await sql.query<{ observed_at: Date }>(

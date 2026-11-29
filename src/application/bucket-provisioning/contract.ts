@@ -1,5 +1,9 @@
 import type { BucketApproval } from "../../../contracts/bucket-review.ts";
-import type { InventoryInstance } from "../../../contracts/inventory.ts";
+import type {
+  BucketVerificationResult,
+  InventoryInstance,
+  VerificationUncertainty,
+} from "../../../contracts/inventory.ts";
 import { isBucketId } from "../../../contracts/oci-bucket-identity.ts";
 import type {
   RequestActivity,
@@ -164,12 +168,51 @@ export interface BucketReservation {
   remainingMs: number;
 }
 
-/** Independent evidence of removal, delivered by a trusted retained-evidence adapter. */
+/** Resource-specific removal already admitted by a trusted evidence adapter. */
 export interface VerifiedBucketRemoval {
   target: BucketTarget;
   providerId: string;
   observedAt: string;
   presence: "verified-absent";
+}
+
+/** One committed read scoped to the saved bucket and its provider identity. */
+export interface BucketVerificationRead {
+  id: string;
+  target: BucketTarget;
+  expectedId: string | null;
+  remainingMs: number;
+}
+
+/** A trusted read adapter must explicitly attest complete, authoritative scope. */
+export type BucketVerificationObservation =
+  | {
+      kind: "present";
+      coverage: "complete" | "incomplete";
+      authority: "authoritative" | "unverified";
+      observedAt: string;
+      observation: BucketObservation;
+    }
+  | { kind: "inconclusive" | "not-found" };
+
+/** The Verify use case has no provider mutation methods. */
+export type BucketVerificationObserver = (
+  target: BucketTarget,
+  signal: AbortSignal,
+) => Promise<BucketVerificationObservation>;
+
+/** The exact accepted identity or the public reason the observation cannot prove presence. */
+export type BucketVerificationProof =
+  | { kind: "verified-present"; providerId: string; observedAt: string }
+  | { kind: VerificationUncertainty };
+
+/** Reserve and settle evidence for this instance independently of provisioning outcomes. */
+export interface BucketVerificationLedger {
+  begin(instance: string): Promise<BucketVerificationRead | null>;
+  finish(
+    read: BucketVerificationRead,
+    proof: BucketVerificationProof,
+  ): Promise<BucketVerificationResult | null>;
 }
 
 /** All authority and evidence survive the lifetime of a hosted invocation. */
@@ -192,6 +235,7 @@ export interface ProvisioningStore {
   ): Promise<boolean>;
   recordVerifiedRemoval(evidence: VerifiedBucketRemoval): Promise<boolean>;
   retry: BucketRetryLedger;
+  verification: BucketVerificationLedger;
   history: HistoryRead;
   inventory: InventoryReader;
 }

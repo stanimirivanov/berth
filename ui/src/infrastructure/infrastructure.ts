@@ -23,6 +23,7 @@ import { offerings } from "./catalog";
 import { HostingUsage } from "./components/hosting-usage/hosting-usage";
 import { InventoryInstance } from "./components/inventory-instance/inventory-instance";
 import { OciStorageAllowance } from "./components/oci-storage-allowance/oci-storage-allowance";
+import { VerifyBucketButton } from "./components/verify-bucket-button";
 import type { InventoryInstance as ManagedInstance } from "./inventory-model";
 import { InventoryStore } from "./inventory-store";
 import { OciStorageStore } from "./oci-storage-store";
@@ -44,6 +45,7 @@ import { UsageStore } from "./usage-store";
     MatProgressBarModule,
     OciStorageAllowance,
     RouterLink,
+    VerifyBucketButton,
   ],
   providers: [OciStorageStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -81,6 +83,18 @@ export class Infrastructure {
         });
       }
     });
+  }
+
+  /** Also refresh a review match that sits beyond the loaded Inventory pages. */
+  protected async verifyBucket(row: ManagedInstance) {
+    const updated = await this.store.verify(row);
+    if (
+      updated &&
+      this.owner.canVerifyBucket() &&
+      this.matchedInstance()?.instance === updated.instance
+    ) {
+      this.matchedInstance.set(updated);
+    }
   }
 
   /** Clear the form value after passing it to the tab-memory owner session. */

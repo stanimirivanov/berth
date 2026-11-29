@@ -30,9 +30,17 @@ interface State {
   snapshot: Snapshot | null;
   loading: ReadKind | null;
   failure: Read | null;
+  verifying: string | null;
+  verificationNotice: string | null;
 }
 
-const initial: State = { snapshot: null, loading: null, failure: null };
+const initial: State = {
+  snapshot: null,
+  loading: null,
+  failure: null,
+  verifying: null,
+  verificationNotice: null,
+};
 
 /** Put uncertain instances first and keep the remaining ordering deterministic. */
 function compare(left: InventoryInstance, right: InventoryInstance): number {
@@ -92,10 +100,12 @@ export const InventoryStore = signalStore(
     let current: Read | null = null;
     let pending: Read | null = null;
     let active = false;
+    let currentVerification: object | null = null;
 
     const unsubscribe = owner.onClear(() => {
       current = null;
       pending = null;
+      currentVerification = null;
       patchState(store, initial);
     });
     inject(DestroyRef).onDestroy(unsubscribe);
@@ -140,7 +150,7 @@ export const InventoryStore = signalStore(
 
     /** Issue one explicit read for the authorized session. */
     function start(job: Read) {
-      if (!owner.canRead() || store.loading()) {
+      if (!owner.canRead() || store.loading() || store.verifying()) {
         return;
       }
       current = job;
@@ -149,6 +159,64 @@ export const InventoryStore = signalStore(
     }
 
     return {
+      /** Reflect the server-returned projection for the same selected row, including paginated rows. */
+      async verify(row: InventoryInstance) {
+        if (
+          !row.canVerify ||
+          !owner.canVerifyBucket() ||
+          store.loading() ||
+          currentVerification
+        ) {
+          return null;
+        }
+        const request = {};
+        currentVerification = request;
+        patchState(store, {
+          verifying: row.instance,
+          verificationNotice: null,
+        });
+        try {
+          const result = await reader.verify(
+            row.instance,
+            () => currentVerification === request,
+          );
+          if (currentVerification !== request || result.kind === "discarded") {
+            return null;
+          }
+          if (result.kind !== "success" || result.value.kind === "rejected") {
+            patchState(store, {
+              verificationNotice:
+                "Verification could not be completed. Refresh inventory or try again shortly.",
+            });
+            return null;
+          }
+          const updated = result.value.item;
+          const snapshot = store.snapshot();
+          const replace = (item: InventoryInstance) =>
+            item.instance === updated.instance ? updated : item;
+          patchState(store, {
+            ...(snapshot
+              ? {
+                  snapshot: {
+                    ...snapshot,
+                    items: snapshot.items.map(replace),
+                    unrefreshed: snapshot.unrefreshed.map(replace),
+                  },
+                }
+              : {}),
+            verificationNotice:
+              result.value.kind === "verified-present"
+                ? "Bucket presence verified."
+                : "This check could not verify presence. Review the saved observation.",
+          });
+          return updated;
+        } finally {
+          if (currentVerification === request) {
+            currentVerification = null;
+            patchState(store, { verifying: null });
+          }
+        }
+      },
       open() {
         if (!store.snapshot() && !store.failure()) {
           start({ kind: "refresh", after: null });

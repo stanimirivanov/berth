@@ -301,6 +301,18 @@ Successful buckets stay present past expiry, with 40 requests protected for
 separately authorized cleanup until verified removal evidence is recorded.
 The staged read-only release publishes no cancellation route or control.
 
+The local owner can verify an eligible bucket row using its saved managed
+instance ID. The ledger reserves a single read for up to two seconds and
+throttles repeats for that instance for five seconds. Its shared request
+accounting includes committed reads while the provisioning tally and cleanup
+reserve are preserved. A complete, authoritative observation must match the
+saved target and ownership marker within the read window. The latest qualifying
+presence remains dated when a later check is uncertain. If Verify confirms an
+unresolved create, the linked History detail shows its dated evidence and
+retains the original operation outcome. Only the separate trusted removal
+evidence adapter can clear a row. The staged read-only release omits the Verify
+control and route.
+
 ## Enforcement limits
 
 - The TypeScript AST parser is developer tooling. Backend compilation uses its own

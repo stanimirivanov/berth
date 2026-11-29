@@ -205,6 +205,10 @@
                   <p role="alert">Cancellation could not be confirmed. Check the recorded status for the latest result.</p>
                 }
               }
+              @if (selected.bucketVerifiedAt; as verifiedAt) {
+                <h3>Bucket presence verified</h3>
+                <p>A provider check confirmed the managed instance at <time [attr.datetime]="verifiedAt">{{ verifiedAt | date: 'medium' : 'UTC' }} UTC</time>.</p>
+              }
               <h3>Execution window (UTC)</h3>
               <dl>
                 <dt>Started</dt>

@@ -74,17 +74,25 @@
         <mat-nav-list class="inventory-instances" aria-label="Managed instances">
           @for (row of rows; track row.instance) {
             <berth-inventory-instance [instance]="row" [id]="'instance-' + row.instance" tabindex="-1" />
+            @if (row.canVerify && owner.canVerifyBucket()) {
+              <berth-verify-bucket-button [name]="row.displayName" [disabled]="!!store.loading() || !!store.verifying()" (requested)="verifyBucket(row)" />
+            }
           }
         </mat-nav-list>
       }
+      <div aria-live="polite" aria-atomic="true">
+        @if (store.verifying() || store.verificationNotice()) {
+          <p>{{ store.verifying() ? "Checking bucket presence…" : store.verificationNotice() }}</p>
+        }
+      </div>
       <div class="inventory-actions">
         @if (store.failure()) {
-          <button mat-stroked-button type="button" (click)="store.retry()">Retry</button>
+          <button mat-stroked-button type="button" [disabled]="!!store.verifying()" (click)="store.retry()">Retry</button>
         } @else if (store.snapshot()) {
-          <button mat-stroked-button type="button" [disabled]="!!store.loading()" (click)="store.refresh()">Refresh inventory</button>
+          <button mat-stroked-button type="button" [disabled]="!!store.loading() || !!store.verifying()" (click)="store.refresh()">Refresh inventory</button>
         }
         @if (store.snapshot()?.next && !store.failure()) {
-          <button mat-button type="button" [disabled]="!!store.loading()" (click)="store.more()">Show more</button>
+          <button mat-button type="button" [disabled]="!!store.loading() || !!store.verifying()" (click)="store.more()">Show more</button>
         }
       </div>
     } @else {
