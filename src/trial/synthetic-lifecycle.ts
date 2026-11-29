@@ -4,6 +4,7 @@ import type { ResourceLike } from "alchemy/Resource";
 import type { StackSpec } from "alchemy/Stack";
 import { State } from "alchemy/State";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
 /** Fixed marker resource with no provider credentials or remote persistence. */
 interface Synthetic
@@ -73,8 +74,7 @@ export async function runSyntheticLifecycle() {
       stateEmpty: Object.keys(remaining).length === 0,
     };
   }).pipe(
-    Effect.provide(provider),
-    Effect.provide(inMemoryState()),
+    Effect.provide(Layer.merge(provider, inMemoryState())),
     Effect.provideService(Stack, stack),
     Effect.provideService(Stage, "probe"),
     Effect.timeout("5 seconds"),

@@ -6,6 +6,7 @@ strength need explicit review in a dedicated issue/PR; never add a silent bypass
 | Control | Required result | Sensor |
 | --- | --- | --- |
 | Formatting and types | Zero diagnostics; strict application and checkJs harness projects | `pnpm lint`, `pnpm typecheck` |
+| Effect diagnostics | Strict backend diagnostics block on errors and warnings, with unstable API usage limited to the four export and owner pairs listed in [HARNESS.md](HARNESS.md#commands-and-failure-handling) | `pnpm check:effect` |
 | Function spacing | Blank lines before/after function declarations and before their leading documentation | `pnpm lint:spacing` |
 | Trial/tool contracts | Attached prose JSDoc/TSDoc on public declarations, types, methods and named helpers of at least six lines | `pnpm harness` |
 | Runtime ownership | Closed module/package imports; no hosted/admin coupling, CommonJS/dynamic loaders or runtime cycles | `pnpm harness` |

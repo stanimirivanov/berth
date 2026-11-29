@@ -6,12 +6,12 @@ import {
   verify,
 } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { buildFunctionBundle } from "@neon/config-runtime/v1";
+import { unzipSync } from "fflate";
 import {
   DefaultRequestSigner,
   SimpleAuthenticationDetailsProvider,
@@ -120,13 +120,7 @@ test("official Neon bundle signs uploads and verifies one-MiB lifecycle across f
       ...liveFunction,
       source: "./tests/fakes/oci-signed-bundle.ts",
     });
-    const require = createRequire(
-      import.meta.resolve("@neon/config-runtime/v1"),
-    );
-    const archive = require("fflate") as {
-      unzipSync(data: Uint8Array): Record<string, Uint8Array>;
-    };
-    const entries = archive.unzipSync(zip);
+    const entries = unzipSync(zip);
     assert.ok(entries["index.mjs"]);
     const entry = join(directory, "index.mjs");
     await writeFile(entry, entries["index.mjs"]);
