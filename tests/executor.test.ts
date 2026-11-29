@@ -523,3 +523,176 @@ test("shared hosted deadline refuses another executor step before opening SQL", 
   assert.deepEqual(result, { phase: "expired" });
   assert.equal(calls, 0);
 });
+
+test("signed SDK aborts a stalled signer before it can send a write", async () => {
+  const execution = new AbortController();
+  const signing = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let sends = 0;
+  const sdk = boundedObjectSdk(
+    {
+      signHttpRequest() {
+        entered.resolve();
+        return signing.promise;
+      },
+    },
+    execution.signal,
+    async () => {
+      sends++;
+      return new Response(null);
+    },
+    5000,
+    { creationDeadline: Date.now() + 5000 },
+  );
+  sdk.endpoint = "https://objectstorage.eu-frankfurt-1.oraclecloud.com";
+  try {
+    const pending = sdk.putObject({
+      namespaceName: "fixture",
+      bucketName: "fixture",
+      objectName: "trial.bin",
+      putObjectBody: new Uint8Array(1),
+    });
+    await entered.promise;
+    execution.abort();
+    assert.equal(
+      await Promise.race([
+        pending.then(
+          () => "accepted",
+          () => "aborted",
+        ),
+        new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+      ]),
+      "aborted",
+    );
+    signing.reject(Error("late signing failure"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sends, 0);
+  } finally {
+    signing.resolve();
+    sdk.close();
+  }
+});
+
+test("signed SDK keeps a definite provider refusal even when error body cancellation stalls", async () => {
+  let sends = 0;
+  const sdk = boundedObjectSdk(
+    { signHttpRequest() {} },
+    new AbortController().signal,
+    async () => {
+      sends++;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          cancel: () => new Promise(() => {}),
+        }),
+        { status: 412 },
+      );
+    },
+  );
+  sdk.endpoint = "https://objectstorage.eu-frankfurt-1.oraclecloud.com";
+  try {
+    assert.equal(
+      await Promise.race([
+        sdk
+          .deleteObject({
+            namespaceName: "fixture",
+            bucketName: "fixture",
+            objectName: "trial.bin",
+            ifMatch: "fixture-revision",
+          })
+          .then(
+            () => "accepted",
+            (error) => error.statusCode,
+          ),
+        new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+      ]),
+      412,
+    );
+    assert.equal(sends, 1);
+  } finally {
+    sdk.close();
+  }
+});
+
+test("signed SDK aborts JSON consumption from a noncooperative response", async () => {
+  const execution = new AbortController();
+  const reading = Promise.withResolvers<void>();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull() {
+        reading.resolve();
+        return new Promise(() => {});
+      },
+      cancel: () => new Promise(() => {}),
+    },
+    { highWaterMark: 0 },
+  );
+  const sdk = boundedObjectSdk(
+    { signHttpRequest() {} },
+    execution.signal,
+    async () => new Response(body),
+  );
+  sdk.endpoint = "https://objectstorage.eu-frankfurt-1.oraclecloud.com";
+  try {
+    const pending = sdk.listBuckets({
+      namespaceName: "fixture",
+      compartmentId: "ocid1.compartment.oc1..fixture",
+    });
+    await reading.promise;
+    execution.abort();
+    assert.equal(
+      await Promise.race([
+        pending.then(
+          () => "accepted",
+          () => "aborted",
+        ),
+        new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+      ]),
+      "aborted",
+    );
+    assert.equal(body.locked, false);
+  } finally {
+    sdk.close();
+  }
+});
+
+test("SDK timeout after a write dispatch cannot turn a late success into a settled response", async () => {
+  const execution = new AbortController();
+  const dispatched = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<Response>();
+  let sends = 0;
+  const sdk = boundedObjectSdk(
+    { signHttpRequest() {} },
+    execution.signal,
+    () => {
+      sends++;
+      dispatched.resolve();
+      return late.promise;
+    },
+    5000,
+    { creationDeadline: Date.now() + 5000 },
+  );
+  sdk.endpoint = "https://objectstorage.eu-frankfurt-1.oraclecloud.com";
+  try {
+    const pending = sdk.putObject({
+      namespaceName: "fixture",
+      bucketName: "fixture",
+      objectName: "trial.bin",
+      putObjectBody: new Uint8Array(1),
+    });
+    await dispatched.promise;
+    execution.abort();
+    const result = await Promise.race([
+      pending.then(
+        () => "accepted",
+        (error) => error.message,
+      ),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]);
+    assert.equal(result, "OCI transport send failed");
+    late.resolve(new Response(null, { status: 200 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sends, 1);
+  } finally {
+    sdk.close();
+  }
+});

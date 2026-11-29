@@ -1080,3 +1080,44 @@ test("OCI monthly usage report parsing stays within the fixed allowance collecto
     );
   }
 });
+
+test("retained trial readers and OCI transports may reuse only their reviewed HTTP helpers", () => {
+  const files = {
+    "src/http/bounded-json.ts": "",
+    "src/http/empty-control.ts": "",
+    "src/trial/admission-request.ts": "import '../http/bounded-json.js';",
+    "src/trial/schedule-envelope.ts": "import '../http/bounded-json.js';",
+    "src/trial/scheduled.ts": "import './schedule-envelope.js';",
+    "src/trial/api.ts": "import './admission-request.js';",
+    "src/trial/live-hosted.ts": "import './admission-request.js';",
+    "src/trial/live-runtime.ts":
+      "import type { TrialAdmissionRequest } from './admission-request.js';",
+    "src/trial/runtime-probe.ts":
+      "import './schedule-envelope.js'; import '../http/empty-control.js';",
+    "src/trial/checkpoint-handler.ts":
+      "import './schedule-envelope.js'; import '../http/empty-control.js';",
+    "src/providers/oci/readiness.ts": "import '../../http/bounded-json.js';",
+    "src/providers/oci/usage.ts": "import '../../http/bounded-json.js';",
+    "src/providers/oci/client.ts": "import '../../http/bounded-json.js';",
+    "src/trial/state-probe.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [owner, forbidden] of /** @type {[string, string][]} */ ([
+    ["src/trial/scheduled.ts", "../http/empty-control.js"],
+    ["src/trial/api.ts", "../http/empty-control.js"],
+    ["src/trial/admission-request.ts", "./live-runtime.js"],
+    ["src/trial/schedule-envelope.ts", "./live-hosted.js"],
+    ["src/trial/runtime-probe.ts", "./checkpoint-handler.js"],
+    ["src/trial/checkpoint-handler.ts", "./scheduled.js"],
+    ["src/providers/oci/readiness.ts", "../../http/empty-control.js"],
+    ["src/providers/oci/usage.ts", "../../http/empty-control.js"],
+    ["src/providers/oci/client.ts", "../../http/empty-control.js"],
+    ["src/trial/state-probe.ts", "../http/bounded-json.js"],
+  ]))
+    assert.ok(
+      analyze({ ...files, [owner]: `import '${forbidden}';` }).some(
+        (finding) => finding.rule === "architecture" && finding.file === owner,
+      ),
+      owner,
+    );
+});

@@ -85,3 +85,65 @@ test("retained-bucket activation requires a complete scope listing with exactly 
   assert.equal(await check([{ ...approved, compartmentId: "foreign" }]), false);
   assert.equal(await check([approved], true), false);
 });
+
+test("readiness resolves a known refusal even when its response cancellation stalls", async () => {
+  const check = readinessTransport(
+    "eu-frankfurt-1",
+    "fixture",
+    "ocid1.compartment.oc1..fixture",
+    { signHttpRequest() {} },
+    async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          cancel: () => new Promise(() => {}),
+        }),
+        { status: 403 },
+      ),
+  );
+  assert.equal(
+    await Promise.race([
+      check("empty"),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    false,
+  );
+});
+
+test("readiness stops waiting for a signer at the request deadline", async (t) => {
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  const signing = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let sends = 0;
+  const check = readinessTransport(
+    "eu-frankfurt-1",
+    "fixture",
+    "ocid1.compartment.oc1..fixture",
+    {
+      signHttpRequest() {
+        entered.resolve();
+        return signing.promise;
+      },
+    },
+    async () => {
+      sends++;
+      return Response.json([]);
+    },
+  );
+  const pending = check("empty");
+  await entered.promise;
+  controller.abort();
+  assert.equal(
+    await Promise.race([
+      pending.then(
+        () => "accepted",
+        () => "aborted",
+      ),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    "aborted",
+  );
+  signing.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sends, 0);
+});

@@ -1,5 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { emptyControl } from "../http/empty-control.ts";
+import {
+  invalidTrialAdmission,
+  readTrialAdmission,
+  type TrialAdmissionRequest,
+} from "./admission-request.ts";
 import { liveEnvironment } from "./live-environment.ts";
 import { scheduledHandler } from "./scheduled.ts";
 
@@ -19,20 +24,21 @@ export function makeLiveHandler(
   now: () => number = Date.now,
   admission?: (
     e: ReturnType<typeof liveEnvironment>,
-    request: Request,
+    input: TrialAdmissionRequest,
   ) => Promise<Response>,
 ) {
   return {
     /** Expired/unauthenticated calls perform no SQL, signing or provider work; errors are redacted. */
     async fetch(request: Request): Promise<Response> {
       const startedAt = Number(env.BERTH_EXECUTOR_STARTED_AT),
-        expiresAt = Number(env.BERTH_EXECUTOR_EXPIRES_AT);
+        expiresAt = Number(env.BERTH_EXECUTOR_EXPIRES_AT),
+        receivedAt = now();
       if (
         !Number.isFinite(startedAt) ||
         expiresAt - startedAt !== 14400000 ||
-        !Number.isFinite(now()) ||
-        now() < startedAt ||
-        now() >= expiresAt
+        !Number.isFinite(receivedAt) ||
+        receivedAt < startedAt ||
+        receivedAt >= expiresAt
       )
         return Response.json({ phase: "expired" });
       const url = new URL(request.url);
@@ -43,12 +49,14 @@ export function makeLiveHandler(
           now,
           run: (delivery) => run(liveEnvironment(env), "scheduled", delivery),
         }).fetch(request);
+      const isAdmission =
+        url.pathname === "/preview" || url.pathname === "/submit";
       if (
         request.method !== "POST" ||
         url.search ||
         !(
           ["/evidence", "/usage", "/cleanup"].includes(url.pathname) ||
-          (admission && ["/preview", "/submit"].includes(url.pathname))
+          (admission && isAdmission)
         )
       )
         return new Response(null, { status: 404 });
@@ -64,20 +72,36 @@ export function makeLiveHandler(
       )
         return new Response(null, { status: 401 });
       const headers = { "cache-control": "no-store" };
-      // These controls take no payload; a caller cannot override the fixed operation.
-      if (
-        !["/preview", "/submit"].includes(url.pathname) &&
-        !(await emptyControl(request))
-      )
-        return Response.json(
-          { error: "body-not-allowed" },
-          { status: 400, headers },
-        );
       try {
+        if (admission && isAdmission) {
+          let input: TrialAdmissionRequest;
+          try {
+            input = await readTrialAdmission(request, expiresAt, now);
+          } catch {
+            return invalidTrialAdmission();
+          }
+          const acceptedAt = now();
+          if (
+            request.signal.aborted ||
+            !Number.isFinite(acceptedAt) ||
+            acceptedAt < startedAt
+          )
+            return invalidTrialAdmission();
+          if (acceptedAt >= expiresAt)
+            return Response.json({ phase: "expired" }, { headers });
+          return await admission(liveEnvironment(env), input);
+        }
+        // These controls take no payload; a caller cannot override the fixed operation.
+        if (
+          !(await emptyControl(request, expiresAt - receivedAt)) ||
+          request.signal.aborted
+        )
+          return Response.json(
+            { error: "body-not-allowed" },
+            { status: 400, headers },
+          );
         if (now() >= expiresAt)
           return Response.json({ phase: "expired" }, { headers });
-        if (admission && ["/preview", "/submit"].includes(url.pathname))
-          return await admission(liveEnvironment(env), request);
         return Response.json(
           await run(liveEnvironment(env), url.pathname.slice(1) as LiveAction),
           { headers },

@@ -152,3 +152,33 @@ test("actual HTTP state adapter persists only fixed synthetic payloads and refus
     }
   }
 });
+
+test("state probe aborts before EOF and releases the rejected body reader", async () => {
+  const controller = new AbortController();
+  const body = new ReadableStream<Uint8Array>({
+    cancel: () => new Promise(() => {}),
+  });
+  const handler = makeStateProbe({
+    token: "synthetic-auth",
+    expiresAt: Date.now() + 60000,
+    run: async () => assert.fail("aborted input started a state phase"),
+  });
+  const pending = handler(
+    new Request("https://probe.test/read", {
+      method: "POST",
+      headers: { authorization: "Bearer synthetic-auth" },
+      body,
+      duplex: "half",
+      signal: controller.signal,
+    } as RequestInit),
+  );
+  controller.abort();
+  assert.equal(
+    await Promise.race([
+      pending.then((response) => response.status),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    400,
+  );
+  assert.equal(body.locked, false);
+});

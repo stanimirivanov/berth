@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { emptyControl } from "../http/empty-control.ts";
+import { readScheduleEnvelope } from "./schedule-envelope.ts";
 
 /** Fixed failure categories safe to return without exposing provider error bodies. */
 export type ProbeStage =
@@ -29,35 +31,6 @@ interface Options {
 }
 
 /**
- * Reads at most the byte limit, cancelling an oversized stream before parsing.
- * A zero limit admits empty adapter streams while rejecting all caller input.
- * @throws If the stream fails or exceeds the limit; callers return a fixed error.
- */
-async function readBody(request: Request, limit: number) {
-  const reader = request.body?.getReader();
-  let text = "";
-  let size = 0;
-  const decoder = new TextDecoder();
-  try {
-    if (reader)
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > limit) {
-          await reader.cancel();
-          throw new Error("large");
-        }
-        text += decoder.decode(value, { stream: true });
-      }
-    text += decoder.decode();
-    return text;
-  } finally {
-    reader?.releaseLock();
-  }
-}
-
-/**
  * Creates the fixed-route, expiring HTTP probe and its instance-local receipt map.
  *
  * @remarks
@@ -80,9 +53,10 @@ export function makeProbe(options: Options) {
      */
     async fetch(request: Request) {
       const url = new URL(request.url);
+      const receivedAt = Date.now();
       if (
         !Number.isFinite(options.expiresAt) ||
-        Date.now() >= options.expiresAt
+        receivedAt >= options.expiresAt
       )
         return url.pathname === "/scheduled"
           ? Response.json({ expired: true })
@@ -97,26 +71,20 @@ export function makeProbe(options: Options) {
         // This attestation is valid ONLY behind Neon's edge, which strips client X-Neon-* headers.
         const id = request.headers.get("x-neon-trigger-invocation-id");
         if (!id || id.length > 256) return new Response(null, { status: 401 });
-        let body: {
-          version?: unknown;
-          invocation_id?: unknown;
-          trigger?: { type?: unknown; id?: unknown };
-          data?: { scheduled_at?: unknown };
-        };
+        let envelope: Awaited<ReturnType<typeof readScheduleEnvelope>>;
         try {
-          body = JSON.parse(await readBody(request, 4096));
+          envelope = await readScheduleEnvelope(
+            request,
+            id,
+            options.expiresAt - receivedAt,
+          );
+          request.signal.throwIfAborted();
         } catch {
           return new Response(null, { status: 400 });
         }
-        if (
-          body?.version !== 1 ||
-          body?.invocation_id !== id ||
-          body?.trigger?.type !== "schedule" ||
-          typeof body?.trigger?.id !== "string" ||
-          typeof body?.data?.scheduled_at !== "string" ||
-          !Number.isFinite(Date.parse(body.data.scheduled_at))
-        )
-          return new Response(null, { status: 401 });
+        if (!envelope) return new Response(null, { status: 401 });
+        if (Date.now() >= options.expiresAt)
+          return Response.json({ expired: true });
         const hash = createHash("sha256").update(id).digest("hex");
         const previous = receipts.get(hash);
         const duplicate = previous !== undefined;
@@ -124,7 +92,7 @@ export function makeProbe(options: Options) {
           return Response.json({ bounded: true });
         receipts.set(hash, {
           deliveries: (previous?.deliveries ?? 0) + 1,
-          scheduledAt: body.data.scheduled_at,
+          scheduledAt: envelope.timestamp,
         });
         // Deliberately request one retry to observe stable delivery IDs; no protected work.
         return Response.json(
@@ -143,9 +111,10 @@ export function makeProbe(options: Options) {
         !timingSafeEqual(supplied, expected)
       )
         return new Response(null, { status: 401 });
-      try {
-        await readBody(request, 0);
-      } catch {
+      if (
+        !(await emptyControl(request, options.expiresAt - receivedAt)) ||
+        request.signal.aborted
+      )
         return Response.json(
           {
             error: "unexpected-input",
@@ -154,7 +123,8 @@ export function makeProbe(options: Options) {
           },
           { status: 400 },
         );
-      }
+      if (Date.now() >= options.expiresAt)
+        return new Response(null, { status: 410 });
       if (url.pathname === "/timeout") {
         const started = performance.now();
         try {

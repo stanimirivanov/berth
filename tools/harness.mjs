@@ -34,6 +34,7 @@ const runtimePackages = {
   "src/application/history/api.ts": ["node:crypto"],
   "src/application/history/runtime.ts": [],
   "src/application/history/index.ts": [],
+  "src/trial/admission-request.ts": [],
   "src/trial/live-admission.ts": ["node:crypto"],
   "src/providers/oci/readiness.ts": ["oci-common"],
   "src/storage/postgres/runtime-access.ts": [],
@@ -46,6 +47,7 @@ const runtimePackages = {
   "src/trial/executor-api.ts": [],
   "src/trial/executor-hosted.ts": ["node:crypto", "pg"],
   "src/trial/executor-synthetic.ts": [],
+  "src/trial/schedule-envelope.ts": [],
   "src/trial/scheduled.ts": ["node:crypto"],
   "src/trial/executor.ts": ["node:crypto"],
   "src/trial/executor-store.ts": ["alchemy"],
@@ -483,6 +485,24 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           file.startsWith("src/") &&
           !(
             applicationImports[file]?.includes(resolved) ||
+            ([
+              "src/trial/runtime-probe.ts",
+              "src/trial/checkpoint-handler.ts",
+            ].includes(file) &&
+              [
+                "src/http/empty-control.ts",
+                "src/trial/schedule-envelope.ts",
+              ].includes(resolved)) ||
+            (file === "src/trial/scheduled.ts" &&
+              resolved === "src/trial/schedule-envelope.ts") ||
+            ([
+              "src/trial/admission-request.ts",
+              "src/trial/schedule-envelope.ts",
+              "src/providers/oci/readiness.ts",
+              "src/providers/oci/usage.ts",
+              "src/providers/oci/client.ts",
+            ].includes(file) &&
+              resolved === "src/http/bounded-json.ts") ||
             (file === "src/trial/live-admission.ts" &&
               [
                 "src/trial/api.ts",
@@ -501,11 +521,13 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
             (file === "src/trial/live-hosted.ts" &&
               [
                 "src/http/empty-control.ts",
+                "src/trial/admission-request.ts",
                 "src/trial/live-environment.ts",
                 "src/trial/scheduled.ts",
               ].includes(resolved)) ||
             (file === "src/trial/live-runtime.ts" &&
               [
+                "src/trial/admission-request.ts",
                 "src/trial/live-environment.ts",
                 "src/trial/live-admission.ts",
                 "src/providers/oci/readiness.ts",
@@ -569,9 +591,11 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
                 "src/providers/oci/client.ts",
               ].includes(resolved)) ||
             (file === "src/trial/api.ts" &&
-              ["src/trial/preflight.ts", "src/trial/ledger.ts"].includes(
-                resolved,
-              )) ||
+              [
+                "src/trial/admission-request.ts",
+                "src/trial/preflight.ts",
+                "src/trial/ledger.ts",
+              ].includes(resolved)) ||
             (file === "src/providers/oci/trial-object.ts" &&
               [
                 "src/providers/oci/client.ts",

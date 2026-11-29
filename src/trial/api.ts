@@ -4,6 +4,14 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import {
+  invalidTrialAdmission,
+  isTrialAdmissionRequest,
+  readTrialAdmission,
+  readTrialObject,
+  type TrialAdmissionRequest,
+  type TrialPreviewToken,
+} from "./admission-request.ts";
 import type { makeLedger } from "./ledger.ts";
 import {
   functionsAssessment,
@@ -43,34 +51,6 @@ export interface TrialApiOptions {
 }
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-
-/** Read a bounded JSON object; cancel oversized input without buffering the rest. */
-async function envelope(request: Request) {
-  if (request.headers.get("content-type") !== "application/json") throw Error();
-  const reader = request.body?.getReader();
-  let size = 0,
-    text = "";
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  try {
-    if (reader)
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        size += chunk.value.length;
-        if (size > 2048) {
-          await reader.cancel();
-          throw Error();
-        }
-        text += decoder.decode(chunk.value, { stream: true });
-      }
-    const value: unknown = JSON.parse(text + decoder.decode());
-    if (!value || typeof value !== "object" || Array.isArray(value))
-      throw Error();
-    return value as Record<string, unknown>;
-  } finally {
-    reader?.releaseLock();
-  }
-}
 
 /** Constant-length digest comparison also bounds token processing before authentication. */
 function equal(a: string, b: string) {
@@ -124,16 +104,8 @@ export function makeTrialApi(options: TrialApiOptions) {
     });
 
   /** Preview is a signed immutable proposal, persisted atomically only on accepted submission. */
-  function decode(value: unknown, now: number) {
-    if (typeof value !== "string" || value.length > 1024) throw Error();
-    const [payload, signature, ...extra] = value.split(".");
-    if (
-      !payload ||
-      !signature ||
-      extra.length ||
-      !equal(sign(payload), signature)
-    )
-      throw Error();
+  function decode({ payload, signature }: TrialPreviewToken, now: number) {
+    if (!equal(sign(payload), signature)) throw Error();
     const p = JSON.parse(Buffer.from(payload, "base64url").toString()) as {
       operation: string;
       issued: number;
@@ -153,7 +125,9 @@ export function makeTrialApi(options: TrialApiOptions) {
 
   return {
     /** Authentication precedes body parsing or any port call; all failures have fixed diagnostics. */
-    async fetch(request: Request): Promise<Response> {
+    async fetch(input: Request | TrialAdmissionRequest): Promise<Response> {
+      const bodyChecked = isTrialAdmissionRequest(input);
+      const request = bodyChecked ? input.request : input;
       const url = new URL(request.url);
       if (
         request.method !== "POST" ||
@@ -167,20 +141,32 @@ export function makeTrialApi(options: TrialApiOptions) {
         !equal(authorization, `Bearer ${token}`)
       )
         return reply({ error: "unauthorized" }, 401);
-      let body: Record<string, unknown>, operation: string | undefined;
-      const now = clock();
+      let submission: TrialPreviewToken | undefined;
+      let operation: string | undefined;
+      const expiresAt = options.preparedWindow?.expiresAt ?? Infinity;
       try {
-        if (!Number.isFinite(now)) throw Error();
-        body = await envelope(request);
-        const keys = Object.keys(body).sort().join(",");
-        if (url.pathname === "/preview") {
-          if (keys !== "") throw Error();
-        } else if (url.pathname === "/submit") {
-          if (keys !== "preview") throw Error();
-          operation = decode(body.preview, now);
-        } else {
+        if (url.pathname === "/preview" || url.pathname === "/submit") {
+          const admission = bodyChecked
+            ? input
+            : await readTrialAdmission(input, expiresAt, clock);
+          const now = clock();
           if (
-            keys !== "operation" ||
+            request.signal.aborted ||
+            !Number.isFinite(now) ||
+            now >= expiresAt
+          )
+            throw Error();
+          if (admission.path === "/submit") {
+            submission = admission.preview;
+            operation = decode(submission, now);
+          }
+        } else {
+          const body = await readTrialObject(request, expiresAt, clock);
+          const keys = Object.keys(body);
+          if (
+            request.signal.aborted ||
+            keys.length !== 1 ||
+            keys[0] !== "operation" ||
             typeof body.operation !== "string" ||
             !uuid.test(body.operation)
           )
@@ -188,7 +174,7 @@ export function makeTrialApi(options: TrialApiOptions) {
           operation = body.operation;
         }
       } catch {
-        return reply({ error: "invalid-request-or-preview" }, 400);
+        return invalidTrialAdmission();
       }
       try {
         if (url.pathname === "/usage") {
@@ -251,11 +237,11 @@ export function makeTrialApi(options: TrialApiOptions) {
             },
             409,
           );
-        if (url.pathname === "/submit") {
+        if (submission !== undefined) {
           try {
-            operation = decode(body.preview, acceptedAt);
+            operation = decode(submission, acceptedAt);
           } catch {
-            return reply({ error: "invalid-request-or-preview" }, 400);
+            return invalidTrialAdmission();
           }
         }
         if (url.pathname === "/preview") {

@@ -85,12 +85,16 @@ absence and no unresolved requests must still be demonstrated in #14.
 
 For `/cleanup`, `/evidence` and `/usage`, an empty body means **zero bytes**:
 both a null body and an empty gateway stream are supported. After authentication,
-the handler inspects at most eight stream reads within one second and requires
-EOF. The first nonempty chunk, read/lock error, abort, read-count exhaustion or
+the handler requires EOF within eight reads and one second. The body deadline
+ends sooner at trial expiry. The first nonempty chunk, read/lock error, abort, read-count exhaustion or
 timeout returns HTTP 400 `body-not-allowed` before credential parsing or SQL work.
 Content-Length is not trusted. Rejected input is cancelled best-effort without
 waiting for the stream's cancellation hook, and expiry is checked again after
-inspection. `/preview` and `/submit` retain their separate bounded JSON contract.
+inspection. `/preview` and `/submit` require a complete, route-specific JSON
+envelope within the same one-second ingress bound and a separate 2 KiB cap. The
+handler checks the envelope before credential parsing, opening SQL, or reserving
+an admission call. The app's admission counter excludes rejected ingress.
+Hosting may still bill the invocation.
 
 Issue #80 regression tests cover all three streamed controls, absent/misleading
 length headers, payload cancellation, stalled/unreadable/locked input, endless

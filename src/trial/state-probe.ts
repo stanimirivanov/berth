@@ -38,31 +38,44 @@ export function makeStateProbe(options: ProbeOptions) {
       !timingSafeEqual(supplied, expected)
     )
       return new Response(null, { status: 401 });
-    if (Date.now() >= options.expiresAt)
-      return new Response(null, { status: 410 });
+    const remaining = options.expiresAt - Date.now();
+    if (remaining <= 0) return new Response(null, { status: 410 });
     if (request.method !== "POST") return new Response(null, { status: 405 });
     const url = new URL(request.url);
     const phase = url.pathname.slice(1);
     if (!phase || !phases.includes(phase) || url.search)
       return new Response(null, { status: 404 });
+    if (request.signal.aborted) return new Response(null, { status: 400 });
     if (request.body) {
-      const reader = request.body.getReader();
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      const signal = AbortSignal.any([
+        request.signal,
+        AbortSignal.timeout(Math.min(2000, Math.ceil(remaining))),
+      ]);
+      const stopped = Promise.withResolvers<false>();
+      const stop = () => stopped.resolve(false);
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       try {
-        const part = await Promise.race([
-          reader.read(),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(Error()), 2000);
-          }),
+        signal.throwIfAborted();
+        reader = request.body.getReader();
+        signal.addEventListener("abort", stop, { once: true });
+        const empty = await Promise.race([
+          reader.read().then((part) => part.done),
+          stopped.promise,
         ]);
-        if (!part.done) return new Response(null, { status: 400 });
+        if (!empty || signal.aborted)
+          return new Response(null, { status: 400 });
       } catch {
         return new Response(null, { status: 400 });
       } finally {
-        clearTimeout(timer);
-        void reader.cancel().catch(() => {});
+        signal.removeEventListener("abort", stop);
+        if (reader) {
+          void reader.cancel().catch(() => undefined);
+          reader.releaseLock();
+        }
       }
     }
+    if (Date.now() >= options.expiresAt)
+      return new Response(null, { status: 410 });
     try {
       return Response.json({
         bootId,

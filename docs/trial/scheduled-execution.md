@@ -64,6 +64,7 @@ and both synthetic resources and engine state are empty.
 | Creation cutoff | 30 minutes after the ledger start; checked before and after SQL renewal and immediately before signed transport dispatch |
 | Cleanup start | On success, failure or cancellation; no later than hour 3 |
 | Expiry | Hour 4, checked before connecting; SQL fence and transport also enforce deadlines |
+| Schedule body | At most 4 KiB and one second, ending sooner on request abort or trial expiry |
 | Invocation | At most 50 seconds of provider work, within a 60-second lease |
 | Transport | Single send, no SDK retries, five-second request/body deadline, shared abort signal |
 | Delivery admission | At most 4 KiB, 20-minute age, no future deliveries, durable SHA-256 dedup; at most 64 distinct claims |

@@ -36,6 +36,13 @@ test("prepared admission refuses mutations, charges credential requests, admits 
       await owner.query(await readFile(`migrations/${name}.sql`, "utf8"));
     const operation = randomUUID(),
       start = new Date(Date.now() - 1000).toISOString();
+    const key = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const fingerprint =
+      createHash("md5")
+        .update(key.publicKey.export({ type: "spki", format: "der" }))
+        .digest("hex")
+        .match(/../g)
+        ?.join(":") ?? "";
     const binding = {
       compartment: "ocid1.compartment.oc1..fixture",
       namespace: "fixture",
@@ -44,7 +51,7 @@ test("prepared admission refuses mutations, charges credential requests, admits 
       neonLimit: 40,
       tenancy: "ocid1.tenancy.oc1..fixture",
       user: "ocid1.user.oc1..fixture",
-      fingerprint: "fixture",
+      fingerprint,
     };
     const evidence = {
       checkedAt: Date.now(),
@@ -77,10 +84,11 @@ test("prepared admission refuses mutations, charges credential requests, admits 
       expiresAt: Date.parse(start) + 14400000,
       token: "a".repeat(40),
       previewKey: "b".repeat(40),
-      privateKey: generateKeyPairSync("rsa", { modulusLength: 2048 })
-        .privateKey.export({ type: "pkcs8", format: "pem" })
+      privateKey: key.privateKey
+        .export({ type: "pkcs8", format: "pem" })
         .toString(),
-      connection: "unused",
+      connection:
+        "postgresql://berth_runtime:fixture@ep-fixture.neon.tech/neondb",
     };
     await meterAdmission(db, e);
     const { liveAdmissionApi: readinessApi } = await import(
@@ -177,9 +185,6 @@ test("prepared admission refuses mutations, charges credential requests, admits 
         JSON.stringify({ ...binding, namespace: "wrong" }),
       ]),
     );
-    const { liveAdmissionApi } = await import(
-      "../../src/trial/live-admission.ts"
-    );
     const request = (path: string, body: unknown) =>
       new Request(`https://fixture/${path}`, {
         method: "POST",
@@ -189,29 +194,64 @@ test("prepared admission refuses mutations, charges credential requests, admits 
         },
         body: JSON.stringify(body),
       });
-    const api = liveAdmissionApi(db, e, async () => {
-      throw Error("must use cached verification");
-    });
-    const preview = await (await api.fetch(request("preview", {}))).json();
-    assert.ok(preview.preview);
-    let lost = true;
-    const uncertain = liveAdmissionApi(
-      {
-        query: async (text, values) => {
-          const result = await db.query(text, values);
-          if (text.includes("berth_executor.admit(") && lost) {
-            lost = false;
-            throw Error("private-lost-response");
-          }
-          return result;
-        },
-      },
-      e,
-      async () => {
-        throw Error("must use cache");
-      },
+    const { makeLiveHandler } = await import("../../src/trial/live-hosted.ts");
+    const { executeLiveAdmission } = await import(
+      "../../src/trial/live-runtime.ts"
     );
-    const failed = await uncertain.fetch(
+    let loseAdmissionResponse = false;
+    const live = makeLiveHandler(
+      {
+        DATABASE_URL: e.connection,
+        DATABASE_URL_UNPOOLED: e.connection,
+        BERTH_EXECUTOR_MODE: "live",
+        BERTH_EXECUTOR_OPERATION: e.operation,
+        BERTH_EXECUTOR_STARTED_AT: String(e.startedAt),
+        BERTH_EXECUTOR_EXPIRES_AT: String(e.expiresAt),
+        BERTH_PREVIEW_KEY: e.previewKey,
+        BERTH_TRIAL_TOKEN: e.token,
+        BERTH_MONITORING_LIMIT: String(e.monitoringLimit),
+        BERTH_NEON_LIMIT: String(e.neonLimit),
+        OCI_TENANCY_OCID: e.tenancy,
+        OCI_USER_OCID: e.user,
+        OCI_FINGERPRINT: e.fingerprint,
+        OCI_PRIVATE_KEY: e.privateKey,
+        OCI_COMPARTMENT_OCID: e.compartment,
+        OCI_NAMESPACE: e.namespace,
+        OCI_REGION: e.region,
+      },
+      async () => assert.fail("admission reached executor"),
+      Date.now,
+      (environment, input) =>
+        executeLiveAdmission(environment, input, {
+          database: () => ({
+            connect: async () => {},
+            end: async () => {},
+            query: async (sql, values) => {
+              const result = await db.query(sql, values ? [...values] : []);
+              if (
+                sql.includes("berth_executor.admit(") &&
+                loseAdmissionResponse
+              ) {
+                loseAdmissionResponse = false;
+                throw Error("private-lost-response");
+              }
+              return result;
+            },
+          }),
+          fetch: async () =>
+            assert.fail("cached checks must avoid provider traffic"),
+        }),
+    );
+    assert.equal(
+      (await live.fetch(request("preview", { "": true }))).status,
+      400,
+    );
+    const previewResponse = await live.fetch(request("preview", {}));
+    assert.equal(previewResponse.status, 200);
+    const preview = await previewResponse.json();
+    assert.ok(preview.preview);
+    loseAdmissionResponse = true;
+    const failed = await live.fetch(
       request("submit", { preview: preview.preview }),
     );
     assert.equal(failed.status, 503);
@@ -219,7 +259,8 @@ test("prepared admission refuses mutations, charges credential requests, admits 
     assert.equal(failure.operation, operation);
     assert.ok(!JSON.stringify(failure).includes("private-lost-response"));
     assert.equal(
-      (await api.fetch(request("submit", { preview: preview.preview }))).status,
+      (await live.fetch(request("submit", { preview: preview.preview })))
+        .status,
       202,
     );
     assert.equal(
@@ -240,6 +281,11 @@ test("prepared admission refuses mutations, charges credential requests, admits 
     const state = await ledger.read(c);
     assert.equal(state.trial.normal_used, 5);
     assert.equal(state.trial.cleanup_used, 1);
+    const receipts = await owner.query(
+      "SELECT COUNT(*)::int AS count FROM berth_executor.http_receipts WHERE operation=$1 AND purpose='admission'",
+      [operation],
+    );
+    assert.equal(receipts.rows[0]?.count, 4);
     await owner.query(
       "UPDATE berth_ledger.trials SET neon_used=neon_limit-12 WHERE operation=$1",
       [operation],

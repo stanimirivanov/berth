@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readScheduleEnvelope } from "./schedule-envelope.ts";
+
 /** Fixed four-hour deployment window; run owns connection creation after admission. */
 export interface ScheduledOptions {
   startedAt: number;
@@ -32,42 +34,31 @@ export function scheduledHandler(options: ScheduledOptions) {
       const id = request.headers.get("x-neon-trigger-invocation-id");
       if (!id || id.length > 256) return new Response(null, { status: 401 });
       let scheduledAt: number;
-      const reader = request.body?.getReader();
-      let text = "",
-        size = 0;
-      const decoder = new TextDecoder("utf-8", { fatal: true });
       try {
-        if (reader)
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            size += chunk.value.length;
-            if (size > 4096) throw Error();
-            text += decoder.decode(chunk.value, { stream: true });
-          }
-        const body = JSON.parse(text + decoder.decode());
-        scheduledAt = Date.parse(body?.data?.scheduled_at);
+        const envelope = await readScheduleEnvelope(
+          request,
+          id,
+          options.expiresAt - now,
+        );
+        if (!envelope) throw Error();
+        scheduledAt = envelope.scheduledAt;
+        const acceptedAt = clock();
+        request.signal.throwIfAborted();
+        if (!Number.isFinite(acceptedAt) || acceptedAt < options.startedAt)
+          throw Error();
+        if (acceptedAt >= options.expiresAt)
+          return Response.json({ phase: "expired" });
         if (
-          body?.version !== 1 ||
-          body?.invocation_id !== id ||
-          body?.trigger?.type !== "schedule" ||
-          typeof body?.trigger?.id !== "string" ||
-          !body.trigger.id ||
-          body.trigger.id.length > 256 ||
-          !Number.isFinite(scheduledAt) ||
           scheduledAt > now ||
           scheduledAt < options.startedAt ||
-          now - scheduledAt > 1200000
+          acceptedAt - scheduledAt > 1200000
         )
           throw Error();
       } catch {
+        if (clock() >= options.expiresAt)
+          return Response.json({ phase: "expired" });
         return new Response(null, { status: 400 });
-      } finally {
-        await reader?.cancel().catch(() => undefined);
-        reader?.releaseLock();
       }
-      if (clock() >= options.expiresAt)
-        return Response.json({ phase: "expired" });
       try {
         return Response.json({
           result: await options.run(
