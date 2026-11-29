@@ -12,6 +12,7 @@ import {
   type OwnerMeter,
   type OwnerSubmission,
   storageAllowance,
+  usagePeriod,
 } from "../../../../contracts/oci-storage";
 import {
   type OwnerEvidenceView,
@@ -40,6 +41,8 @@ const rejectionMessage = {
 };
 
 const staleMessage = {
+  "account-unverified":
+    "Always Free account eligibility could not be verified.",
   unavailable: "Saved owner evidence could not be read.",
   "previous-period": "Previous billing period.",
   expired: "The saved owner reading has expired.",
@@ -124,10 +127,16 @@ export class OciOwnerEvidence {
       accountingCutoff,
       coverage: "complete",
     } as const;
-    this.save.emit(
-      this.meter() === "storage"
-        ? { ...evidence, meter: "storage", unit: "bytes" }
-        : { ...evidence, meter: "requests", unit: "requests", ...period },
-    );
+    if (this.meter() === "storage") {
+      this.save.emit({ ...evidence, meter: "storage", unit: "bytes" });
+      return;
+    }
+    const observation = Date.parse(observedAt);
+    this.save.emit({
+      ...evidence,
+      meter: "requests",
+      unit: "requests",
+      ...(Number.isFinite(observation) ? usagePeriod(observation) : period),
+    });
   }
 }

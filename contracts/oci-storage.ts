@@ -167,6 +167,7 @@ export interface StorageSnapshot {
   monthly?: MonthlyEvidence;
   ownerEvidence?: Partial<Record<OwnerMeter, SavedOwnerReading>>;
   ownerEvidenceTarget?: string;
+  ownerEvidenceServerTime?: string;
 }
 
 /** Require an ordinary JSON object before reading interpreted fields. */
@@ -549,11 +550,15 @@ export function decodeStorageSnapshot(value: unknown): StorageSnapshot {
     monthly,
     ownerEvidence,
     ownerEvidenceTarget,
+    ownerEvidenceServerTime,
   } = record(value);
   if (
     (attemptedAt !== null && !timestamp(attemptedAt)) ||
     (ownerEvidenceTarget !== undefined &&
       !isAllowanceTenancy(ownerEvidenceTarget)) ||
+    (ownerEvidenceServerTime !== undefined &&
+      (ownerEvidenceTarget === undefined ||
+        !timestamp(ownerEvidenceServerTime))) ||
     (gap !== null &&
       gap !== "account-unverified" &&
       gap !== "region-coverage-unverified" &&
@@ -594,6 +599,9 @@ export function decodeStorageSnapshot(value: unknown): StorageSnapshot {
       ? {}
       : { ownerEvidence: decodeOwnerEvidence(ownerEvidence) }),
     ...(ownerEvidenceTarget === undefined ? {} : { ownerEvidenceTarget }),
+    ...(ownerEvidenceServerTime === undefined
+      ? {}
+      : { ownerEvidenceServerTime }),
   };
 }
 
@@ -614,6 +622,54 @@ export function allowanceReadingIsCurrent(
   );
 }
 
+/** Qualify a complete automatic observation with a verified settled result. */
+export function qualifiedAutomaticAllowance<
+  T extends StorageReading | MonthlyReading,
+>(
+  reading: T | null | undefined,
+  gap: StorageGap | MonthlyGap | null | undefined,
+  now: number,
+  observedThrough = now,
+): T | null {
+  return gap === null &&
+    reading &&
+    (!("coverage" in reading) || reading.coverage === "complete") &&
+    allowanceReadingIsCurrent(reading, now, observedThrough)
+    ? reading
+    : null;
+}
+
+/** An explicit account eligibility failure applies to the entire saved tenancy. */
+export function accountEligibilityUnverified(snapshot: StorageSnapshot) {
+  return (
+    snapshot.gap === "account-unverified" ||
+    snapshot.monthly?.requests.gap === "account-unverified" ||
+    snapshot.monthly?.outbound.gap === "account-unverified"
+  );
+}
+
+/** Owner evidence can cover a meter gap while account eligibility remains verified. */
+export function qualifiedOwnerAllowance<Meter extends OwnerMeter>(
+  snapshot: StorageSnapshot,
+  meter: Meter,
+  now: number,
+  observedThrough?: number,
+): Extract<SavedOwnerReading, { meter: Meter }> | null;
+
+export function qualifiedOwnerAllowance(
+  snapshot: StorageSnapshot,
+  meter: OwnerMeter,
+  now: number,
+  observedThrough = now,
+): SavedOwnerReading | null {
+  const reading = snapshot.ownerEvidence?.[meter];
+  return reading?.meter === meter &&
+    !accountEligibilityUnverified(snapshot) &&
+    allowanceReadingIsCurrent(reading, now, observedThrough)
+    ? reading
+    : null;
+}
+
 /** Resolve saved meters for downstream admission using the caller's server clock. */
 export function qualifiedOciAllowances(snapshot: StorageSnapshot, now: number) {
   const pending = snapshot.provenance?.pending;
@@ -623,40 +679,32 @@ export function qualifiedOciAllowances(snapshot: StorageSnapshot, now: number) {
       pending.overdueAt !== null &&
       !pending.previousObservationStale &&
       now < Date.parse(pending.overdueAt));
-  const autoStorage = snapshot.reading;
   const autoRequests = snapshot.monthly?.requests;
   const autoOutbound = snapshot.monthly?.outbound;
-  const ownerStorage = snapshot.ownerEvidence?.storage;
-  const ownerRequests = snapshot.ownerEvidence?.requests;
+  const automatic = automaticAvailable
+    ? {
+        storage: qualifiedAutomaticAllowance(
+          snapshot.reading,
+          snapshot.gap,
+          now,
+        ),
+        requests: qualifiedAutomaticAllowance(
+          autoRequests?.reading,
+          autoRequests?.gap,
+          now,
+        ),
+        outbound: qualifiedAutomaticAllowance(
+          autoOutbound?.reading,
+          autoOutbound?.gap,
+          now,
+        ),
+      }
+    : { storage: null, requests: null, outbound: null };
   return {
     storage:
-      automaticAvailable &&
-      snapshot.gap === null &&
-      autoStorage &&
-      allowanceReadingIsCurrent(autoStorage, now)
-        ? autoStorage
-        : ownerStorage &&
-            ownerStorage.meter === "storage" &&
-            allowanceReadingIsCurrent(ownerStorage, now)
-          ? ownerStorage
-          : null,
+      automatic.storage ?? qualifiedOwnerAllowance(snapshot, "storage", now),
     requests:
-      automaticAvailable &&
-      autoRequests?.gap === null &&
-      autoRequests.reading?.coverage === "complete" &&
-      allowanceReadingIsCurrent(autoRequests.reading, now)
-        ? autoRequests.reading
-        : ownerRequests &&
-            ownerRequests.meter === "requests" &&
-            allowanceReadingIsCurrent(ownerRequests, now)
-          ? ownerRequests
-          : null,
-    outbound:
-      automaticAvailable &&
-      autoOutbound?.gap === null &&
-      autoOutbound.reading?.coverage === "complete" &&
-      allowanceReadingIsCurrent(autoOutbound.reading, now)
-        ? autoOutbound.reading
-        : null,
+      automatic.requests ?? qualifiedOwnerAllowance(snapshot, "requests", now),
+    outbound: automatic.outbound,
   };
 }

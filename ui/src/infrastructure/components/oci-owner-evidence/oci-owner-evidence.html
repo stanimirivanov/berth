@@ -1,44 +1,45 @@
 @if (view().reading; as value) {
-  <p role="status">
-    <strong>{{ view().current ? "Current" : "Stale" }}</strong>
-    {{ stale() }}
-  </p>
-  <dl>
-    <dt>{{ view().current ? "Used allowance" : "Last reported usage" }}</dt>
-    <dd>{{ used() / size().divisor | number: "1.0-9" }} {{ size().unit }}</dd>
-    <dt>Remaining allowance</dt>
-    <dd>
-      @if (view().current) {
-        {{ remaining() | number: "1.0-9" }} {{ size().unit }}
-      } @else {
-        Unknown
-      }
-    </dd>
-    <dt>Source</dt>
-    <dd>Owner evidence · {{ value.evidenceSource === "oci-console" ? "OCI Console" : "OCI usage report" }}</dd>
-    @if (value.meter === "requests") {
-      <dt>UTC billing period</dt>
-      <dd>
-        <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
-        to
-        <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
-      </dd>
+  <section [attr.aria-label]="view().current ? 'Current owner evidence' : 'Previous owner observation'">
+    @if (!view().current) {
+      <h4>Previous owner observation</h4>
     }
-    <dt>Observed</dt>
-    <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
-    <dt>Accounting cutoff</dt>
-    <dd><time [attr.datetime]="value.accountingCutoff">{{ value.accountingCutoff | date: "medium" : "UTC" }} UTC</time></dd>
-    <dt>Observation expiry</dt>
-    <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
-  </dl>
-  @if (warning(); as message) {
-    <p class="oci-storage-warning"><strong>{{ message }}</strong></p>
-  }
+    <p role="status">
+      <strong>{{ view().current ? "Current" : "Stale" }}</strong>
+      {{ stale() }}
+    </p>
+    <dl>
+      <dt>{{ view().current ? "Used allowance" : "Last reported usage" }}</dt>
+      <dd>{{ used() / size().divisor | number: "1.0-9" }} {{ size().unit }}</dd>
+      @if (view().current) {
+        <dt>Remaining allowance</dt>
+        <dd>{{ remaining() | number: "1.0-9" }} {{ size().unit }}</dd>
+      }
+      <dt>Source</dt>
+      <dd>Owner evidence · {{ value.evidenceSource === "oci-console" ? "OCI Console" : "OCI usage report" }}</dd>
+      @if (value.meter === "requests") {
+        <dt>UTC billing period</dt>
+        <dd>
+          <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
+          to
+          <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
+        </dd>
+      }
+      <dt>Observed</dt>
+      <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
+      <dt>Accounting cutoff</dt>
+      <dd><time [attr.datetime]="value.accountingCutoff">{{ value.accountingCutoff | date: "medium" : "UTC" }} UTC</time></dd>
+      <dt>Observation expiry</dt>
+      <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
+    </dl>
+    @if (warning(); as message) {
+      <p class="oci-storage-warning"><strong>{{ message }}</strong></p>
+    }
+  </section>
 }
 
 @if (view().target; as target) {
   <form (submit)="submit($event, amount.value, source.value, observed.value, cutoff.value, complete.checked, zero.checked)">
-    <fieldset [disabled]="view().saving">
+    <fieldset [disabled]="view().saveInProgress">
       <legend>Supply the missing {{ meter() === "storage" ? "storage" : "monthly request" }} reading</legend>
       <p>Tenancy <strong>{{ target }}</strong></p>
       @if (meter() === "storage") {

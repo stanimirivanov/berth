@@ -38,10 +38,10 @@ export function ociStorageProxy(
           ? undefined
           : token,
       project: (value, _query, ownerAction) => {
-        const { ownerEvidenceTarget, ...snapshot } =
+        const { ownerEvidenceTarget, ownerEvidenceServerTime, ...snapshot } =
           decodeStorageSnapshot(value);
         return ownerAction && ownerEvidenceTarget
-          ? { ...snapshot, ownerEvidenceTarget }
+          ? { ...snapshot, ownerEvidenceTarget, ownerEvidenceServerTime }
           : snapshot;
       },
     },

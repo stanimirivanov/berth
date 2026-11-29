@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
-import type { MonthlyReading } from "../contracts/oci-storage.ts";
+import {
+  type MonthlyReading,
+  qualifiedOciAllowances,
+} from "../contracts/oci-storage.ts";
 import { ociStorageApi } from "../src/application/oci-storage/api.ts";
 import type {
   StorageEvidence,
@@ -591,6 +594,18 @@ test("the scoped owner action admits a dated exact storage reading without colle
     observedAt: iso(now - 600_000),
     accountingCutoff: iso(now - 900_000),
   };
+  const read = await api.fetch(
+    new Request("https://fixture.test/api/inventory/oci-storage", {
+      headers: { authorization: `Bearer ${token}` },
+    }),
+  );
+  assert.deepEqual(await read.json(), {
+    attemptedAt: null,
+    gap: null,
+    reading: null,
+    ownerEvidenceTarget: tenancy,
+    ownerEvidenceServerTime: iso(now),
+  });
   const post = (submission: unknown, access = actionToken) =>
     api.fetch(
       new Request("https://fixture.test/api/oci-allowance-evidence", {
@@ -714,4 +729,53 @@ test("monthly owner admission checks current period, exact requests and account 
     error: "period-unverified",
   });
   assert.equal(saved.length, 1);
+});
+
+test("owner allowances require verified account eligibility across automatic meter outcomes", () => {
+  const owner = {
+    source: "owner",
+    coverage: "complete",
+    amount: "48000",
+    zeroVerified: false,
+    evidenceSource: "oci-console",
+    observedAt: iso(now - 60_000),
+    accountingCutoff: iso(now - 120_000),
+    expiresAt: iso(now + 600_000),
+  } as const;
+  const storage = { ...owner, meter: "storage", unit: "bytes" } as const;
+  const requests = {
+    ...owner,
+    meter: "requests",
+    unit: "requests",
+    periodStart: "2026-11-01T00:00:00.000Z",
+    periodEnd: "2026-12-01T00:00:00.000Z",
+  } as const;
+  const snapshot = {
+    attemptedAt: iso(now),
+    gap: "storage-coverage-unverified",
+    reading: null,
+    monthly: {
+      requests: { gap: "oci-unavailable", reading: null },
+      outbound: { gap: "usage-coverage-unverified", reading: null },
+    },
+    ownerEvidence: { storage, requests },
+  } satisfies StorageSnapshot;
+  assert.deepEqual(qualifiedOciAllowances(snapshot, now), {
+    storage,
+    requests,
+    outbound: null,
+  });
+
+  const unverified = { gap: "account-unverified", reading: null } as const;
+  for (const saved of [
+    { ...snapshot, ...unverified },
+    { ...snapshot, monthly: { ...snapshot.monthly, requests: unverified } },
+    { ...snapshot, monthly: { ...snapshot.monthly, outbound: unverified } },
+  ]) {
+    assert.deepEqual(qualifiedOciAllowances(saved, now), {
+      storage: null,
+      requests: null,
+      outbound: null,
+    });
+  }
 });

@@ -152,7 +152,11 @@ export function ociStorageApi(
           const snapshot = await repository.read();
           return reply(
             action
-              ? { ...snapshot, ownerEvidenceTarget: action.tenancy }
+              ? {
+                  ...snapshot,
+                  ownerEvidenceTarget: action.tenancy,
+                  ownerEvidenceServerTime: new Date(clock()).toISOString(),
+                }
               : snapshot,
           );
         } catch {

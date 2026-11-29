@@ -5,6 +5,7 @@ import {
   type MonthlyReading,
   monthlyAllowance,
   type OwnerEvidenceError,
+  qualifiedAutomaticAllowance,
   type SavedOwnerReading,
 } from "../../contracts/oci-storage";
 
@@ -13,6 +14,7 @@ export interface OwnerEvidenceView {
   reading: SavedOwnerReading | null;
   current: boolean;
   staleReason:
+    | "account-unverified"
     | "unavailable"
     | "previous-period"
     | "expired"
@@ -20,6 +22,7 @@ export interface OwnerEvidenceView {
     | null;
   target: string | null;
   period: { periodStart: string; periodEnd: string };
+  saveInProgress: boolean;
   saving: boolean;
   error: OwnerEvidenceError | "unavailable" | null;
 }
@@ -118,7 +121,13 @@ export function monthlyMeterView(
         (gap !== "accounting-cutoff-unverified" || cutoff !== null)));
   const applicable = reading !== null && !awaitingObservation && !stale;
   const current =
-    applicable && reading.coverage === "complete" && cutoff !== null;
+    applicable &&
+    qualifiedAutomaticAllowance(
+      reading,
+      gap,
+      context.now,
+      context.observedThrough,
+    ) !== null;
   const limit = monthlyAllowance[meter];
   let reason: MonthlyMeterView["reason"] =
     gap === undefined && !context.unavailable ? "no-reading" : null;

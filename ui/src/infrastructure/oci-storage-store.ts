@@ -1,4 +1,4 @@
-import { computed, DestroyRef, effect, inject } from "@angular/core";
+import { computed, DestroyRef, effect, inject, signal } from "@angular/core";
 import {
   patchState,
   signalStore,
@@ -7,12 +7,14 @@ import {
   withState,
 } from "@ngrx/signals";
 import {
-  allowanceReadingIsCurrent,
+  accountEligibilityUnverified,
   type MonthlyMeter,
   type MonthlyReading,
   type OwnerEvidenceError,
   type OwnerMeter,
   type OwnerSubmission,
+  qualifiedAutomaticAllowance,
+  qualifiedOwnerAllowance,
   type SavedOwnerReading,
   type StorageSnapshot,
   usagePeriod,
@@ -192,15 +194,14 @@ export const OciStorageStore = signalStore(
     const storageCurrent = computed(() => {
       const saved = snapshot();
       return (
-        !!saved?.reading &&
-        saved.gap === null &&
         !unavailable() &&
         collection()?.previousObservationStale !== true &&
-        allowanceReadingIsCurrent(
-          saved.reading,
+        qualifiedAutomaticAllowance(
+          saved?.reading,
+          saved?.gap,
           _clock(),
           _observedThrough().storage,
-        )
+        ) !== null
       );
     });
     const storageArrived = computed(() => {
@@ -220,27 +221,28 @@ export const OciStorageStore = signalStore(
         : (saved?.ownerEvidence?.[meter] ?? null);
       const observed = store._ownerObservedThrough()[meter];
       const current =
+        saved !== null &&
         reading !== null &&
         !unavailable() &&
-        allowanceReadingIsCurrent(reading, _clock(), observed);
+        qualifiedOwnerAllowance(saved, meter, _clock(), observed) !== null;
       let staleReason: OwnerEvidenceView["staleReason"] = null;
       if (reading && !current) {
-        if (unavailable()) {
-          staleReason = "unavailable";
-        } else if (
+        if (
           reading.meter === "requests" &&
           observed >= Date.parse(reading.periodEnd)
         ) {
           staleReason = "previous-period";
+        } else if (observed >= Date.parse(reading.expiresAt)) {
+          staleReason = "expired";
+        } else if (saved && accountEligibilityUnverified(saved)) {
+          staleReason = "account-unverified";
         } else {
-          staleReason =
-            observed >= Date.parse(reading.expiresAt)
-              ? "expired"
-              : "awaiting-observation";
+          staleReason = unavailable() ? "unavailable" : "awaiting-observation";
         }
       }
       const target =
         ownerEvidencePath !== null &&
+        (meter === "storage" || saved?.ownerEvidenceServerTime !== undefined) &&
         !automatic &&
         !current &&
         !unavailable() &&
@@ -249,13 +251,15 @@ export const OciStorageStore = signalStore(
           ? (saved?.ownerEvidenceTarget ?? null)
           : null;
       const error = store._saveError();
+      const saving = store._saving();
       return {
         reading,
         current,
         staleReason,
         target,
         period: usagePeriod(_clock()),
-        saving: store._saving() === meter,
+        saveInProgress: saving !== null,
+        saving: saving === meter,
         error: error?.meter === meter ? error.reason : null,
       };
     }
@@ -264,6 +268,7 @@ export const OciStorageStore = signalStore(
       expired: computed(() => _observedThrough().storage >= expiry()),
       collection,
       monthly,
+      storageCurrent,
       storageArrived,
       storageOwner: computed(() => ownerView("storage")),
       requestOwner: computed(() => ownerView("requests")),
@@ -274,7 +279,7 @@ export const OciStorageStore = signalStore(
         const deadlines = [
           ...(observed.storage < expiry() ? [expiry()] : []),
           ...(_claimOverdue() ? [] : [pendingDeadline()]),
-          ...(saved?.ownerEvidenceTarget
+          ...(saved?.ownerEvidenceServerTime
             ? [Date.parse(usagePeriod(_clock()).periodEnd)]
             : []),
         ];
@@ -314,9 +319,17 @@ export const OciStorageStore = signalStore(
   withMethods((store) => {
     const owner = inject(OWNER_SESSION);
     let generation = 0;
+    const serverClockOrigin = signal<number | null>(null);
+
+    /** Advance the action read's server time with elapsed browser time. */
+    function now() {
+      const origin = serverClockOrigin();
+      return origin === null ? Date.now() : origin + performance.now();
+    }
 
     const unsubscribe = owner.onClear(() => {
       generation++;
+      serverClockOrigin.set(null);
       patchState(store, initial);
     });
     inject(DestroyRef).onDestroy(() => {
@@ -332,10 +345,10 @@ export const OciStorageStore = signalStore(
       let timer: ReturnType<typeof setTimeout>;
 
       /** Re-arm the same deadline when a bounded delay or clock change wakes the timer early. */
-      function schedule(now: number) {
-        const delay = Math.min(2_147_483_647, Math.max(0, deadline - now));
+      function schedule(clock: number) {
+        const delay = Math.min(2_147_483_647, Math.max(0, deadline - clock));
         timer = setTimeout(() => {
-          const clock = Date.now();
+          const clock = now();
           patchState(store, (previous) =>
             observeClock(previous, previous.snapshot, clock),
           );
@@ -345,7 +358,7 @@ export const OciStorageStore = signalStore(
         }, delay);
       }
 
-      schedule(Date.now());
+      schedule(now());
       onCleanup(() => clearTimeout(timer));
     });
 
@@ -359,6 +372,14 @@ export const OciStorageStore = signalStore(
       patchState(store, { loading: true });
       const result = await readOciStorage(owner, isCurrent);
       if (isCurrent()) {
+        if (result.kind === "success") {
+          const serverTime = result.value.ownerEvidenceServerTime;
+          serverClockOrigin.set(
+            serverTime === undefined
+              ? null
+              : Date.parse(serverTime) - performance.now(),
+          );
+        }
         patchState(store, (previous) => {
           const snapshot =
             result.kind === "success" ? result.value : previous.snapshot;
@@ -366,7 +387,7 @@ export const OciStorageStore = signalStore(
             snapshot,
             unavailable: result.kind !== "success",
             loading: false,
-            ...observeClock(previous, snapshot, Date.now()),
+            ...observeClock(previous, snapshot, now()),
           };
         });
       }

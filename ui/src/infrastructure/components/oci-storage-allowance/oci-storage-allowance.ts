@@ -88,6 +88,7 @@ export class OciStorageAllowance {
     input.required<Record<MonthlyMeter, MonthlyMeterView>>();
   readonly unavailable = input.required<boolean>();
   readonly expired = input.required<boolean>();
+  readonly storageCurrent = input.required<boolean>();
   readonly storageArrived = input.required<boolean>();
   readonly storageOwner = input.required<OwnerEvidenceView>();
   readonly requestOwner = input.required<OwnerEvidenceView>();
@@ -134,9 +135,7 @@ export class OciStorageAllowance {
     if (this.stale()) {
       return "Stale";
     }
-    return this.reading()?.accountingCutoff && this.storageArrived()
-      ? "Current"
-      : "Unknown";
+    return this.storageCurrent() ? "Current" : "Unknown";
   });
   protected readonly settledReason = computed(() => {
     switch (this.snapshot()?.gap) {
@@ -157,16 +156,13 @@ export class OciStorageAllowance {
     }
   });
   protected readonly reason = computed(() => {
-    if (this.unavailable()) {
-      return "Saved OCI storage evidence could not be read.";
-    }
     if (this.expired()) {
       return "The saved OCI reading has expired.";
     }
     if (!this.storageArrived()) {
       return "The saved OCI observation time has not arrived.";
     }
-    if (this.pending()) {
+    if (this.pending() || this.unavailable()) {
       return null;
     }
     return (

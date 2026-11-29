@@ -117,7 +117,9 @@ outside Berth. Use a Console or OCI usage report observation that establishes
 complete accounting through a known cutoff. Report end or HTTP response
 time alone cannot establish the cutoff. Attest complete coverage and confirm
 any explicit zero. The original observation time and accounting cutoff must
-be UTC timestamps with milliseconds. Keep the underlying evidence private.
+be UTC timestamps with milliseconds. The form shows the current UTC billing
+month using the Function's clock and takes the submission period from the
+entered observation time. Keep the underlying evidence private.
 
 The Function checks the configured tenancy, verified Always Free-only account,
 scope, units, dates and period before recording the evidence. Storage expires
@@ -129,8 +131,11 @@ first expiry. Different observations need a strictly newer cutoff and an
 observation time at least as recent as the saved one. A qualified automatic
 reading takes priority over the owner reading for that meter. A saved owner
 reading can still qualify across pending or failed automatic collection, until
-its own expiry. A dated reading that no longer qualifies gives Unknown headroom
-and no warning. The application exposes the typed result and its source via
+its own expiry. A saved collection result that explicitly reports unverified
+account eligibility disqualifies owner readings. A dated owner reading that no
+longer qualifies stays visible alongside any reported automatic usage. When
+neither reading qualifies, headroom is Unknown and no warning applies. The
+application exposes the typed result and its source via
 `qualifiedOciAllowances(snapshot, serverTime)`.
 
 The action-enabled artifact uses the same Owner access form. Bind a distinct

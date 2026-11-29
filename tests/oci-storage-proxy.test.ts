@@ -167,11 +167,13 @@ test("only the action owner bearer can submit bounded evidence from the configur
         Response.json({
           ...snapshot,
           ownerEvidenceTarget: "ocid1.tenancy.oc1..fixture",
+          ownerEvidenceServerTime: "2026-12-01T00:00:01.000Z",
         }),
     );
   assert.deepEqual(await (await allowance(browser)).json(), snapshot);
   assert.deepEqual(await (await allowance(actionBrowser)).json(), {
     ...snapshot,
     ownerEvidenceTarget: "ocid1.tenancy.oc1..fixture",
+    ownerEvidenceServerTime: "2026-12-01T00:00:01.000Z",
   });
 });

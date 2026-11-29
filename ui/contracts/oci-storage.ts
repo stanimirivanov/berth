@@ -10,11 +10,13 @@ export type {
   StorageSnapshot,
 } from "../../contracts/oci-storage.js";
 export {
-  allowanceReadingIsCurrent,
+  accountEligibilityUnverified,
   decodeOwnerEvidenceResult,
   decodeStorageSnapshot,
   monthlyAllowance,
   outboundZones,
+  qualifiedAutomaticAllowance,
+  qualifiedOwnerAllowance,
   requestUsageSku,
   storageAllowance,
   usagePeriod,

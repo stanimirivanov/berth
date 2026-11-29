@@ -4,12 +4,13 @@
   <section aria-labelledby="oci-storage-title" [attr.aria-describedby]="collectionMessage() ? 'oci-collection-status' : null">
     <h3 id="oci-storage-title">OCI Object Storage allowance</h3>
     <p>Shared across eligible storage tiers in the tenancy, including buckets outside Berth.</p>
-    @if (!storageOwner().reading) {
+    @if (!storageOwner().current) {
       <p role="status">
         @if (loading()) {
           Loading saved storage evidence…
         } @else {
           <strong>{{ status() }}</strong>
+          @if (unavailable()) { Saved OCI storage evidence could not be read. }
           @if (reason(); as message) { {{ message }} }
         }
       </p>
@@ -84,7 +85,7 @@
       } @else {
         <p>Advisory. Each pricing zone covers applicable outbound transfer across OCI services.</p>
       }
-      @if (meter.meter !== "requests" || !requestOwner().reading) {
+      @if (meter.meter !== "requests" || !requestOwner().current) {
         <p role="status">
           @if (loading()) {
             Loading saved usage evidence…

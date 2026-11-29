@@ -221,6 +221,7 @@ test("the staged browser hides owner submission even if the saved read advertise
         gap: null,
         reading: null,
         ownerEvidenceTarget: "ocid1.tenancy.oc1..fixture",
+        ownerEvidenceServerTime: "2026-11-28T14:12:02.000Z",
         ownerEvidence: {
           requests: {
             meter: "requests",
