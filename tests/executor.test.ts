@@ -298,6 +298,7 @@ test("executor refuses malformed scope before dispatch and releases a valid clai
 const journalId = (number: number) =>
   `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`;
 
+/** Pass synthetic prior-generation rows through the production journal decoder. */
 async function readExecutorJournal(
   attempts: { id: string; action: string; outcome?: string }[],
   requests: {

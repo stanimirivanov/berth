@@ -16,7 +16,8 @@ tools/floor.mjs               baseline test/command retention
 tools/secrets.mjs             pinned, redacted scanner adapter
 tsconfig.harness.json         strict checkJs for tools and sensor tests
 tsconfig.effect.json          standalone Effect diagnostics for the backend project
-knip.jsonc                    dependency and cycle checks across the two packages
+knip.js                        dependency and cycle checks across the two packages
+ui/knip.json                   shared UI scope for dependency and manifest checks
 .githooks/pre-commit            optional index-consistent fast gate
 .github/workflows/ci.yml        read-only verification and disposable PostgreSQL
 .github/CODEOWNERS              requested review ownership
@@ -213,13 +214,18 @@ on base `b6cbccb` with Node 24.22.3 was 314 passing tests, with 85.42% lines,
 85.25% branches and 80.74% functions. Coverage is informational and test failures
 still fail the step. [Node test runner](https://nodejs.org/download/release/v24.22.3/docs/api/test.html#collecting-code-coverage)
 
-`pnpm check:dependencies` runs Knip 6.49.0 for dependencies and cycles across the
-root and independently installed UI. `knip.jsonc` defines the two analysis scopes
-and the Angular CLI plugin discovers the browser bootstrap. The existing
-architecture import and cycle checks run through `pnpm check`. The signed upload
-test imports `fflate` directly for ZIP inspection. CI gets Playwright from the UI
+`pnpm check:dependencies` runs Knip 6.49.0 with blocking dependency and cycle
+diagnostics across both packages. The combined pass in `knip.js` follows root
+scripts and tests into UI files, including the Angular ESLint configuration
+invoked by the root lint script. A second pass roots Knip in `ui/` and checks
+unlisted imports against the UI manifest. Both passes use `ui/knip.json` for the
+read-only, Pages and test inputs, and the Angular CLI plugin discovers the
+browser bootstrap. The existing architecture import and cycle checks run through
+`pnpm check`. The signed upload test imports
+`fflate` directly for ZIP inspection. CI gets Playwright from the UI
 installation, Gitleaks from its verified release and OpenSSL from the runner.
-[Knip workspace configuration](https://knip.dev/features/monorepos-and-workspaces)
+[Knip severity rules](https://knip.dev/features/rules-and-filters) and
+[directory option](https://knip.dev/reference/cli#--directory-dir)
 
 Isolated removal checks on `b6cbccb` used fresh installs and the existing compiler
 and local bundle commands:
