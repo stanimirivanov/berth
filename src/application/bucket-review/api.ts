@@ -1,19 +1,25 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  type BucketApproval,
   type BucketPlanReview,
   decodeBucketReview,
 } from "../../../contracts/bucket-review.ts";
 import {
+  bucketApprovalPath,
   bucketReviewPath,
   readBucketReviewName,
 } from "../../../contracts/bucket-review-path.ts";
 
+import { isOperationId } from "../../../contracts/history-fields.ts";
+import { boundedJson, requestBodySignal } from "../../http/bounded-json.ts";
+
 const tokenShape = /^[A-Za-z0-9_-]{32,128}$/;
 
-/** Admit one authenticated same-origin review, without any write route. */
+/** Admit a same-origin review and, when composed with the owner action, its explicit approval. */
 export function bucketReviewApi(
   token: string,
   review: (name: string) => Promise<BucketPlanReview>,
+  approve?: (id: string) => Promise<BucketApproval | null>,
 ) {
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const expected = digest(`Bearer ${token}`);
@@ -32,14 +38,18 @@ export function bucketReviewApi(
     /** Reject a bad method, origin or owner bearer before reading any plan evidence. */
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
-      if (url.pathname !== bucketReviewPath)
+      const action = url.pathname === bucketApprovalPath ? approve : undefined;
+      if (url.pathname !== bucketReviewPath && !action)
         return reply({ error: "not-found" }, 404);
-      if (request.method !== "GET")
-        return reply({ error: "method-not-allowed" }, 405, { allow: "GET" });
+      const method = action ? "POST" : "GET";
+      if (request.method !== method)
+        return reply({ error: "method-not-allowed" }, 405, { allow: method });
       const origin = request.headers.get("origin");
       const site = request.headers.get("sec-fetch-site");
       if (
-        (origin !== null && origin !== url.origin) ||
+        (action
+          ? origin !== url.origin
+          : origin !== null && origin !== url.origin) ||
         (site !== null && site !== "same-origin" && site !== "none")
       )
         return reply({ error: "forbidden" }, 403);
@@ -50,6 +60,38 @@ export function bucketReviewApi(
         !timingSafeEqual(digest(authorization), expected)
       )
         return reply({ error: "unauthorized" }, 401);
+      if (action) {
+        let plan: unknown;
+        try {
+          if (
+            url.search ||
+            request.headers.get("content-type") !== "application/json"
+          )
+            throw Error();
+          const body = await boundedJson(
+            request.body,
+            requestBodySignal(request, 1000),
+            128,
+          );
+          if (
+            !body ||
+            typeof body !== "object" ||
+            !("plan" in body) ||
+            Object.keys(body).length !== 1
+          )
+            throw Error();
+          plan = body.plan;
+          if (!isOperationId(plan)) throw Error();
+        } catch {
+          return reply({ kind: "rejected" }, 400);
+        }
+        try {
+          const result = await action(plan);
+          return result ? reply(result) : reply({ kind: "rejected" }, 409);
+        } catch {
+          return unavailable();
+        }
+      }
       const name = readBucketReviewName(url);
       if (name === null) return reply({ error: "invalid-bucket-name" }, 400);
       try {

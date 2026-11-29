@@ -13,6 +13,7 @@ function record(value: unknown): Operation {
     typeof item.operation !== "string" ||
     !isOperationId(item.operation) ||
     item.verdict !== "partial" ||
+    (item.kind !== undefined && item.kind !== "bucket-provisioning") ||
     !["active", "needs-reconciliation", "succeeded", "failed"].includes(
       item.outcome,
     ) ||
@@ -27,6 +28,15 @@ function record(value: unknown): Operation {
   }
   for (const key of ["normal", "cleanup", "monitoring", "neon"] as const) {
     const meter = item.budgets?.[key];
+    if (
+      item.kind === "bucket-provisioning" &&
+      (key === "monitoring" || key === "neon")
+    ) {
+      if (meter !== undefined) {
+        throw Error();
+      }
+      continue;
+    }
     if (
       !meter ||
       !Number.isSafeInteger(meter.used) ||

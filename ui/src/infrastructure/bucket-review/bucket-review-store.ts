@@ -11,7 +11,10 @@ import type {
   Headroom,
 } from "../../../contracts/bucket-review";
 import { OWNER_SESSION } from "../../owner-access/owner-session";
-import { readBucketReview } from "./bucket-review-data-access";
+import {
+  approveBucketPlan,
+  readBucketReview,
+} from "./bucket-review-data-access";
 
 /** A plan belongs to one entered name and the current owner access session. */
 interface ReviewState {
@@ -19,6 +22,9 @@ interface ReviewState {
   busy: boolean;
   unavailable: boolean;
   observedThrough: number;
+  approving: boolean;
+  operation: string | null;
+  approvalError: "rejected" | "unavailable" | null;
 }
 
 const initial: ReviewState = {
@@ -26,6 +32,9 @@ const initial: ReviewState = {
   busy: false,
   unavailable: false,
   observedThrough: 0,
+  approving: false,
+  operation: null,
+  approvalError: null,
 };
 
 /** Preserve the distinction between expired qualified evidence and missing evidence. */
@@ -137,6 +146,44 @@ export const BucketReviewStore = signalStore(
       return result;
     }
 
-    return { reset, review };
+    /** Submit the displayed plan once at a time and discard responses when owner access clears. */
+    async function approve() {
+      const plan = store.display();
+      if (
+        plan?.kind !== "plan" ||
+        !plan.approval ||
+        plan.expired ||
+        store.operation() !== null ||
+        store.approving() ||
+        store.approvalError() === "rejected"
+      ) {
+        return;
+      }
+      const request = generation;
+      const current = () => request === generation;
+      patchState(store, { approving: true, approvalError: null });
+      const response = await approveBucketPlan(
+        owner,
+        plan.approval.id,
+        current,
+      );
+      if (!current() || response.kind === "discarded") {
+        return;
+      }
+      if (response.kind === "success" && response.value.kind === "approved") {
+        patchState(store, {
+          approving: false,
+          operation: response.value.operation,
+        });
+      } else {
+        patchState(store, {
+          approving: false,
+          approvalError:
+            response.kind === "success" ? "rejected" : "unavailable",
+        });
+      }
+    }
+
+    return { reset, review, approve };
   }),
 );

@@ -4,6 +4,7 @@ import type { OwnerRead } from "../owner-access/owner-session";
 /** Browser-only allowlist; app counters are never provider allowances. */
 export interface Operation {
   operation: string;
+  kind?: "bucket-provisioning";
   startedAt: string;
   expiresAt: string;
   outcome: string;
@@ -12,10 +13,12 @@ export interface Operation {
   cleanupRequested: boolean;
   objectRemoved: boolean;
   verdict: "partial";
-  budgets: Record<
-    "normal" | "cleanup" | "monitoring" | "neon",
-    { used: number; limit: number }
-  >;
+  budgets: {
+    normal: { used: number; limit: number };
+    cleanup: { used: number; limit: number };
+    monitoring?: { used: number; limit: number };
+    neon?: { used: number; limit: number };
+  };
   unresolved: { requests: number; mutations: number };
 }
 

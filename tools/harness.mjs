@@ -8,6 +8,10 @@ import ts from "typescript-ast";
 const runtimePackages = {
   "src/http/empty-control.ts": [],
   "src/http/bounded-json.ts": [],
+  "src/application/bucket-provisioning/contract.ts": [],
+  "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
+  "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],
+  "src/storage/postgres/bucket-provisioning.ts": [],
   "src/application/bucket-review/api.ts": ["node:crypto"],
   "src/application/bucket-review/contract.ts": [],
   "src/application/bucket-review/review.ts": [],
@@ -82,9 +86,38 @@ const runtimePackages = {
 
 /** Application imports are explicit, including type-only dependencies across its capability interfaces. */
 const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
+  "src/application/bucket-provisioning/contract.ts": [
+    "contracts/bucket-review.ts",
+    "contracts/inventory.ts",
+    "src/application/bucket-review/contract.ts",
+    "src/application/history/contract.ts",
+    "src/application/inventory/contract.ts",
+  ],
+  "src/application/bucket-provisioning/provisioning.ts": [
+    "contracts/bucket-review.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/bucket-review/contract.ts",
+    "src/application/bucket-review/review.ts",
+    "src/application/oci-storage/contract.ts",
+  ],
+  "src/application/bucket-provisioning/scheduled.ts": [
+    "contracts/oci-bucket-identity.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/http/bounded-json.ts",
+  ],
+  "src/storage/postgres/bucket-provisioning.ts": [
+    "contracts/bucket-review.ts",
+    "contracts/inventory.ts",
+    "contracts/oci-storage.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/bucket-review/contract.ts",
+    "src/application/history/contract.ts",
+  ],
   "src/application/bucket-review/api.ts": [
     "contracts/bucket-review-path.ts",
     "contracts/bucket-review.ts",
+    "contracts/history-fields.ts",
+    "src/http/bounded-json.ts",
   ],
   "src/application/bucket-review/contract.ts": [
     "contracts/inventory.ts",
@@ -140,6 +173,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "contracts/retry-timing.ts",
     "src/application/retry/observation.ts",
   ],
+  "src/providers/oci/bucket-evidence.ts": ["contracts/oci-bucket-identity.ts"],
   "src/providers/oci/retry-observation.ts": [
     "src/application/retry/observation.ts",
     "src/providers/oci/bucket-evidence.ts",
@@ -227,7 +261,7 @@ const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:bucket-review(?:-path)?|history-fields|inventory|oci-storage|retry-timing)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:bucket-review(?:-path)?|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;
@@ -237,6 +271,7 @@ const angularPrivateLayer =
 const bucketReviewFixture = "scripts/bucket-review-fixtures.ts";
 const bucketReviewFixtureImports = [
   "contracts/bucket-review-path.ts",
+  "contracts/bucket-review.ts",
   "contracts/inventory.ts",
   "contracts/oci-storage.ts",
   "src/application/bucket-review/api.ts",
@@ -245,6 +280,7 @@ const bucketReviewFixtureImports = [
   "src/application/history/api.ts",
   "src/application/history/contract.ts",
   "src/application/inventory/api.ts",
+  "src/application/inventory/contract.ts",
 ];
 const hostingUsageContract = "ui/src/infrastructure/hosting-usage-contract.ts";
 const angularCompositionRoots = new Set(["ui/src/app.ts", "ui/src/main.ts"]);

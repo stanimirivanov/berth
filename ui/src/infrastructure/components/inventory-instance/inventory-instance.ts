@@ -2,6 +2,7 @@ import { DatePipe } from "@angular/common";
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   input,
   ViewEncapsulation,
 } from "@angular/core";
@@ -20,4 +21,10 @@ import type { InventoryInstance as RetainedInstance } from "../../inventory-mode
 })
 export class InventoryInstance {
   readonly instance = input.required<RetainedInstance>();
+  protected readonly consoleUrl = computed(() => {
+    const row = this.instance();
+    return row.presence === "verified-present" && row.namespace
+      ? `https://cloud.oracle.com/object-storage/buckets/${encodeURIComponent(row.namespace)}/${encodeURIComponent(row.displayName)}/objects?region=${encodeURIComponent(row.region)}`
+      : null;
+  });
 }

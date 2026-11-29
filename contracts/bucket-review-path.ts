@@ -17,3 +17,6 @@ export function readBucketReviewName(url: URL): string | null {
   const name = url.searchParams.get("name");
   return url.searchParams.size === 1 && isBucketName(name) ? name : null;
 }
+
+/** Explicit owner approval exists only on the locally qualified action surface. */
+export const bucketApprovalPath = "/api/inventory/bucket-approval";

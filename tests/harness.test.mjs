@@ -136,6 +136,38 @@ test("loopback bucket review fixtures compose only the reviewed contracts and re
   }
 });
 
+test("managed bucket schedules use feature ports without importing trial or provider adapters", () => {
+  const file = "src/application/bucket-provisioning/scheduled.ts";
+  const files = {
+    [file]: [
+      'import { isBucketId } from "../../../contracts/oci-bucket-identity.ts";',
+      'import type { BucketProvider } from "./contract.ts";',
+      'import { boundedJson } from "../../http/bounded-json.ts";',
+    ].join("\n"),
+    "contracts/oci-bucket-identity.ts": "",
+    "src/application/bucket-provisioning/contract.ts": "",
+    "src/http/bounded-json.ts": "",
+    "src/providers/oci/client.ts": "",
+    "src/trial/executor.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const specifier of [
+    "../../providers/oci/client.ts",
+    "../../trial/executor.ts",
+    "pg",
+  ]) {
+    const findings = analyze({
+      ...files,
+      [file]: `${files[file]}\nimport ${JSON.stringify(specifier)};`,
+    });
+    assert.ok(
+      findings.some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+    );
+  }
+});
+
 test("runtime cycles fail while type-only cycles do not", () => {
   const files = {
     "scripts/a.ts": 'import "./b.js";',

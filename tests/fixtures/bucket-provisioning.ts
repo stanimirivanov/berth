@@ -1,0 +1,211 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { Pool } from "pg";
+import {
+  bucketReviewFixtureApi,
+  bucketReviewFixtureReader,
+  fixtureBucketScope,
+} from "../../scripts/bucket-review-fixtures.ts";
+import type {
+  BucketObservation,
+  BucketProvider,
+  BucketTarget,
+  ScopedBucketReviewReader,
+} from "../../src/application/bucket-provisioning/contract.ts";
+import { bucketProvisioning } from "../../src/application/bucket-provisioning/provisioning.ts";
+import { bucketProvisioningSchedule } from "../../src/application/bucket-provisioning/scheduled.ts";
+import {
+  type BucketDatabase,
+  postgresBucketProvisioning,
+} from "../../src/storage/postgres/bucket-provisioning.ts";
+
+const scope = fixtureBucketScope;
+const trigger = "fixture-bucket-provisioning";
+
+/** A deliberate synthetic provider with no network, credential or object methods. */
+export function bucketProviderFixture() {
+  const observations = new Map<string, BucketObservation>();
+  const calls: { action: "create" | "get"; target: BucketTarget }[] = [];
+  const provider: BucketProvider = {
+    async create(target, configuration) {
+      calls.push({ action: "create", target });
+      if (observations.has(target.name)) throw Error("Synthetic collision");
+      const result = {
+        ...target,
+        id: `ocid1.bucket.oc1.eu-frankfurt-1.${target.instance}`,
+        ...configuration,
+      };
+      observations.set(target.name, result);
+      return result;
+    },
+    async get(target) {
+      calls.push({ action: "get", target });
+      const result = observations.get(target.name);
+      if (!result) throw Error("Synthetic absence");
+      return result;
+    },
+  };
+  return { provider, calls, observations };
+}
+
+/** Install the local schema on the explicitly selected disposable loopback database. */
+export async function bucketProvisioningFixture(
+  evidence: ScopedBucketReviewReader = bucketReviewFixtureReader,
+  provider: BucketProvider = bucketProviderFixture().provider,
+  leaseMs = 20_000,
+) {
+  const port = Number(process.env.BERTH_TEST_POSTGRES_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw Error("Set BERTH_TEST_POSTGRES_PORT to fresh loopback PostgreSQL");
+  const options = {
+    host: "127.0.0.1",
+    port,
+    database: "neondb",
+    password: "berth-test-only",
+    connectionTimeoutMillis: 4000,
+    statement_timeout: 4000,
+  };
+  const installer = new Pool({ ...options, user: "postgres" });
+  const writer = new Pool({ ...options, user: "berth_bucket_fixture_writer" });
+  const reader = new Pool({ ...options, user: "berth_bucket_fixture_reader" });
+  const removal = new Pool({
+    ...options,
+    user: "berth_bucket_fixture_removal",
+  });
+  try {
+    await installer.query(
+      await readFile(
+        process.cwd().endsWith("/ui")
+          ? "../migrations/018_bucket_provisioning.sql"
+          : "migrations/018_bucket_provisioning.sql",
+        "utf8",
+      ),
+    );
+    await installer.query(`BEGIN;
+      CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
+      CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
+      CREATE ROLE berth_bucket_fixture_removal LOGIN NOINHERIT PASSWORD '${options.password}';
+      GRANT USAGE ON SCHEMA berth_bucket TO
+        berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT SELECT ON ALL TABLES IN SCHEMA berth_bucket TO
+        berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, evidence, reviewed_activity)
+        ON berth_bucket.plan TO berth_bucket_fixture_writer;
+      GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
+      GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;
+      GRANT INSERT (operation, lease, action) ON berth_bucket.request TO berth_bucket_fixture_writer;
+      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at)
+        ON berth_bucket.operation TO berth_bucket_fixture_writer;
+      GRANT UPDATE (charged_at, observation) ON berth_bucket.request TO berth_bucket_fixture_writer;
+      GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO berth_bucket_fixture_removal;
+      COMMIT;`);
+  } catch (error) {
+    await Promise.all([
+      installer.end(),
+      writer.end(),
+      reader.end(),
+      removal.end(),
+    ]);
+    throw error;
+  }
+
+  /** Acquire a fresh connection for each durable transaction and read. */
+  function connect(pool: Pool) {
+    return async <T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T> => {
+      const client = await pool.connect();
+      try {
+        return await work(client);
+      } finally {
+        client.release();
+      }
+    };
+  }
+
+  /** Reconstruct the hosted composition and exercise denial with a mismatched fixture login. */
+  function restart({
+    writeAsReader = false,
+    removalAsWriter = false,
+    applicationScope = scope,
+  } = {}) {
+    const store = postgresBucketProvisioning(
+      {
+        write: connect(writeAsReader ? reader : writer),
+        read: connect(reader),
+        removal: connect(removalAsWriter ? writer : removal),
+      },
+      scope,
+      leaseMs,
+    );
+    const workflow = bucketProvisioning(applicationScope, evidence, store);
+    const api = bucketReviewFixtureApi(Date.now, {
+      ...workflow,
+      history: store.history,
+      inventory: store.inventory,
+    });
+    const schedule = bucketProvisioningSchedule(
+      trigger,
+      store,
+      provider,
+      workflow.qualifies,
+    );
+    return { api, schedule, recordRemoval: store.recordVerifiedRemoval };
+  }
+
+  /** Retain expired synthetic approvals with known timestamps and identifiers for pagination. */
+  async function retainApprovals(
+    entries: readonly { operation: string; startedAt: string }[],
+  ) {
+    for (const { operation, startedAt } of entries) {
+      const name = `Fixture.History-${operation}`;
+      await installer.query(
+        `WITH retained AS (
+            INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment,
+              name, reviewed_at, expires_at, evidence, reviewed_activity)
+            VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6::timestamptz - interval '1 minute',
+              $6::timestamptz + interval '1 minute', '{}', '{}') RETURNING id
+          )
+          INSERT INTO berth_bucket.operation (id, plan, tenancy, name, state, approved_at)
+          SELECT $7, id, $1, $5, 'failed', $6 FROM retained`,
+        [
+          scope.tenancy,
+          scope.namespace,
+          scope.region,
+          scope.compartment,
+          name,
+          startedAt,
+          operation,
+        ],
+      );
+    }
+  }
+
+  return {
+    restart,
+    retainApprovals,
+    async close() {
+      await Promise.all([writer.end(), reader.end(), removal.end()]);
+      try {
+        await installer.query(`BEGIN;
+          DROP SCHEMA berth_bucket CASCADE;
+          DROP ROLE berth_bucket_fixture_writer, berth_bucket_fixture_reader, berth_bucket_fixture_removal;
+          COMMIT;`);
+      } finally {
+        await installer.end();
+      }
+    },
+  };
+}
+
+/** Emulate one native gateway delivery outside the browser context. */
+export function bucketScheduleRequest(delivery: string = randomUUID()) {
+  return new Request("http://127.0.0.1/scheduled", {
+    method: "POST",
+    headers: { "x-neon-trigger-invocation-id": delivery },
+    body: JSON.stringify({
+      version: 1,
+      invocation_id: delivery,
+      trigger: { type: "schedule", id: trigger },
+      data: { scheduled_at: new Date().toISOString() },
+    }),
+  });
+}

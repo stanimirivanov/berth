@@ -5,3 +5,6 @@ export const bucketReviewPath: string | null = null;
 export function readBucketReviewName(_url: URL): string | null {
   return null;
 }
+
+/** Release builds cannot submit a bucket approval. */
+export const bucketApprovalPath: string | null = null;

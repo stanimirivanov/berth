@@ -1,4 +1,5 @@
 export {
+  bucketApprovalPath,
   bucketReviewPath,
   isBucketName,
   readBucketReviewName,

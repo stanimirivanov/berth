@@ -35,6 +35,8 @@ export interface ReviewEvidence {
   allowances: StorageSnapshot | null;
   bucket: NameObservation | null;
   requests: RequestActivity | null;
+  /** The independent coverage watermark when combining request activity from two ledgers. */
+  externalRequestObservedAt?: string;
 }
 
 /** The reader binds every result to the same tenancy and requested name before projection.

@@ -81,9 +81,15 @@ function adjustedRequests(
   activity: RequestActivity | null,
   now: number,
   meterUntil: number,
+  externalObservedAt: string | undefined,
 ): RequestHeadroom {
   const period = usagePeriod(now);
-  const activityUntil = activity ? deadline(activity.observedAt, now) : 0;
+  const activityUntil = Math.min(
+    activity ? deadline(activity.observedAt, now) : 0,
+    externalObservedAt === undefined
+      ? Infinity
+      : deadline(externalObservedAt, now),
+  );
   if (
     !activity ||
     !activityUntil ||
@@ -218,6 +224,7 @@ export async function reviewBucket(
         evidence.requests,
         now,
         allowanceDeadline(meters.requests, accountUntil, pendingUntil),
+        evidence.externalRequestObservedAt,
       )
     : unavailableMeter(
         snapshot &&

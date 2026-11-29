@@ -1,4 +1,11 @@
-import { bucketReviewPath } from "../contracts/bucket-review-path.ts";
+import type {
+  BucketApproval,
+  BucketPlanReview,
+} from "../contracts/bucket-review.ts";
+import {
+  bucketApprovalPath,
+  bucketReviewPath,
+} from "../contracts/bucket-review-path.ts";
 import type { InventoryInstance } from "../contracts/inventory.ts";
 import {
   type StorageSnapshot,
@@ -12,8 +19,12 @@ import type {
 } from "../src/application/bucket-review/contract.ts";
 import { reviewBucket } from "../src/application/bucket-review/review.ts";
 import { historyApi } from "../src/application/history/api.ts";
-import type { HistoryDetail } from "../src/application/history/contract.ts";
+import type {
+  HistoryDetail,
+  HistoryRead,
+} from "../src/application/history/contract.ts";
 import { inventoryApi } from "../src/application/inventory/api.ts";
+import type { InventoryReader } from "../src/application/inventory/contract.ts";
 
 /** Public, deliberately non-secret bearer accepted only by the loopback fixture adapter. */
 export const fixtureOwner = "berth-loopback-fixture-owner".repeat(2);
@@ -30,16 +41,23 @@ export const fixtureNames = {
   account: "Fixture.AccountUnknown",
 } as const;
 
-const target = {
+export const fixtureTarget = {
   tenancy: "ocid1.tenancy.oc1..bucketreviewfixture",
   region: "eu-frankfurt-1",
 };
+export const fixtureBucketScope = {
+  ...fixtureTarget,
+  compartment: "ocid1.compartment.oc1..bucketreviewfixture",
+  namespace: "bucketReviewFixture",
+};
+const target = fixtureTarget;
 const retainedAt = "2026-11-20T09:00:00Z";
 const managed: InventoryInstance = {
   instance: "10000000-0000-4000-8000-000000000021",
   operation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa21",
   displayName: fixtureNames.inventory,
   region: target.region,
+  namespace: fixtureBucketScope.namespace,
   presence: "verified-present",
   observedAt: retainedAt,
   lastVerifiedAt: retainedAt,
@@ -132,13 +150,14 @@ function observeName(name: string, observedAt: string): NameObservation {
 }
 
 /** Supply complete synthetic name, account, allowance and request evidence without external calls. */
-export const bucketReviewFixtureReader: BucketReviewReader = {
+export const bucketReviewFixtureReader = {
   async read(name, now) {
     const observedAt = iso(now);
     const allowances = snapshot(name, now);
     const cutoff = allowances.monthly?.requests.reading?.accountingCutoff;
     return {
       target,
+      nameTarget: { ...fixtureBucketScope, name },
       account:
         name === fixtureNames.account
           ? null
@@ -176,7 +195,7 @@ export const bucketReviewFixtureReader: BucketReviewReader = {
         : null,
     };
   },
-};
+} satisfies BucketReviewReader;
 
 /** Provide the linked History read with fixed synthetic records and delayed provisioning. */
 function record(row: InventoryInstance): HistoryDetail {
@@ -201,17 +220,43 @@ function record(row: InventoryInstance): HistoryDetail {
   };
 }
 
-/** Serve only fixture reads through the existing same-origin application interfaces. */
-export function bucketReviewFixtureApi(clock: () => number = Date.now) {
-  const review = bucketReviewApi(fixtureOwner, (name) =>
-    reviewBucket(name, bucketReviewFixtureReader, clock),
+/** A local fixture can opt in to owner approval while the review-only preview stays separate. */
+interface BucketWorkflow {
+  review(name: string): Promise<BucketPlanReview>;
+  approve(id: string): Promise<BucketApproval | null>;
+  history: HistoryRead;
+  inventory: InventoryReader;
+}
+
+/** Serve the same-origin application routes with synthetic evidence. */
+export function bucketReviewFixtureApi(
+  clock: () => number = Date.now,
+  workflow?: BucketWorkflow,
+) {
+  const review = bucketReviewApi(
+    fixtureOwner,
+    workflow?.review ??
+      ((name) => reviewBucket(name, bucketReviewFixtureReader, clock)),
+    workflow?.approve,
   );
   const records = [record(provisioning), record(managed)];
-  const history = historyApi(fixtureOwner, {
-    async list(before, limit) {
-      const remaining = before
-        ? records.filter(({ operation }) => operation < before)
-        : records;
+  const historyRead: HistoryRead = {
+    async list(before, limit = 20) {
+      const retainedIndex = records.findIndex(
+        (entry) => entry.operation === before,
+      );
+      if (retainedIndex === -1 && before != null && !workflow)
+        throw Error("Unknown History cursor");
+      // The fixed prior records predate approvals in the local workflow.
+      const recent =
+        retainedIndex === -1
+          ? await workflow?.history.list(before, limit)
+          : undefined;
+      if (recent?.next) return recent;
+      const remaining = [
+        ...(recent?.items ?? []),
+        ...records.slice(retainedIndex + 1),
+      ];
       const items = remaining.slice(0, limit);
       return {
         items,
@@ -222,31 +267,42 @@ export function bucketReviewFixtureApi(clock: () => number = Date.now) {
       };
     },
     async detail(operation) {
-      return records.find((entry) => entry.operation === operation) ?? null;
+      return (
+        records.find((entry) => entry.operation === operation) ??
+        (await workflow?.history.detail(operation)) ??
+        null
+      );
     },
-  });
-  const inventory = inventoryApi(fixtureOwner, {
-    async page(after, limit) {
-      const remaining = [managed, provisioning].filter(
+  };
+  const history = historyApi(fixtureOwner, historyRead);
+  const inventoryRead: InventoryReader = {
+    async page(after, limit = 20) {
+      const retained = [managed, provisioning].filter(
         (row) => after == null || after < row.instance,
+      );
+      const recent = await workflow?.inventory.page(after, limit);
+      const remaining = [...retained, ...(recent?.items ?? [])].sort(
+        (left, right) => left.instance.localeCompare(right.instance),
       );
       const items = remaining.slice(0, limit);
       return {
         items,
         next:
-          items.length < remaining.length
+          recent?.next || items.length < remaining.length
             ? (items.at(-1)?.instance ?? null)
             : null,
         coverage: "complete",
         offering: "oci-object-storage-bucket",
       };
     },
-  });
+  };
+  const inventory = inventoryApi(fixtureOwner, inventoryRead);
   return {
-    /** Keep the preview confined to the same owner bearer and these fixed read routes. */
+    /** Dispatch only the existing owner routes and the opt-in local approval. */
     async fetch(request: Request): Promise<Response> {
       const path = new URL(request.url).pathname;
-      if (path === bucketReviewPath) return review.fetch(request);
+      if (path === bucketReviewPath || path === bucketApprovalPath)
+        return review.fetch(request);
       if (path === "/api/inventory") return inventory.fetch(request);
       if (path === "/api/history" || path.startsWith("/api/history/"))
         return history.fetch(request);

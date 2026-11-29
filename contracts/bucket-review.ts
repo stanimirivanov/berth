@@ -60,6 +60,7 @@ export type BucketPlanReview =
       limits: typeof bucketRequestLimits;
       reviewedAt: string;
       validUntil: string | null;
+      approval?: BucketApprovalOffer;
       accountVerified: boolean;
       accountExpiresAt: string | null;
       storage: Headroom;
@@ -70,6 +71,54 @@ export type BucketPlanReview =
   | { kind: "collision"; name: string }
   | { kind: "inventory"; name: string; instance: InventoryInstance }
   | { kind: "history"; name: string; operation: string };
+
+/** Exact review and server-owned scope that the owner can approve. */
+export interface BucketApprovalOffer {
+  id: string;
+  namespace: string;
+  region: string;
+}
+
+/** A durable receipt to the operation recorded for an approved review. */
+export interface BucketApproval {
+  kind: "approved";
+  operation: string;
+}
+
+/** Decode the only results a protected approval action may display. */
+export function decodeBucketApproval(
+  value: unknown,
+): BucketApproval | { kind: "rejected" } {
+  const data = record(value);
+  if (
+    data.kind === "approved" &&
+    hasFields(data, "kind", "operation") &&
+    isOperationId(data.operation)
+  ) {
+    return { kind: data.kind, operation: data.operation };
+  }
+  if (data.kind === "rejected" && hasFields(data, "kind")) {
+    return { kind: data.kind };
+  }
+  throw Error("Invalid bucket approval");
+}
+
+/** Validate the optional action offer without changing review-only responses. */
+function approvalOffer(value: unknown): BucketApprovalOffer {
+  const data = record(value);
+  const { id, namespace, region } = data;
+  if (
+    !hasFields(data, "id", "namespace", "region") ||
+    !isOperationId(id) ||
+    typeof namespace !== "string" ||
+    !/^[A-Za-z0-9_-]{1,64}$/.test(namespace) ||
+    typeof region !== "string" ||
+    !/^[a-z]{2}-[a-z]+-[1-9][0-9]?$/.test(region)
+  ) {
+    throw Error("Invalid bucket approval offer");
+  }
+  return { id, namespace, region };
+}
 
 /** Require an ordinary object and return a fixed error for malformed wire data. */
 function record(value: unknown): Record<string, unknown> {
@@ -240,6 +289,7 @@ export function decodeBucketReview(
       "requests",
       "outbound",
       "blockers",
+      ...(Object.hasOwn(data, "approval") ? ["approval"] : []),
     ) ||
     access !== "private" ||
     tier !== "Standard" ||
@@ -305,7 +355,12 @@ export function decodeBucketReview(
           )))
   )
     throw Error("Invalid bucket review eligibility");
+  const approval =
+    Object.hasOwn(data, "approval") && approvalOffer(data.approval);
+  if (approval && validUntil === null)
+    throw Error("Invalid bucket approval window");
   return {
+    ...(approval ? { approval } : {}),
     kind,
     name,
     access,
