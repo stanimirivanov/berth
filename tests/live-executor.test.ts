@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
+import {
+  admissionStatus,
+  verifyAdmission,
+} from "../src/trial/live-admission.ts";
 import { liveEnvironment } from "../src/trial/live-environment.ts";
 import { makeLiveHandler } from "../src/trial/live-hosted.ts";
 
@@ -131,6 +135,48 @@ test("live handler routes only fixed authenticated actions and redacts failures"
   );
 });
 
+test("live admission refuses malformed SQL status before claiming or checking credentials", async () => {
+  const e = liveEnvironment(env);
+  const legacy = { admitted: false, verifiedAt: null, evidence: {} };
+  const admitted = {
+    ...legacy,
+    admitted: true,
+    authorizationVersion: 1,
+    evidenceBound: true,
+  };
+  const result = (rows: Record<string, unknown>[]) => ({
+    query: async (sql: string) => {
+      assert.match(sql, /berth_executor\.admission_status/);
+      return { rows };
+    },
+  });
+  for (const rows of [
+    [{ result: { ...admitted, admitted: "private payload canary" } }],
+    [],
+    [{ result: null }],
+    [{ result: { ...admitted, evidenceBound: "true" } }],
+    [{ result: { ...admitted, verifiedAt: "1000" } }],
+    [{ result: { ...admitted, authorizationVersion: "1" } }],
+  ]) {
+    await assert.rejects(
+      verifyAdmission(result(rows), e, async () =>
+        assert.fail("bad status reached provider"),
+      ),
+      { message: "Admission state unavailable; reconcile without retry" },
+    );
+  }
+  assert.deepEqual(
+    await admissionStatus(result([{ result: legacy }]), e),
+    legacy,
+  );
+  assert.equal(
+    await verifyAdmission(result([{ result: admitted }]), e, async () =>
+      assert.fail("admitted state must be reused"),
+    ),
+    true,
+  );
+});
+
 test("live execution checks SQL identity and exact admitted target/window before opening execution", async () => {
   const { executeLive } = await import("../src/trial/live-runtime.ts");
   const e = liveEnvironment(env);
@@ -139,9 +185,24 @@ test("live execution checks SQL identity and exact admitted target/window before
     compartment: e.compartment,
     namespace: e.namespace,
     region: e.region,
+    digest: "a".repeat(64),
+    marker: "00000000-0000-4000-8000-000000000002",
+    bucket: `berth-${e.operation.replaceAll("-", "")}`,
+    object_name: "trial.bin",
     started_at: new Date(e.startedAt).toISOString(),
     expires_at: new Date(e.expiresAt).toISOString(),
     outcome: "active",
+  };
+  const snapshot = {
+    trial,
+    phase: "bucket",
+    bucket: null,
+    receipt: null,
+    pending_upload: false,
+    failed: false,
+    cleanup_requested: false,
+    object_removed: false,
+    reason: null,
   };
   for (const patch of [
     { operation: "different" },
@@ -166,7 +227,7 @@ test("live execution checks SQL identity and exact admitted target/window before
             if (sql.includes("berth_executor.open")) opened = true;
             return {
               rows: [
-                { result: { trial: { ...trial, ...patch }, phase: "bucket" } },
+                { result: { ...snapshot, trial: { ...trial, ...patch } } },
               ],
             };
           },
@@ -188,13 +249,25 @@ test("live execution checks SQL identity and exact admitted target/window before
         if (sql.includes("AS restricted"))
           return { rows: [{ restricted: true }] };
         if (sql.includes("berth_executor.admission_status"))
-          return { rows: [{ result: { admitted: true } }] };
+          return {
+            rows: [
+              {
+                result: {
+                  admitted: true,
+                  verifiedAt: now,
+                  evidence: {},
+                  authorizationVersion: 1,
+                  evidenceBound: true,
+                },
+              },
+            ],
+          };
         if (sql.includes("berth_executor.open")) {
           await new Promise((resolve) => setTimeout(resolve, 1));
           assert.equal(closed, false);
           return { rows: [{ result: { kind: "terminal" } }] };
         }
-        return { rows: [{ result: { trial, phase: "bucket" } }] };
+        return { rows: [{ result: snapshot }] };
       },
     }),
   });

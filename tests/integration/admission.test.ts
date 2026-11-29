@@ -237,9 +237,7 @@ test("prepared admission refuses mutations, charges credential requests, admits 
     await assert.rejects(ledger.reserve(c, attempt, randomUUID()));
     const cleanup = await ledger.begin(c, randomUUID(), "inspect_cleanup");
     await ledger.reserve(c, cleanup, randomUUID());
-    const state = (await ledger.read(c)) as {
-      trial: { normal_used: number; cleanup_used: number };
-    };
+    const state = await ledger.read(c);
     assert.equal(state.trial.normal_used, 5);
     assert.equal(state.trial.cleanup_used, 1);
     await owner.query(

@@ -135,7 +135,7 @@ test("lost create response remains unresolved until a late matching bucket is ob
     assert.equal(sdk.creates, 1);
     assert.equal(sdk.value, undefined);
     assert.equal(
-      (await executorStore(db).report(trial.operation)).trial.outcome,
+      (await executorStore(db).report(trial.operation))?.trial.outcome,
       "failed",
     );
   }));

@@ -55,6 +55,8 @@ export async function execute(
     await assertRuntimePrivileges(db);
     if (!delivery) {
       const snapshot = await executorStore(db).report(e.operation);
+      if (!snapshot)
+        throw Error("Executor state unavailable; reconcile without retry");
       return {
         phase: snapshot.phase,
         status: snapshot.trial.outcome,
