@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Client } from "pg";
+import { boundedObjectSdk } from "../../src/providers/oci/client.ts";
 import { runExecutor } from "../../src/trial/executor.ts";
 import { executorApi } from "../../src/trial/executor-api.ts";
 import { executorStore } from "../../src/trial/executor-store.ts";
@@ -944,4 +945,89 @@ test("failure of the evidence writer cannot consume cleanup capacity without dis
        WHERE a.action = 'delete_bucket'`,
     );
     assert.deepEqual(requests.rows, [{ outcome: "succeeded" }]);
+  }));
+
+test("executor disposes the pinned SDK timers exactly once after an interrupted provider step", (t) =>
+  fixture(async (_owner, db) => {
+    const trial = await start(db);
+    const scheduled = new Set<ReturnType<typeof setInterval>>();
+    const disposed = new Set<ReturnType<typeof setInterval>>();
+    const schedule = globalThis.setInterval;
+    const cancel = globalThis.clearInterval;
+    t.mock.method(
+      globalThis,
+      "clearInterval",
+      (handle: ReturnType<typeof setInterval>) => {
+        if (scheduled.has(handle)) disposed.add(handle);
+        cancel(handle);
+      },
+    );
+    let calls = 0;
+    let cleanup: (() => void) | undefined;
+    try {
+      const result = await runExecutor(db, {
+        operation: trial.operation,
+        delivery: delivery(850),
+        expiresAt: Date.parse(trial.expires_at),
+        sdk(signal) {
+          const timer = t.mock.method(
+            globalThis,
+            "setInterval",
+            (...args: Parameters<typeof setInterval>) => {
+              const handle = schedule(...args);
+              scheduled.add(handle);
+              return handle;
+            },
+          );
+          const sdk = boundedObjectSdk(
+            { signHttpRequest: () => new Promise(() => {}) },
+            signal,
+            async () => assert.fail("interrupted signing dispatched a request"),
+            10,
+          );
+          timer.mock.restore();
+          const close = sdk.close.bind(sdk);
+          cleanup = close;
+          sdk.close = () => {
+            calls++;
+            close();
+          };
+          return sdk;
+        },
+      });
+      assert.deepEqual(result, { phase: "needs-reconciliation" });
+      assert.equal(scheduled.size, 2);
+      assert.equal(disposed.size, scheduled.size);
+      assert.equal(calls, 1);
+    } finally {
+      if (!calls) cleanup?.();
+    }
+  }));
+
+test("throwing owned SDK disposal still releases the claim and publishes inventory", () =>
+  inventoryFixture(async (owner, db) => {
+    const trial = await start(db);
+    let closes = 0;
+    class ClosingSdk extends FakeObjects {
+      close() {
+        closes++;
+        throw Error("fixture disposal failure");
+      }
+    }
+    const sdk = new ClosingSdk();
+    const run = (n: number) =>
+      runExecutor(db, {
+        operation: trial.operation,
+        delivery: delivery(n),
+        expiresAt: Date.parse(trial.expires_at),
+        sdk: () => sdk,
+      });
+
+    assert.deepEqual(await run(851), { phase: "object" });
+    assert.deepEqual(await run(851), { phase: "duplicate" });
+    assert.equal(closes, 1);
+    const evidence = await owner.query(
+      "SELECT berth_inventory.inventory_page() AS page",
+    );
+    assert.equal(evidence.rows[0]?.page.items[0]?.operation, trial.operation);
   }));

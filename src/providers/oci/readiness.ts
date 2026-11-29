@@ -1,4 +1,10 @@
 import type { RequestSigner } from "oci-common";
+import {
+  boundedJson,
+  discardBody,
+  fetchUntilAborted,
+  untilAborted,
+} from "../../http/bounded-json.ts";
 
 /** Two fixed read-only checks; callers must reserve each individual invocation before calling. */
 export function readinessTransport(
@@ -23,47 +29,44 @@ export function readinessTransport(
         : `${base}/n/${encodeURIComponent(namespace)}/b?${new URLSearchParams({ compartmentId: compartment, limit: "1" })}`;
     const signal = AbortSignal.timeout(5000),
       request = { uri, method: "GET" as const, headers: new Headers() };
-    await signer.signHttpRequest(request);
-    signal.throwIfAborted();
-    const response = await fetcher(uri, {
-      method: "GET",
-      headers: request.headers,
-      redirect: "error",
-      signal,
-    });
-    const reader = response.body?.getReader();
-    try {
-      if (!response.ok || response.headers.get("opc-next-page") || !reader)
-        return false;
-      let text = "",
-        bytes = 0;
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        bytes += chunk.value.length;
-        if (bytes > 4096) throw Error("Response limit");
-        text += decoder.decode(chunk.value, { stream: true });
-      }
-      const value: unknown = JSON.parse(text + decoder.decode());
-      if (check === "namespace") return value === namespace;
-      if (!Array.isArray(value)) return false;
-      if (!retainedBucketName) return value.length === 0;
-      const candidate: unknown = value[0];
-      return (
-        value.length === 1 &&
-        candidate !== null &&
-        typeof candidate === "object" &&
-        "name" in candidate &&
-        candidate.name === retainedBucketName &&
-        "namespace" in candidate &&
-        candidate.namespace === namespace &&
-        "compartmentId" in candidate &&
-        candidate.compartmentId === compartment
-      );
-    } finally {
-      await reader?.cancel().catch(() => undefined);
-      reader?.releaseLock();
+    await untilAborted(signal, () => signer.signHttpRequest(request));
+    const response = await fetchUntilAborted(signal, () =>
+      fetcher(uri, {
+        method: "GET",
+        headers: request.headers,
+        redirect: "error",
+        signal,
+      }),
+    );
+    if (
+      !response.ok ||
+      response.headers.get("opc-next-page") ||
+      !response.body
+    ) {
+      discardBody(response.body);
+      return false;
     }
+    const value = await boundedJson(
+      response.body,
+      signal,
+      4096,
+      undefined,
+      4096 + 128,
+    );
+    if (check === "namespace") return value === namespace;
+    if (!Array.isArray(value)) return false;
+    if (!retainedBucketName) return value.length === 0;
+    const candidate: unknown = value[0];
+    return (
+      value.length === 1 &&
+      candidate !== null &&
+      typeof candidate === "object" &&
+      "name" in candidate &&
+      candidate.name === retainedBucketName &&
+      "namespace" in candidate &&
+      candidate.namespace === namespace &&
+      "compartmentId" in candidate &&
+      candidate.compartmentId === compartment
+    );
   };
 }

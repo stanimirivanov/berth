@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { qualifyFunctions } from "../scripts/functions-headroom.ts";
 import { makeTrialApi } from "../src/trial/api.ts";
 import type { TrialIntent, TrialRecord } from "../src/trial/ledger.ts";
@@ -590,5 +591,45 @@ test("a continuation preview signs the approved saved bucket, not the name deriv
   assert.equal(
     (await api.fetch(request("/submit", { preview: document.preview }))).status,
     202,
+  );
+});
+
+test("an empty property name is still invalid in an exact empty preview", async () => {
+  const f = fixture();
+  assert.equal(
+    (await f.handler.fetch(request("preview", { "": true }))).status,
+    400,
+  );
+});
+
+test("manual JSON controls reject a stalled EOF or cancellation hook before accessing a port", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const pending = f.handler.fetch(
+    new Request("https://trial.invalid/preview", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode("{"));
+        },
+        cancel() {
+          return new Promise(() => {});
+        },
+      }),
+      duplex: "half",
+      signal: controller.signal,
+    } as RequestInit),
+  );
+  controller.abort();
+  assert.equal(
+    await Promise.race([
+      pending.then((response) => response.status),
+      delay(100, "waiting for EOF"),
+    ]),
+    400,
   );
 });

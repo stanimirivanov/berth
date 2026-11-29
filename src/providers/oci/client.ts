@@ -9,6 +9,11 @@ import {
   requests,
   type responses,
 } from "oci-objectstorage";
+import {
+  discardBody,
+  fetchUntilAborted,
+  untilAborted,
+} from "../../http/bounded-json.ts";
 
 /** Saved public intent; credentials and owner/admin identities never enter resource state. */
 export interface BucketIntent {
@@ -263,7 +268,7 @@ export function safeBucketSdk(transport: HttpClient): ObjectStorageClient {
           try {
             const response = await transport.send(...args);
             if (response.ok) return response;
-            await response.body?.cancel();
+            discardBody(response.body);
             return new Response(
               JSON.stringify({
                 code: "ProviderRejected",
@@ -494,6 +499,63 @@ function normalizeObject<T extends ObjectObservation>(response: T): T {
 }
 
 /**
+ * Bind SDK JSON and object reads to the transport deadline, including when the
+ * injected fetcher itself does not propagate abort into its response body.
+ */
+function interruptibleBody(response: Response, signal: AbortSignal) {
+  if (!response.ok || !response.body) return response;
+  const reader = response.body.getReader();
+  let finished = false;
+  let stop: () => void;
+
+  /** Release ownership at EOF or start best-effort cancellation on incomplete reads. */
+  function finish(cancel: boolean) {
+    if (finished) return;
+    finished = true;
+    signal.removeEventListener("abort", stop);
+    if (cancel) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+
+  const body = new ReadableStream<Uint8Array>(
+    {
+      /** Error the downstream stream at the deadline, including an unread response. */
+      start(output) {
+        stop = () => {
+          finish(true);
+          output.error(new TransportFailure("send"));
+        };
+        signal.addEventListener("abort", stop, { once: true });
+        if (signal.aborted) stop();
+      },
+      /** Forward a single chunk under backpressure, with redacted stream failures. */
+      async pull(output) {
+        try {
+          const part = await reader.read();
+          if (finished) return;
+          if (part.done) {
+            finish(false);
+            output.close();
+          } else output.enqueue(part.value);
+        } catch {
+          if (!finished) stop();
+        }
+      },
+      /** Propagate cancellation without coupling the SDK to the upstream hook. */
+      cancel() {
+        finish(true);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+/**
  * Production single-send transport with cancellation covering response-body reads.
  * Only a preconstructed restricted signer is accepted, never owner credentials or
  * ambient config. Each call has at most five seconds and shares the execution abort.
@@ -554,19 +616,30 @@ export function boundedObjectSdk(
               : new Uint8Array(raw);
         stage = "sign";
         // The SDK excludes binary Object Storage PUT bodies from its text-body signing path.
-        await signer.signHttpRequest(request, forceExcludeBody);
+        await untilAborted(signal, () =>
+          signer.signHttpRequest(request, forceExcludeBody),
+        );
         stage = "prepare";
-        signal.throwIfAborted();
-        if (write && clock() >= creation.creationDeadline)
-          throw Error("Creation deadline");
-        stage = "send";
-        return await fetcher(request.uri, {
-          method: request.method,
-          headers: request.headers,
-          signal,
-          redirect: "error",
-          ...(body === undefined ? {} : { body }),
+        const response = await fetchUntilAborted(signal, () => {
+          if (write) {
+            const dispatchAt = clock();
+            if (
+              !Number.isFinite(dispatchAt) ||
+              dispatchAt >= creation.creationDeadline
+            )
+              throw Error("Creation deadline");
+          }
+          signal.throwIfAborted();
+          stage = "send";
+          return fetcher(request.uri, {
+            method: request.method,
+            headers: request.headers,
+            signal,
+            redirect: "error",
+            ...(body === undefined ? {} : { body }),
+          });
         });
+        return interruptibleBody(response, signal);
       } catch {
         throw new TransportFailure(stage);
       }

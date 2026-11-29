@@ -224,3 +224,29 @@ test("fixed timeout experiment requires auth and cancels its timer without prote
   assert.equal(response.status, 504);
   assert.equal((await response.json()).timerAborted, true);
 });
+
+test("runtime probe denies an aborted authenticated body without EOF", async () => {
+  const controller = new AbortController();
+  const handler = makeProbe({
+    token: "x".repeat(43),
+    expiresAt: Date.now() + 60000,
+    run: async () => assert.fail("aborted input started protected work"),
+  });
+  const pending = handler.fetch(
+    new Request("https://probe.test/", {
+      method: "POST",
+      headers: { authorization: `Bearer ${"x".repeat(43)}` },
+      body: new ReadableStream<Uint8Array>(),
+      duplex: "half",
+      signal: controller.signal,
+    } as RequestInit),
+  );
+  controller.abort();
+  assert.equal(
+    await Promise.race([
+      pending.then((response) => response.status),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    400,
+  );
+});

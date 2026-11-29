@@ -152,3 +152,35 @@ test("hosted credential boundary rejects either owner URL and unexpected service
   );
   assert.throws(() => checkpointDatabaseUrl(env, "22.0.0"));
 });
+
+test("checkpoint expires while an attested envelope is still arriving", async (t) => {
+  let now = Date.now();
+  const expiresAt = now + 60000;
+  t.mock.method(Date, "now", () => now);
+  const handler = makeCheckpointHandler({
+    token,
+    expiresAt,
+    run: async () => assert.fail("expired envelope started checkpoint work"),
+    evidence: async () => ({}),
+  });
+  const envelope = await scheduled().text();
+  const streamed = new ReadableStream<Uint8Array>(
+    {
+      pull(stream) {
+        now = expiresAt;
+        stream.enqueue(new TextEncoder().encode(envelope));
+        stream.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const response = await handler.fetch(
+    new Request("https://test/scheduled", {
+      method: "POST",
+      headers: { "x-neon-trigger-invocation-id": "delivery-1" },
+      body: streamed,
+      duplex: "half",
+    } as RequestInit),
+  );
+  assert.deepEqual(await response.json(), { expired: true });
+});

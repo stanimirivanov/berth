@@ -1,4 +1,11 @@
 import type { RequestSigner } from "oci-common";
+import {
+  boundedJson,
+  discardBody,
+  fetchUntilAborted,
+  untilAborted,
+} from "../../http/bounded-json.ts";
+
 /** Closed metric vocabulary: operational bucket coverage only, never billing. */
 export const metricNames = [
   "StoredBytes",
@@ -129,36 +136,34 @@ export function monitoringTransport(
       headers: new Headers({ "content-type": "application/json" }),
       body: JSON.stringify(query),
     };
-    signal.throwIfAborted();
-    await signer.signHttpRequest(request);
-    signal.throwIfAborted();
-    const response = await fetcher(uri, {
-      method: "POST" as const,
-      headers: request.headers,
-      body: request.body,
-      redirect: "error",
-      signal,
-    });
-    const reader = response.body?.getReader();
+    await untilAborted(signal, () => signer.signHttpRequest(request));
+    const response = await fetchUntilAborted(signal, () =>
+      fetcher(uri, {
+        method: "POST",
+        headers: request.headers,
+        body: request.body,
+        redirect: "error",
+        signal,
+      }),
+    );
+    if (
+      !response.ok ||
+      response.headers.get("opc-next-page") ||
+      !response.body
+    ) {
+      discardBody(response.body);
+      throw Error("Monitoring response unavailable");
+    }
     try {
-      if (!response.ok || response.headers.get("opc-next-page") || !reader)
-        throw Error();
-      let text = "",
-        bytes = 0;
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        bytes += chunk.value.length;
-        if (bytes > 65536) throw Error();
-        text += decoder.decode(chunk.value, { stream: true });
-      }
-      return JSON.parse(text + decoder.decode());
+      return await boundedJson(
+        response.body,
+        signal,
+        65536,
+        undefined,
+        65536 + 128,
+      );
     } catch {
       throw Error("Monitoring response unavailable");
-    } finally {
-      await reader?.cancel().catch(() => undefined);
-      reader?.releaseLock();
     }
   };
 }

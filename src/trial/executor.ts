@@ -68,6 +68,7 @@ export interface ExecutorOptions {
   deadlineAt?: number;
   /** Optional until the real OCI composition is enabled; omission yields no usage evidence. */
   usage?: UsageTransport;
+  /** Transfer one client to this step, including disposal if the client exposes close. */
   sdk: (
     signal: AbortSignal,
     session: {
@@ -76,7 +77,7 @@ export interface ExecutorOptions {
       snapshot: ExecutionSnapshot;
       store: ReturnType<typeof executorStore>;
     },
-  ) => ObjectSdk;
+  ) => ObjectSdk & { close?: () => void | Promise<void> };
 }
 
 /**
@@ -290,6 +291,7 @@ export async function runExecutor(
       }
     },
   };
+  let sdk: ReturnType<ExecutorOptions["sdk"]> | undefined;
   try {
     if (expires !== options.expiresAt || expires - start !== timing.expiryMs)
       throw Error("Window mismatch");
@@ -310,13 +312,13 @@ export async function runExecutor(
     );
     if (!invocation.fresh) return { phase: "duplicate" };
     await ledger.settle(claim, invocation.id, "succeeded", "provider-response");
-    const sdk = options.sdk(controller.signal, {
-        claim,
-        snapshot,
-        store,
-        creationDeadline: start + timing.creationMs,
-      }),
-      client = bucketClient(sdk, dispatcher, snapshot.trial.region),
+    sdk = options.sdk(controller.signal, {
+      claim,
+      snapshot,
+      store,
+      creationDeadline: start + timing.creationMs,
+    });
+    const client = bucketClient(sdk, dispatcher, snapshot.trial.region),
       objects = objectClient(sdk, dispatcher, snapshot.trial.region);
     const { retrySource, retryBucket } = snapshot;
     const intent = {
@@ -616,6 +618,11 @@ export async function runExecutor(
   } finally {
     clearTimeout(timer);
     controller.abort();
+    try {
+      void Promise.resolve(sdk?.close?.()).catch(() => undefined);
+    } catch {
+      /* SDK disposal is independent of ledger release and inventory publication. */
+    }
     try {
       await ledger.release(claim);
     } catch {

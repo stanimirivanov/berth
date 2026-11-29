@@ -26,13 +26,14 @@ export function makeLiveHandler(
     /** Expired/unauthenticated calls perform no SQL, signing or provider work; errors are redacted. */
     async fetch(request: Request): Promise<Response> {
       const startedAt = Number(env.BERTH_EXECUTOR_STARTED_AT),
-        expiresAt = Number(env.BERTH_EXECUTOR_EXPIRES_AT);
+        expiresAt = Number(env.BERTH_EXECUTOR_EXPIRES_AT),
+        receivedAt = now();
       if (
         !Number.isFinite(startedAt) ||
         expiresAt - startedAt !== 14400000 ||
-        !Number.isFinite(now()) ||
-        now() < startedAt ||
-        now() >= expiresAt
+        !Number.isFinite(receivedAt) ||
+        receivedAt < startedAt ||
+        receivedAt >= expiresAt
       )
         return Response.json({ phase: "expired" });
       const url = new URL(request.url);
@@ -67,7 +68,7 @@ export function makeLiveHandler(
       // These controls take no payload; a caller cannot override the fixed operation.
       if (
         !["/preview", "/submit"].includes(url.pathname) &&
-        !(await emptyControl(request))
+        !(await emptyControl(request, expiresAt - receivedAt))
       )
         return Response.json(
           { error: "body-not-allowed" },

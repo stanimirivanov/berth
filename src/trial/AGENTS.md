@@ -40,8 +40,8 @@ independently of lease expiry. See
 
 `api.ts` owns fixed private admission routes, bounded bodies and signed previews;
 `preflight.ts` owns pure evidence/configuration checks and the common four-hour
-window projection. The handler may import only preflight and ledger types, never
-SDKs or admin tooling. Preview has no persistence; accepted submission atomically
+window projection. The handler may import shared bounded HTTP input, preflight
+and ledger types. SDKs and admin tooling stay outside admission. Preview has no persistence; accepted submission atomically
 records the signed previewed intent. Cleanup admission skips creation headroom but
 requires a durable owned-operation port. See docs/trial/admission-api.md.
 

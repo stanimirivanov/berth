@@ -4,6 +4,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import { boundedJson, requestBodySignal } from "../http/bounded-json.ts";
 import type { makeLedger } from "./ledger.ts";
 import {
   functionsAssessment,
@@ -44,32 +45,20 @@ export interface TrialApiOptions {
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
-/** Read a bounded JSON object; cancel oversized input without buffering the rest. */
-async function envelope(request: Request) {
+/** Require the JSON media type and a complete object within the body deadline. */
+async function envelope(request: Request, signal: AbortSignal) {
   if (request.headers.get("content-type") !== "application/json") throw Error();
-  const reader = request.body?.getReader();
-  let size = 0,
-    text = "";
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  try {
-    if (reader)
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        size += chunk.value.length;
-        if (size > 2048) {
-          await reader.cancel();
-          throw Error();
-        }
-        text += decoder.decode(chunk.value, { stream: true });
-      }
-    const value: unknown = JSON.parse(text + decoder.decode());
-    if (!value || typeof value !== "object" || Array.isArray(value))
-      throw Error();
-    return value as Record<string, unknown>;
-  } finally {
-    reader?.releaseLock();
-  }
+  const value = await boundedJson(
+    request.body,
+    signal,
+    2048,
+    undefined,
+    2048 + 128,
+  );
+  signal.throwIfAborted();
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw Error();
+  return value as Record<string, unknown>;
 }
 
 /** Constant-length digest comparison also bounds token processing before authentication. */
@@ -168,19 +157,27 @@ export function makeTrialApi(options: TrialApiOptions) {
       )
         return reply({ error: "unauthorized" }, 401);
       let body: Record<string, unknown>, operation: string | undefined;
-      const now = clock();
+      const expiresAt = options.preparedWindow?.expiresAt ?? Infinity;
       try {
-        if (!Number.isFinite(now)) throw Error();
-        body = await envelope(request);
-        const keys = Object.keys(body).sort().join(",");
+        const receivedAt = clock();
+        if (!Number.isFinite(receivedAt)) throw Error();
+        body = await envelope(
+          request,
+          requestBodySignal(request, expiresAt - receivedAt),
+        );
+        const now = clock();
+        if (request.signal.aborted || !Number.isFinite(now) || now >= expiresAt)
+          throw Error();
+        const keys = Object.keys(body);
         if (url.pathname === "/preview") {
-          if (keys !== "") throw Error();
+          if (keys.length !== 0) throw Error();
         } else if (url.pathname === "/submit") {
-          if (keys !== "preview") throw Error();
+          if (keys.length !== 1 || keys[0] !== "preview") throw Error();
           operation = decode(body.preview, now);
         } else {
           if (
-            keys !== "operation" ||
+            keys.length !== 1 ||
+            keys[0] !== "operation" ||
             typeof body.operation !== "string" ||
             !uuid.test(body.operation)
           )

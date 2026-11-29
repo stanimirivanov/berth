@@ -162,3 +162,92 @@ test("standard tier spelling is normalized without accepting archive data", () =
   first.dimensions.tier = "standard";
   assert.equal(readMetric("StoredBytes", raw, target, now).status, "known");
 });
+
+test("Monitoring stops waiting for headers and cancels a response that arrives after execution abort", async () => {
+  const { monitoringTransport } = await import("../src/providers/oci/usage.ts");
+  const execution = new AbortController();
+  const response = Promise.withResolvers<Response>();
+  const dispatched = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
+  const transport = monitoringTransport(
+    "eu-frankfurt-1",
+    target.compartment,
+    { signHttpRequest() {} },
+    () => {
+      dispatched.resolve();
+      return response.promise;
+    },
+  );
+  const pending = transport(
+    usageQuery("StoredBytes", target, now),
+    execution.signal,
+  );
+  await dispatched.promise;
+  execution.abort();
+  assert.equal(
+    await Promise.race([
+      pending.then(
+        () => "accepted",
+        () => "aborted",
+      ),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    "aborted",
+  );
+  response.resolve(
+    new Response(
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled.resolve();
+          return new Promise(() => {});
+        },
+      }),
+    ),
+  );
+  assert.equal(
+    await Promise.race([
+      cancelled.promise.then(() => "cancelled"),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    "cancelled",
+  );
+});
+
+test("Monitoring rejects an incomplete response at execution abort even when cancellation stalls", async () => {
+  const { monitoringTransport } = await import("../src/providers/oci/usage.ts");
+  const execution = new AbortController();
+  const reading = Promise.withResolvers<void>();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull() {
+        reading.resolve();
+        return new Promise(() => {});
+      },
+      cancel: () => new Promise(() => {}),
+    },
+    { highWaterMark: 0 },
+  );
+  const transport = monitoringTransport(
+    "eu-frankfurt-1",
+    target.compartment,
+    { signHttpRequest() {} },
+    async () => new Response(body),
+  );
+  const pending = transport(
+    usageQuery("StoredBytes", target, now),
+    execution.signal,
+  );
+  await reading.promise;
+  execution.abort();
+  assert.equal(
+    await Promise.race([
+      pending.then(
+        () => "accepted",
+        () => "aborted",
+      ),
+      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
+    ]),
+    "aborted",
+  );
+  assert.equal(body.locked, false);
+});

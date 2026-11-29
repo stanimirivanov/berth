@@ -1080,3 +1080,37 @@ test("OCI monthly usage report parsing stays within the fixed allowance collecto
     );
   }
 });
+
+test("retained trial readers and OCI transports may reuse only their reviewed HTTP helpers", () => {
+  const files = {
+    "src/http/bounded-json.ts": "",
+    "src/http/empty-control.ts": "",
+    "src/trial/scheduled.ts": "import '../http/bounded-json.js';",
+    "src/trial/api.ts": "import '../http/bounded-json.js';",
+    "src/trial/runtime-probe.ts":
+      "import '../http/bounded-json.js'; import '../http/empty-control.js';",
+    "src/trial/checkpoint-handler.ts":
+      "import '../http/bounded-json.js'; import '../http/empty-control.js';",
+    "src/providers/oci/readiness.ts": "import '../../http/bounded-json.js';",
+    "src/providers/oci/usage.ts": "import '../../http/bounded-json.js';",
+    "src/providers/oci/client.ts": "import '../../http/bounded-json.js';",
+    "src/trial/state-probe.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [owner, forbidden] of /** @type {[string, string][]} */ ([
+    ["src/trial/scheduled.ts", "../http/empty-control.js"],
+    ["src/trial/api.ts", "../http/empty-control.js"],
+    ["src/trial/runtime-probe.ts", "./checkpoint-handler.js"],
+    ["src/trial/checkpoint-handler.ts", "./scheduled.js"],
+    ["src/providers/oci/readiness.ts", "../../http/empty-control.js"],
+    ["src/providers/oci/usage.ts", "../../http/empty-control.js"],
+    ["src/providers/oci/client.ts", "../../http/empty-control.js"],
+    ["src/trial/state-probe.ts", "../http/bounded-json.js"],
+  ]))
+    assert.ok(
+      analyze({ ...files, [owner]: `import '${forbidden}';` }).some(
+        (finding) => finding.rule === "architecture" && finding.file === owner,
+      ),
+      owner,
+    );
+});

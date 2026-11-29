@@ -483,6 +483,21 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           file.startsWith("src/") &&
           !(
             applicationImports[file]?.includes(resolved) ||
+            ([
+              "src/trial/runtime-probe.ts",
+              "src/trial/checkpoint-handler.ts",
+            ].includes(file) &&
+              [
+                "src/http/bounded-json.ts",
+                "src/http/empty-control.ts",
+              ].includes(resolved)) ||
+            ([
+              "src/trial/scheduled.ts",
+              "src/providers/oci/readiness.ts",
+              "src/providers/oci/usage.ts",
+              "src/providers/oci/client.ts",
+            ].includes(file) &&
+              resolved === "src/http/bounded-json.ts") ||
             (file === "src/trial/live-admission.ts" &&
               [
                 "src/trial/api.ts",
@@ -569,9 +584,11 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
                 "src/providers/oci/client.ts",
               ].includes(resolved)) ||
             (file === "src/trial/api.ts" &&
-              ["src/trial/preflight.ts", "src/trial/ledger.ts"].includes(
-                resolved,
-              )) ||
+              [
+                "src/http/bounded-json.ts",
+                "src/trial/preflight.ts",
+                "src/trial/ledger.ts",
+              ].includes(resolved)) ||
             (file === "src/providers/oci/trial-object.ts" &&
               [
                 "src/providers/oci/client.ts",
