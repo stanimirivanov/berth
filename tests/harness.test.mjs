@@ -1061,6 +1061,32 @@ test("Inventory adapters share the wire projection and its neutral History field
   }
 });
 
+test("OCI Monitoring can validate timestamps with the neutral History fields", () => {
+  const usage = "src/providers/oci/usage.ts";
+  const readiness = "src/providers/oci/readiness.ts";
+  const fields = "contracts/history-fields.ts";
+  const contract = "src/application/history/contract.ts";
+  const files = {
+    [usage]:
+      'import { validTimestamp } from "../../../contracts/history-fields.ts";',
+    [readiness]: "",
+    [fields]: "",
+    [contract]: "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, source] of Object.entries({
+    [readiness]: files[usage],
+    [usage]: 'import "../../application/history/contract.ts";',
+  })) {
+    assert.ok(
+      analyze({ ...files, [file]: source }).some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+      file,
+    );
+  }
+});
+
 test("OCI monthly usage report parsing stays within the fixed allowance collector", () => {
   const parser = "src/providers/oci/monthly-usage-report.ts";
   const collector = "src/providers/oci/storage-evidence.ts";

@@ -277,16 +277,16 @@ export function safeBucketSdk(transport: HttpClient): ObjectStorageClient {
           try {
             const response = await transport.send(...args);
             if (response.ok) {
-              const method = args[0].method;
-              if (method !== "GET" && method !== "HEAD") return response;
+              const expectedStatus = args[0].method === "DELETE" ? 204 : 200;
               const page = response.headers.get("opc-next-page");
               if (
-                response.status === 200 &&
+                response.status === expectedStatus &&
                 (page === null ||
                   (page !== "" && readsWithPageHeader.has(args[3] ?? "")))
               )
                 return response;
               discardBody(response.body);
+              // An invalid success response may still have applied a mutation.
               throw new TransportFailure("send");
             }
             // Keep error response details out of SDK diagnostics.
@@ -393,7 +393,21 @@ export type ObjectObservation = Pick<
 
 /** No recorded prefixes may be inferred from a non-array provider value. */
 export function noListedPrefixes(prefixes: unknown) {
-  return prefixes == null || (Array.isArray(prefixes) && prefixes.length === 0);
+  return (
+    prefixes === undefined || (Array.isArray(prefixes) && prefixes.length === 0)
+  );
+}
+
+/** Empty multipart inventory requires a typed page with no continuation. */
+export function noMultipartUploads(page: {
+  items: unknown[];
+  opcNextPage?: string;
+}) {
+  return (
+    Array.isArray(page.items) &&
+    page.items.length === 0 &&
+    page.opcNextPage === undefined
+  );
 }
 
 /** Narrow object API; no multipart writer or bulk-delete capability is exposed. */

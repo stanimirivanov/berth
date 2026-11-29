@@ -5,6 +5,7 @@ import {
   BucketFailure,
   type BucketIntent,
   noListedPrefixes,
+  noMultipartUploads,
   type ObjectClient,
   type ObjectObservation,
 } from "./client.ts";
@@ -96,11 +97,11 @@ export function makeTrialObject(
       versions.items.length > 1 ||
       versions.items.some(
         (v) =>
-          v.name !== i.objectName || v.isDeleteMarker || v.versionId !== "null",
+          v?.name !== i.objectName ||
+          v.isDeleteMarker !== false ||
+          v.versionId !== "null",
       ) ||
-      !Array.isArray(uploads.items) ||
-      uploads.items.length ||
-      uploads.opcNextPage !== undefined
+      !noMultipartUploads(uploads)
     )
       throw new BucketFailure("configuration");
     if (!listing.objects.length && versions.items.length)

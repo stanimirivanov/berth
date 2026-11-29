@@ -79,6 +79,7 @@ test("only complete aggregation end instants can establish measured zero", () =>
     );
   for (const instant of [
     "2026-11-14T00:00:00.000Z",
+    "2026-11-14T00:00:00.000000000Z",
     "2026-11-14T01:00:00+01:00",
   ]) {
     assert.deepEqual(observe(instant), {
@@ -94,6 +95,8 @@ test("only complete aggregation end instants can establish measured zero", () =>
     "2026-11-14T00:00:00",
     "2026-11-13T24:00:00Z",
     "2026-11-13T23:59:59.999Z",
+    "2026-11-14T00:00:00.0001Z",
+    "2026-11-14T01:00:00.0000000001+01:00",
     "2026-11-14T00:00:00.001Z",
   ]) {
     const result = observe(timestamp);
@@ -101,6 +104,54 @@ test("only complete aggregation end instants can establish measured zero", () =>
     assert.equal(result.sourceAt, null);
     assert.equal(result.value, null);
   }
+});
+
+test("Monitoring orders distinct fractional instants within a wire millisecond", () => {
+  const series = stream("StoredBytes", 0)[0];
+  assert.ok(series);
+  const points = [
+    { timestamp: "2026-11-14T01:00:00.125011Z", value: 1 },
+    { timestamp: "2026-11-14T02:00:00.1250110001+01:00", value: 2 },
+  ];
+  const scope = { ...target, uploadedAt: Date.parse("2026-11-14T00:00:00Z") };
+  const observe = (aggregatedDatapoints: typeof points) =>
+    readMetric(
+      "StoredBytes",
+      [{ ...series, aggregatedDatapoints }],
+      scope,
+      now,
+    );
+  assert.equal(observe(points).value, 2);
+  assert.equal(observe(points).sourceAt, "2026-11-14T01:00:00.125011Z");
+  assert.equal(
+    observe([
+      ...points,
+      { timestamp: "2026-11-14T01:00:00.125011000100Z", value: 3 },
+    ]).status,
+    "unknown",
+  );
+});
+
+test("Monitoring retains the exact complete-window boundary of a fractional upload", () => {
+  const series = stream("StoredBytes", 0)[0];
+  assert.ok(series);
+  const scope = {
+    ...target,
+    uploadedAt: Date.parse("2026-11-14T00:00:00.123Z") + 0.456,
+  };
+  const observe = (timestamp: string) =>
+    readMetric(
+      "StoredBytes",
+      [{ ...series, aggregatedDatapoints: [{ timestamp, value: 0 }] }],
+      scope,
+      now,
+    );
+  assert.equal(observe("2026-11-14T01:00:00.123455999Z").status, "unknown");
+  assert.equal(observe("2026-11-14T01:00:00.123456Z").value, 0);
+  assert.equal(
+    observe("2026-11-14T02:00:00.123456+01:00").sourceAt,
+    "2026-11-14T01:00:00.123456Z",
+  );
 });
 test("wrong bucket, compartment, tier and ambiguous streams cannot warn", () => {
   const raw = stream();

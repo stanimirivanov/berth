@@ -233,6 +233,39 @@ test("incomplete bucket identities from the SDK or Retry cannot establish owners
   }
 });
 
+test("the pinned SDK validates retained bucket identity and types before ownership", async () => {
+  const f = await fixture();
+  const retained = {
+    ...intent,
+    operation: "00000000-0000-4000-8000-000000000003",
+    marker: "00000000-0000-4000-8000-000000000004",
+    retrySource: intent.operation,
+    retainedBucket: f.bucket,
+  };
+  const child = {
+    ...f.bucket,
+    operation: retained.operation,
+    marker: retained.marker,
+  };
+  const bucket = makeBucket(retained, f.client.bucket);
+  try {
+    assert.ok(f.wire.bucket);
+    f.wire.bucket.id = "ocid1.bucket.oc1..";
+    await assert.rejects(bucket.read(child), /revision/);
+    f.wire.bucket.id = "ocid1.bucket.oc1..foreign";
+    f.wire.bucket.isBucketKeyEnabled = "false";
+    await assert.rejects(bucket.read(child), /configuration/);
+    f.wire.bucket.isBucketKeyEnabled = true;
+    await assert.rejects(bucket.read(child), /ownership/);
+    f.wire.bucket.id = f.bucket.id;
+    await assert.rejects(bucket.read(child), /configuration/);
+    f.wire.bucket.isBucketKeyEnabled = false;
+    assert.deepEqual(await bucket.read(child), child);
+  } finally {
+    f.sdk.close();
+  }
+});
+
 test("an incomplete SDK bucket listing never authorizes creation or proves cleanup", async () => {
   for (const [response, refusal] of [
     [{ status: 206 }, /unavailable/],
@@ -272,6 +305,42 @@ test("an incomplete SDK bucket listing never authorizes creation or proves clean
       assert.equal(verified, false);
       assert.deepEqual(requests, ["GET", "GET"]);
       assert.deepEqual(budget.calls, ["inspect", "inspect_cleanup"]);
+    } finally {
+      sdk.close();
+    }
+  }
+});
+
+test("an unexpected CreateBucket success cannot establish identity through the pinned SDK", async () => {
+  for (const [details, refusal] of [
+    [{ status: 206 }, /unknown-outcome/],
+    [{ headers: { "opc-next-page": "" } }, /unknown-outcome/],
+    [{ headers: { "opc-next-page": "unseen" } }, /unknown-outcome/],
+    [{ status: 409 }, /collision/],
+  ] as const) {
+    const wire = new OciWire(),
+      budget = dispatcher();
+    const sdk = safeBucketSdk({
+      async send(request) {
+        const response = await wire.send(request);
+        if (request.method !== "POST") return response;
+        return new Response(response.body, {
+          status: details.status ?? response.status,
+          headers: { etag: "bucket-1", ...details.headers },
+        });
+      },
+    });
+    try {
+      const bucket = makeBucket(
+        intent,
+        bucketClient(sdk, budget, intent.region),
+      );
+      await assert.rejects(bucket.create(), refusal);
+      assert.deepEqual(
+        wire.requests.map((request) => request.method),
+        ["GET", "POST"],
+      );
+      assert.deepEqual(budget.calls, ["inspect", "create_bucket"]);
     } finally {
       sdk.close();
     }
@@ -336,6 +405,62 @@ test("SDK collection shapes must prove emptiness before object writes or bucket 
       f.wire.requests.some((r) => r.method === "PUT" || r.method === "DELETE"),
       false,
     );
+    assert.equal(f.budget.calls.length, f.wire.requests.length);
+  } finally {
+    f.sdk.close();
+  }
+});
+
+test("pinned SDK object inventory requires omitted or empty prefix arrays", async () => {
+  let objectPrefixes: null | [] | undefined,
+    versionPrefixes: null | [] | undefined;
+  const f = await fixture((request, response) => {
+    if (request.method !== "GET") return response;
+    const path = new URL(request.uri).pathname;
+    if (path.endsWith("/o") && objectPrefixes !== undefined)
+      return Response.json({ objects: [], prefixes: objectPrefixes });
+    if (path.endsWith("/objectversions"))
+      return Response.json({ items: [], prefixes: versionPrefixes });
+    return response;
+  });
+  try {
+    objectPrefixes = null;
+    await assert.rejects(f.probe.upload(), /collision/);
+    await assert.rejects(f.buckets.remove(f.bucket), /not-empty/);
+    objectPrefixes = [];
+    versionPrefixes = null;
+    await assert.rejects(f.probe.upload(), /configuration/);
+    versionPrefixes = [];
+    await f.probe.upload();
+    assert.ok(f.wire.object);
+    assert.ok(f.wire.requests.every((request) => request.method !== "DELETE"));
+    assert.equal(f.budget.calls.length, f.wire.requests.length);
+  } finally {
+    f.sdk.close();
+  }
+});
+
+test("pinned SDK version proof requires explicit false delete markers", async () => {
+  let isDeleteMarker: unknown = false;
+  const f = await fixture((request, response) =>
+    new URL(request.uri).pathname.endsWith("/objectversions") && f.wire.object
+      ? Response.json({
+          items: [{ name: "trial.bin", versionId: "null", isDeleteMarker }],
+        })
+      : response,
+  );
+  try {
+    await f.probe.upload();
+    for (const malformed of [undefined, null, "", "false", 0, true]) {
+      isDeleteMarker = malformed;
+      await assert.rejects(f.probe.remove(), /configuration/);
+    }
+    assert.ok(f.wire.object);
+    assert.ok(f.wire.requests.every((request) => request.method !== "DELETE"));
+    isDeleteMarker = false;
+    await f.probe.remove();
+    assert.equal(f.wire.object, undefined);
+    assert.ok(f.wire.requests.some((request) => request.method === "DELETE"));
     assert.equal(f.budget.calls.length, f.wire.requests.length);
   } finally {
     f.sdk.close();

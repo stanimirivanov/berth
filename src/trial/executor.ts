@@ -6,6 +6,7 @@ import {
   type BudgetedDispatcher,
   bucketClient,
   noListedPrefixes,
+  noMultipartUploads,
   type ObjectSdk,
   objectClient,
 } from "../providers/oci/client.ts";
@@ -433,6 +434,8 @@ export async function runExecutor(
             !noListedPrefixes(history.prefixes) ||
             versions.opcNextPage !== undefined
           )
+            throw Error("Unresolved");
+          if (!noMultipartUploads(await objects.uploads(intent, true)))
             throw Error("Unresolved");
           await store.access(claim, "object-removed");
         } else if (action === "delete_bucket") {

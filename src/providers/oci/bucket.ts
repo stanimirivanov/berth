@@ -9,6 +9,7 @@ import {
   type BucketIntent,
   createProposal,
   noListedPrefixes,
+  noMultipartUploads,
   type ObservedBucket,
 } from "./client.ts";
 
@@ -69,7 +70,16 @@ export function makeBucket(
     known?: BucketAttributes,
   ): BucketAttributes {
     if (
-      !b ||
+      !isBucketId(b?.id) ||
+      typeof etag !== "string" ||
+      !etag ||
+      etag.length > 256 ||
+      b.etag !== etag
+    )
+      throw new BucketFailure("revision");
+    const configuration = bucketConfiguration(b);
+    if (configuration === "invalid") throw new BucketFailure("configuration");
+    if (
       b.namespace !== i.namespace ||
       b.name !== i.bucket ||
       b.compartmentId !== i.compartment ||
@@ -81,22 +91,13 @@ export function makeBucket(
     )
       throw new BucketFailure("ownership");
     if (
-      !isBucketId(b.id) ||
-      typeof etag !== "string" ||
-      !etag ||
-      etag.length > 256 ||
-      b.etag !== etag
-    )
-      throw new BucketFailure("revision");
-    if (
       known &&
       (known.id !== b.id ||
         known.operation !== i.operation ||
         known.marker !== i.marker)
     )
       throw new BucketFailure("ownership");
-    if (bucketConfiguration(b) !== "matches")
-      throw new BucketFailure("configuration");
+    if (configuration !== "matches") throw new BucketFailure("configuration");
     return { id: b.id, etag, operation: i.operation, marker: i.marker };
   }
 
@@ -174,9 +175,7 @@ export function makeBucket(
         objects.objects.length ||
         !noListedPrefixes(objects.prefixes) ||
         objects.nextStartWith !== undefined ||
-        !Array.isArray(uploads.items) ||
-        uploads.items.length ||
-        uploads.opcNextPage !== undefined
+        !noMultipartUploads(uploads)
       )
         throw new BucketFailure("not-empty");
       const latest = await client.get(i, true);
