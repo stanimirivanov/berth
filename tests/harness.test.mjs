@@ -907,7 +907,9 @@ test("retry boundaries permit the read-only observer and reject executor couplin
     "src/application/retained-trial-ledger/sql.ts": "",
     "src/application/retry/observation.ts": "",
     "src/providers/oci/retry-observation.ts":
-      'import "effect/Schema"; import type { RetryObserver } from "../../application/retry/observation.js";',
+      'import "effect/Schema"; import type { RetryObserver } from "../../application/retry/observation.js"; import "./bucket-evidence.js";',
+    "src/providers/oci/bucket-evidence.ts": 'import "effect/Schema";',
+    "src/providers/oci/bucket.ts": 'import "./bucket-evidence.js";',
     "src/providers/oci/client.ts": "",
     "src/trial/executor.ts": "",
   };
@@ -953,6 +955,7 @@ test("retry boundaries permit the read-only observer and reject executor couplin
       'import type { RetryLedger } from "../../application/retry/contract.js";',
     ],
     ["src/providers/oci/retry-observation.ts", 'import "./client.js";'],
+    ["src/providers/oci/bucket-evidence.ts", 'import "./client.js";'],
   ])) {
     assert.ok(
       analyze({ ...sources, [file]: text }).some(

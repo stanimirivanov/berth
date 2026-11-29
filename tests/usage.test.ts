@@ -64,6 +64,44 @@ test("missing, stale, future, pre-upload and malformed data remain unknown", () 
     assert.equal(result.value, null);
   }
 });
+
+test("only complete aggregation end instants can establish measured zero", () => {
+  const at = Date.parse("2026-11-14T00:00:00Z");
+  const scope = { ...target, uploadedAt: at - 3600000 };
+  const series = stream("StoredBytes", 0, at)[0];
+  assert.ok(series);
+  const observe = (timestamp: string) =>
+    readMetric(
+      "StoredBytes",
+      [{ ...series, aggregatedDatapoints: [{ timestamp, value: 0 }] }],
+      scope,
+      at,
+    );
+  for (const instant of [
+    "2026-11-14T00:00:00.000Z",
+    "2026-11-14T01:00:00+01:00",
+  ]) {
+    assert.deepEqual(observe(instant), {
+      metric: "StoredBytes",
+      status: "known",
+      value: 0,
+      sourceAt: "2026-11-14T00:00:00.000Z",
+      observedAt: "2026-11-14T00:00:00.000Z",
+    });
+  }
+  for (const timestamp of [
+    "2026-11-14",
+    "2026-11-14T00:00:00",
+    "2026-11-13T24:00:00Z",
+    "2026-11-13T23:59:59.999Z",
+    "2026-11-14T00:00:00.001Z",
+  ]) {
+    const result = observe(timestamp);
+    assert.equal(result.status, "unknown", timestamp);
+    assert.equal(result.sourceAt, null);
+    assert.equal(result.value, null);
+  }
+});
 test("wrong bucket, compartment, tier and ambiguous streams cannot warn", () => {
   const raw = stream();
   for (const changed of [
@@ -120,6 +158,27 @@ test("Monitoring transport bounds bodies, rejects pagination and never retries",
     );
     assert.equal(calls, 1);
     assert.equal(cancelled, true);
+  }
+});
+
+test("Monitoring accepts measured data only from a complete HTTP 200 response", async () => {
+  const { monitoringTransport } = await import("../src/providers/oci/usage.ts");
+  const raw = stream("StoredBytes", 0);
+  const query = usageQuery("StoredBytes", target, now);
+  const send = (response?: ResponseInit) =>
+    monitoringTransport(
+      "eu-frankfurt-1",
+      target.compartment,
+      { signHttpRequest() {} },
+      async () => Response.json(raw, response),
+    )(query, new AbortController().signal);
+  assert.deepEqual(await send(), raw);
+  for (const response of [
+    { status: 206 },
+    { headers: { "opc-next-page": "" } },
+    { headers: { "opc-next-page": "opaque" } },
+  ]) {
+    await assert.rejects(send(response), /Monitoring response unavailable/);
   }
 });
 

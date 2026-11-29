@@ -66,24 +66,29 @@ test("retained-bucket activation requires a complete scope listing with exactly 
   const namespace = "fixture";
   const compartment = "ocid1.compartment.oc1..fixture";
   const approved = { name: retained, namespace, compartmentId: compartment };
-  const check = (entry: unknown[], incomplete = false) =>
+  const check = (entry: unknown[], response?: ResponseInit, retain = true) =>
     readinessTransport(
       "eu-frankfurt-1",
       namespace,
       compartment,
       { signHttpRequest: async () => {} },
-      async () =>
-        Response.json(entry, {
-          headers: incomplete ? { "opc-next-page": "opaque" } : {},
-        }),
-      retained,
+      async () => Response.json(entry, response),
+      retain ? retained : undefined,
     )("empty");
 
   assert.equal(await check([approved]), true);
   assert.equal(await check([]), false);
   assert.equal(await check([{ ...approved, name: "foreign" }]), false);
   assert.equal(await check([{ ...approved, compartmentId: "foreign" }]), false);
-  assert.equal(await check([approved], true), false);
+  assert.equal(await check([], undefined, false), true);
+  for (const response of [
+    { status: 206 },
+    { headers: { "opc-next-page": "" } },
+    { headers: { "opc-next-page": "opaque" } },
+  ]) {
+    assert.equal(await check([], response, false), false);
+    assert.equal(await check([approved], response), false);
+  }
 });
 
 test("readiness resolves a known refusal even when its response cancellation stalls", async () => {

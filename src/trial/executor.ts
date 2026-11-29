@@ -5,6 +5,7 @@ import {
   type BucketObservation,
   type BudgetedDispatcher,
   bucketClient,
+  noListedPrefixes,
   type ObjectSdk,
   objectClient,
 } from "../providers/oci/client.ts";
@@ -419,20 +420,28 @@ export async function runExecutor(
             !(await makeBucket(intent, client).read(snapshot.bucket, true))
           )
             throw Error("Unresolved");
-          const listing = await objects.list(intent, true),
+          const listing = (await objects.list(intent, true)).listObjects,
             versions = await objects.versions(intent, true);
+          const history = versions.objectVersionCollection;
           if (
-            listing.listObjects.objects.length ||
-            listing.listObjects.nextStartWith ||
-            listing.listObjects.prefixes?.length ||
-            versions.objectVersionCollection.items.length ||
-            versions.opcNextPage
+            !Array.isArray(listing?.objects) ||
+            listing.objects.length ||
+            listing.nextStartWith !== undefined ||
+            !noListedPrefixes(listing.prefixes) ||
+            !Array.isArray(history?.items) ||
+            history.items.length ||
+            !noListedPrefixes(history.prefixes) ||
+            versions.opcNextPage !== undefined
           )
             throw Error("Unresolved");
           await store.access(claim, "object-removed");
         } else if (action === "delete_bucket") {
           const listing = await client.list(intent, true);
-          if (listing.items.length || listing.opcNextPage)
+          if (
+            !Array.isArray(listing.items) ||
+            listing.items.length ||
+            listing.opcNextPage !== undefined
+          )
             throw Error("Unresolved");
           if (inventoryEnabled && snapshot.bucket && cleanupInspection)
             await recordInventoryDelete(
@@ -585,7 +594,11 @@ export async function runExecutor(
         });
     } else {
       const listing = await client.list(intent, true);
-      if (listing.items.length || listing.opcNextPage)
+      if (
+        !Array.isArray(listing.items) ||
+        listing.items.length ||
+        listing.opcNextPage !== undefined
+      )
         throw Error("Unexpected resources");
     }
     const j = await journal();

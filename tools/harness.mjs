@@ -22,6 +22,7 @@ const runtimePackages = {
   "src/application/retry/reconciliation.ts": ["node:crypto"],
   "src/application/retry/observation.ts": [],
   "src/providers/oci/retry-observation.ts": ["effect"],
+  "src/providers/oci/bucket-evidence.ts": ["effect"],
   "src/application/history/contract.ts": ["effect"],
   "src/application/inventory/contract.ts": [],
   "src/application/inventory/api.ts": ["node:crypto"],
@@ -121,6 +122,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   ],
   "src/providers/oci/retry-observation.ts": [
     "src/application/retry/observation.ts",
+    "src/providers/oci/bucket-evidence.ts",
   ],
   "src/application/retry/runtime.ts": [
     "src/application/retry/continuation.ts",
@@ -503,6 +505,8 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
               "src/providers/oci/client.ts",
             ].includes(file) &&
               resolved === "src/http/bounded-json.ts") ||
+            (file === "src/providers/oci/usage.ts" &&
+              resolved === "contracts/history-fields.ts") ||
             (file === "src/trial/live-admission.ts" &&
               [
                 "src/trial/api.ts",
@@ -602,7 +606,10 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
                 "src/providers/oci/bucket.ts",
               ].includes(resolved)) ||
             (file === "src/providers/oci/bucket.ts" &&
-              resolved === "src/providers/oci/client.ts") ||
+              [
+                "src/providers/oci/bucket-evidence.ts",
+                "src/providers/oci/client.ts",
+              ].includes(resolved)) ||
             (file === "src/trial/checkpoint-index.ts" &&
               [
                 "src/trial/checkpoint-handler.ts",

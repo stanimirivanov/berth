@@ -4,6 +4,7 @@ import { type BucketAttributes, makeBucket } from "./bucket.ts";
 import {
   BucketFailure,
   type BucketIntent,
+  noListedPrefixes,
   type ObjectClient,
   type ObjectObservation,
 } from "./client.ts";
@@ -78,27 +79,31 @@ export function makeTrialObject(
       throw new BucketFailure("ownership");
     const listing = (await client.list(i, cleanup)).listObjects;
     if (
-      listing.nextStartWith ||
-      listing.prefixes?.length ||
+      !Array.isArray(listing?.objects) ||
+      listing.nextStartWith !== undefined ||
+      !noListedPrefixes(listing.prefixes) ||
       listing.objects.length > 1 ||
       listing.objects.some((o) => o.name !== i.objectName)
     )
       throw new BucketFailure("collision");
     const history = await client.versions(i, cleanup),
       uploads = await client.uploads(i, cleanup);
+    const versions = history.objectVersionCollection;
     if (
-      history.opcNextPage ||
-      history.objectVersionCollection.prefixes?.length ||
-      history.objectVersionCollection.items.length > 1 ||
-      history.objectVersionCollection.items.some(
+      history.opcNextPage !== undefined ||
+      !Array.isArray(versions?.items) ||
+      !noListedPrefixes(versions.prefixes) ||
+      versions.items.length > 1 ||
+      versions.items.some(
         (v) =>
           v.name !== i.objectName || v.isDeleteMarker || v.versionId !== "null",
       ) ||
+      !Array.isArray(uploads.items) ||
       uploads.items.length ||
-      uploads.opcNextPage
+      uploads.opcNextPage !== undefined
     )
       throw new BucketFailure("configuration");
-    if (!listing.objects.length && history.objectVersionCollection.items.length)
+    if (!listing.objects.length && versions.items.length)
       throw new BucketFailure("configuration");
     return listing.objects.length === 1;
   }

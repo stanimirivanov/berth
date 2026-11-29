@@ -5,6 +5,7 @@ import type {
   RetryObserver,
   RetryTarget,
 } from "../../application/retry/observation.ts";
+import { bucketConfiguration, isBucketId } from "./bucket-evidence.ts";
 
 /** Fixed region, namespace and compartment authorized for the read-only OCI principal. */
 type RetryScope = Omit<RetryTarget, "bucket">;
@@ -34,7 +35,7 @@ async function beforeAbort<T>(
   }
 }
 
-/** Decode identity and exact configuration scalars without trusting provider JSON types. */
+/** Decode identity scalars without trusting provider JSON types. */
 const decodeBucket = Schema.decodeUnknownSync(
   Schema.Struct({
     id: Schema.String,
@@ -50,16 +51,6 @@ const decodeBucket = Schema.decodeUnknownSync(
         }),
       ),
     ),
-    publicAccessType: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    storageTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    versioning: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    autoTiering: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    objectEventsEnabled: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
-    replicationEnabled: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
-    isReadOnly: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
-    kmsKeyId: Schema.optionalKey(Schema.NullOr(Schema.String)),
-    isBucketKeyEnabled: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
-    objectLifecyclePolicyEtag: Schema.optionalKey(Schema.NullOr(Schema.String)),
   }),
 );
 
@@ -96,6 +87,8 @@ function bucketObservation(
   } catch {
     return { kind: "inconclusive" };
   }
+  const configuration = bucketConfiguration(value);
+  if (configuration === "invalid") return { kind: "inconclusive" };
   const { id, name, namespace, compartmentId: compartment } = bucket;
   const operation = bucket.freeformTags?.["berth-operation"];
   const marker = bucket.freeformTags?.["berth-marker"];
@@ -107,7 +100,7 @@ function bucketObservation(
       ? Date.parse(date)
       : Number.NaN;
   if (
-    !/^ocid1[.]bucket[.][A-Za-z0-9._-]{1,200}$/.test(id) ||
+    !isBucketId(id) ||
     !etag ||
     etag.length > 256 ||
     bucket.etag !== etag ||
@@ -128,17 +121,7 @@ function bucketObservation(
     marker,
     requestId,
     observedAt: new Date(observedAt).toISOString(),
-    configurationMatches:
-      bucket.publicAccessType === "NoPublicAccess" &&
-      bucket.storageTier === "Standard" &&
-      bucket.versioning === "Disabled" &&
-      bucket.autoTiering === "Disabled" &&
-      bucket.objectEventsEnabled === false &&
-      bucket.replicationEnabled === false &&
-      bucket.isReadOnly === false &&
-      bucket.kmsKeyId == null &&
-      bucket.isBucketKeyEnabled !== true &&
-      bucket.objectLifecyclePolicyEtag == null,
+    configurationMatches: configuration === "matches",
   };
 }
 

@@ -1,4 +1,5 @@
 import type { RequestSigner } from "oci-common";
+import { validTimestamp } from "../../../contracts/history-fields.ts";
 import {
   boundedJson,
   discardBody,
@@ -86,14 +87,15 @@ export function readMetric(
     return unknown;
   const points: { value: number; at: number }[] = [];
   for (const p of s.aggregatedDatapoints) {
-    const at = typeof p?.timestamp === "string" ? Date.parse(p.timestamp) : NaN;
+    const timestamp: unknown = p?.timestamp;
     if (
-      !Number.isFinite(at) ||
+      !validTimestamp(timestamp) ||
       typeof p?.value !== "number" ||
       !Number.isFinite(p.value) ||
       p.value < 0
     )
       return unknown;
+    const at = Date.parse(timestamp);
     if (at - 3600000 >= target.uploadedAt && at <= now && now - at <= 5400000)
       points.push({ value: p.value, at });
   }
@@ -147,8 +149,8 @@ export function monitoringTransport(
       }),
     );
     if (
-      !response.ok ||
-      response.headers.get("opc-next-page") ||
+      response.status !== 200 ||
+      response.headers.has("opc-next-page") ||
       !response.body
     ) {
       discardBody(response.body);

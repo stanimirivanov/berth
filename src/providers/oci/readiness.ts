@@ -39,8 +39,8 @@ export function readinessTransport(
       }),
     );
     if (
-      !response.ok ||
-      response.headers.get("opc-next-page") ||
+      response.status !== 200 ||
+      response.headers.has("opc-next-page") ||
       !response.body
     ) {
       discardBody(response.body);
