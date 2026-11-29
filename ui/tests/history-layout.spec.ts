@@ -260,6 +260,9 @@ test("History respects the Chromium default font size at 200% text with desktop 
   playwright,
   baseURL,
 }) => {
+  if (baseURL === undefined) {
+    throw new Error("History layout requires the production preview URL");
+  }
   const profile = await mkdtemp(join(tmpdir(), "berth-history-font-"));
   try {
     await mkdir(join(profile, "Default"));
@@ -273,7 +276,11 @@ test("History respects the Chromium default font size at 200% text with desktop 
       viewport: { width: 1280, height: 820 },
     });
     try {
-      await checkHistoryLayout(context.pages()[0], {
+      const [page] = context.pages();
+      if (!page) {
+        throw new Error("Expected a page in the persistent Chromium profile");
+      }
+      await checkHistoryLayout(page, {
         width: 1280,
         textScale: 2,
         headingSize: 80,
@@ -297,15 +304,16 @@ test("History reflows at 320 CSS pixels with default text", async ({
   });
 });
 
+type Rgb = [red: number, green: number, blue: number];
+
 /** Calculate WCAG contrast from Chromium's computed sRGB colors. */
-function contrastRatio(foreground: number[], background: number[]) {
-  const luminance = (channels: number[]) =>
-    channels.reduce((total, channel, index) => {
-      const srgb = channel / 255;
-      const linear =
-        srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
-      return total + linear * [0.2126, 0.7152, 0.0722][index];
-    }, 0);
+function contrastRatio(foreground: Rgb, background: Rgb) {
+  const linear = (channel: number) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance = ([red, green, blue]: Rgb) =>
+    linear(red) * 0.2126 + linear(green) * 0.7152 + linear(blue) * 0.0722;
   const light = luminance(foreground);
   const dark = luminance(background);
   return (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05);
@@ -319,12 +327,13 @@ async function measureContrast(
 ) {
   const colors = await subject.evaluate(
     (element, { property, stateLayer }) => {
-      const rgb = (color: string) => {
-        const match = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(color);
-        if (!match) {
+      const rgb = (color: string): Rgb => {
+        const [, red, green, blue] =
+          /^rgb\((\d+), (\d+), (\d+)\)$/.exec(color) ?? [];
+        if (red === undefined || green === undefined || blue === undefined) {
           throw new Error(`Expected an opaque sRGB color, got ${color}`);
         }
-        return match.slice(1).map(Number);
+        return [Number(red), Number(green), Number(blue)];
       };
       const style = getComputedStyle(element);
       const foreground = rgb(style.getPropertyValue(property));
@@ -355,12 +364,14 @@ async function measureContrast(
           if (alpha === 0) {
             return { foreground, background };
           }
-          const overlay = rgb(backgroundColor);
-          const blend = (color: number[]) =>
-            color.map(
-              (channel, index) =>
-                channel * (1 - alpha) + overlay[index] * alpha,
-            );
+          const [redOverlay, greenOverlay, blueOverlay] = rgb(backgroundColor);
+          const blendChannel = (channel: number, overlay: number) =>
+            channel * (1 - alpha) + overlay * alpha;
+          const blend = ([red, green, blue]: Rgb): Rgb => [
+            blendChannel(red, redOverlay),
+            blendChannel(green, greenOverlay),
+            blendChannel(blue, blueOverlay),
+          ];
           return {
             foreground: coversForeground ? blend(foreground) : foreground,
             background: blend(background),

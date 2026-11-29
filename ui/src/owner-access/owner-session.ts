@@ -91,14 +91,15 @@ export function createOwnerSession(
 
     try {
       const response = await send(path, {
-        method: submission === undefined ? "GET" : "POST",
+        ...(submission === undefined
+          ? { method: "GET" }
+          : { method: "POST", body: submission }),
         headers: {
           authorization: `Bearer ${readToken}`,
           ...(submission === undefined
             ? {}
             : { "content-type": "application/json" }),
         },
-        body: submission,
         cache: "no-store",
         redirect: "error",
         signal: AbortSignal.timeout(5000),
