@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { boundedJson, requestBodySignal } from "../http/bounded-json.ts";
+import { readScheduleEnvelope } from "./schedule-envelope.ts";
 
 /** Fixed four-hour deployment window; run owns connection creation after admission. */
 export interface ScheduledOptions {
@@ -7,11 +7,6 @@ export interface ScheduledOptions {
   expiresAt: number;
   now?: () => number;
   run: (delivery: string, scheduledAt: number) => Promise<unknown>;
-}
-
-/** Require concrete JSON objects at native envelope levels. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /** Neon must strip caller-supplied invocation headers at its authenticated trigger gateway. */
@@ -40,36 +35,20 @@ export function scheduledHandler(options: ScheduledOptions) {
       if (!id || id.length > 256) return new Response(null, { status: 401 });
       let scheduledAt: number;
       try {
-        const signal = requestBodySignal(request, options.expiresAt - now);
-        const body = await boundedJson(
-          request.body,
-          signal,
-          4096,
-          undefined,
-          4096 + 128,
+        const envelope = await readScheduleEnvelope(
+          request,
+          id,
+          options.expiresAt - now,
         );
-        signal.throwIfAborted();
-        if (
-          !isRecord(body) ||
-          body.version !== 1 ||
-          body.invocation_id !== id ||
-          !isRecord(body.trigger) ||
-          body.trigger.type !== "schedule" ||
-          typeof body.trigger.id !== "string" ||
-          !body.trigger.id ||
-          body.trigger.id.length > 256 ||
-          !isRecord(body.data) ||
-          typeof body.data.scheduled_at !== "string"
-        )
-          throw Error();
-        scheduledAt = Date.parse(body.data.scheduled_at);
+        if (!envelope) throw Error();
+        scheduledAt = envelope.scheduledAt;
         const acceptedAt = clock();
+        request.signal.throwIfAborted();
         if (!Number.isFinite(acceptedAt) || acceptedAt < options.startedAt)
           throw Error();
         if (acceptedAt >= options.expiresAt)
           return Response.json({ phase: "expired" });
         if (
-          !Number.isFinite(scheduledAt) ||
           scheduledAt > now ||
           scheduledAt < options.startedAt ||
           acceptedAt - scheduledAt > 1200000

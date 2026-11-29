@@ -7,6 +7,7 @@ import {
 } from "../src/trial/live-admission.ts";
 import { liveEnvironment } from "../src/trial/live-environment.ts";
 import { makeLiveHandler } from "../src/trial/live-hosted.ts";
+import { executeLiveAdmission } from "../src/trial/live-runtime.ts";
 
 const now = Date.now();
 const key = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -410,7 +411,7 @@ test("hosted preview reaches bounded API only after bearer authentication", asyn
     () => now,
     async (_e, request) => {
       calls++;
-      assert.equal(new URL(request.url).pathname, "/preview");
+      assert.equal(new URL(request.request.url).pathname, "/preview");
       return Response.json({ preview: "fixture" });
     },
   );
@@ -429,7 +430,10 @@ test("hosted preview reaches bounded API only after bearer authentication", asyn
         new Request("https://fixture/preview", {
           method: "POST",
           body: "{}",
-          headers: { authorization: `Bearer ${env.BERTH_TRIAL_TOKEN}` },
+          headers: {
+            authorization: `Bearer ${env.BERTH_TRIAL_TOKEN}`,
+            "content-type": "application/json",
+          },
         }),
       )
     ).status,
@@ -451,6 +455,170 @@ function streamedControl(
     duplex: "half",
   } as RequestInit);
 }
+
+/** Exercise the same hosted composition used in production, with only external effects replaced. */
+function liveAdmissionFixture(clock: () => number = () => now) {
+  const calls = {
+    credentialReads: 0,
+    connections: 0,
+    sql: 0,
+    signedRequests: 0,
+  };
+  const handler = makeLiveHandler(
+    {
+      ...env,
+      get OCI_PRIVATE_KEY() {
+        calls.credentialReads++;
+        return env.OCI_PRIVATE_KEY;
+      },
+    },
+    async () => assert.fail("admission reached executor work"),
+    clock,
+    (environment, request) =>
+      executeLiveAdmission(environment, request, {
+        database: () => ({
+          connect: async () => {
+            calls.connections++;
+          },
+          end: async () => {},
+          query: async () => {
+            calls.sql++;
+            return { rows: [] };
+          },
+        }),
+        fetch: async () => {
+          calls.signedRequests++;
+          return new Response();
+        },
+      }),
+  );
+  return { handler, calls };
+}
+
+test("live admission rejects malformed JSON before reading credentials or starting SQL", async () => {
+  const { handler, calls } = liveAdmissionFixture();
+  for (const [path, body] of [
+    ["preview", '{"":true}'],
+    ["preview", "[]"],
+    ["preview", "{}".padEnd(2049, " ")],
+    ["submit", '{"preview":[]}'],
+    ["submit", '{"preview":"unsigned"}'],
+    ["submit", '{"preview":"a.b","unexpected":true}'],
+    ["submit", "{}"],
+  ] as const) {
+    const response = await handler.fetch(
+      new Request(`https://fixture/${path}`, {
+        method: "POST",
+        body,
+        headers: {
+          authorization: `Bearer ${env.BERTH_TRIAL_TOKEN}`,
+          "content-type": "application/json",
+        },
+      }),
+    );
+    assert.equal(response.status, 400, path);
+    assert.deepEqual(await response.json(), {
+      error: "invalid-request-or-preview",
+    });
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  assert.deepEqual(calls, {
+    credentialReads: 0,
+    connections: 0,
+    sql: 0,
+    signedRequests: 0,
+  });
+});
+
+test("live admission checks deadline, abort and EOF before acquiring runtime ports", async () => {
+  const expiresAt = Number(env.BERTH_EXECUTOR_EXPIRES_AT);
+  for (const reason of ["expired while reading", "aborted", "no EOF"]) {
+    let clock = reason === "no EOF" ? expiresAt - 25 : now;
+    const { handler, calls } = liveAdmissionFixture(() => clock);
+    const abort = new AbortController();
+    let cancelled = false;
+    let unread = true;
+    const request = streamedControl(
+      reason === "aborted" ? "submit" : "preview",
+      new ReadableStream(
+        {
+          pull(controller) {
+            if (unread) {
+              unread = false;
+              controller.enqueue(
+                new TextEncoder().encode(
+                  reason === "aborted" ? '{"preview":"a.b"}' : "{}",
+                ),
+              );
+              return;
+            }
+            if (reason === "expired while reading") {
+              clock = expiresAt;
+              controller.close();
+            }
+            if (reason === "aborted") abort.abort();
+            return new Promise(() => {});
+          },
+          cancel() {
+            cancelled = true;
+            return new Promise(() => {});
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      { "content-type": "application/json" },
+    );
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        handler.fetch(new Request(request, { signal: abort.signal })),
+        new Promise<never>((_, reject) => {
+          guard = setTimeout(
+            () => reject(Error("live admission waited on unfinished input")),
+            1500,
+          );
+        }),
+      ]);
+      assert.equal(response.status, 400, reason);
+      assert.deepEqual(await response.json(), {
+        error: "invalid-request-or-preview",
+      });
+    } finally {
+      clearTimeout(guard);
+    }
+    if (reason !== "expired while reading") assert.equal(cancelled, true);
+    assert.deepEqual(calls, {
+      credentialReads: 0,
+      connections: 0,
+      sql: 0,
+      signedRequests: 0,
+    });
+  }
+});
+
+test("bodyless live controls recheck request abort before dispatch", async () => {
+  let calls = 0;
+  const abort = new AbortController();
+  const handler = makeLiveHandler(
+    env,
+    async () => {
+      calls++;
+    },
+    () => now,
+  );
+  const pending = handler.fetch(
+    new Request("https://fixture/cleanup", {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.BERTH_TRIAL_TOKEN}` },
+      signal: abort.signal,
+    }),
+  );
+  abort.abort();
+  const response = await pending;
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "body-not-allowed" });
+  assert.equal(calls, 0);
+});
 
 test("empty gateway streams reach all three fixed controls without trusting length headers", async () => {
   const actions: string[] = [];

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { makeCheckpointHandler } from "../src/trial/checkpoint-handler.ts";
 import { makeProbe } from "../src/trial/runtime-probe.ts";
 import { runSyntheticLifecycle } from "../src/trial/synthetic-lifecycle.ts";
 
@@ -249,4 +250,74 @@ test("runtime probe denies an aborted authenticated body without EOF", async () 
     ]),
     400,
   );
+});
+
+test("bodyless qualification controls recheck request abort before protected work", async () => {
+  const token = "x".repeat(43);
+  let calls = 0;
+  const run = async () => {
+    calls++;
+  };
+  const expiresAt = Date.now() + 60000;
+  const handlers = [
+    [makeProbe({ token, expiresAt, run }), "/"],
+    [
+      makeCheckpointHandler({ token, expiresAt, run, evidence: run }),
+      "/evidence",
+    ],
+  ] as const;
+  for (const [handler, path] of handlers) {
+    const abort = new AbortController();
+    const pending = handler.fetch(
+      new Request(`https://probe.test${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        signal: abort.signal,
+      }),
+    );
+    abort.abort();
+    assert.equal((await pending).status, 400, path);
+  }
+  assert.equal(calls, 0);
+});
+
+test("qualification schedules reject empty and oversized trigger IDs without counting a delivery", async () => {
+  const token = "x".repeat(43);
+  let checkpoints = 0;
+  const expiresAt = Date.now() + 60000;
+  const probe = makeProbe({
+    token,
+    expiresAt,
+    run: async () => assert.fail("scheduler reached protected work"),
+  });
+  const checkpoint = makeCheckpointHandler({
+    token,
+    expiresAt,
+    run: async () => {
+      checkpoints++;
+      return { phase: "first" };
+    },
+    evidence: async () => ({}),
+  });
+  const request = (triggerId: string) =>
+    new Request("https://probe.test/scheduled", {
+      method: "POST",
+      headers: { "x-neon-trigger-invocation-id": "occurrence" },
+      body: JSON.stringify({
+        version: 1,
+        invocation_id: "occurrence",
+        trigger: { type: "schedule", id: triggerId },
+        data: { scheduled_at: new Date().toISOString() },
+      }),
+    });
+  for (const id of ["", "x".repeat(257)]) {
+    assert.equal((await probe.fetch(request(id))).status, 401);
+    assert.equal((await checkpoint.fetch(request(id))).status, 401);
+  }
+  assert.equal(checkpoints, 0);
+  const first = await probe.fetch(request("valid-trigger"));
+  assert.equal(first.status, 503);
+  assert.equal((await first.json()).duplicate, false);
+  assert.equal((await checkpoint.fetch(request("valid-trigger"))).status, 200);
+  assert.equal(checkpoints, 1);
 });

@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { boundedJson, requestBodySignal } from "../http/bounded-json.ts";
 import { emptyControl } from "../http/empty-control.ts";
+import { readScheduleEnvelope } from "./schedule-envelope.ts";
 
 /** Fixed failure categories safe to return without exposing provider error bodies. */
 export type ProbeStage =
@@ -71,37 +71,18 @@ export function makeProbe(options: Options) {
         // This attestation is valid ONLY behind Neon's edge, which strips client X-Neon-* headers.
         const id = request.headers.get("x-neon-trigger-invocation-id");
         if (!id || id.length > 256) return new Response(null, { status: 401 });
-        let body: {
-          version?: unknown;
-          invocation_id?: unknown;
-          trigger?: { type?: unknown; id?: unknown };
-          data?: { scheduled_at?: unknown };
-        };
+        let envelope: Awaited<ReturnType<typeof readScheduleEnvelope>>;
         try {
-          const signal = requestBodySignal(
+          envelope = await readScheduleEnvelope(
             request,
+            id,
             options.expiresAt - receivedAt,
           );
-          body = (await boundedJson(
-            request.body,
-            signal,
-            4096,
-            undefined,
-            4096 + 128,
-          )) as typeof body;
-          signal.throwIfAborted();
+          request.signal.throwIfAborted();
         } catch {
           return new Response(null, { status: 400 });
         }
-        if (
-          body?.version !== 1 ||
-          body?.invocation_id !== id ||
-          body?.trigger?.type !== "schedule" ||
-          typeof body?.trigger?.id !== "string" ||
-          typeof body?.data?.scheduled_at !== "string" ||
-          !Number.isFinite(Date.parse(body.data.scheduled_at))
-        )
-          return new Response(null, { status: 401 });
+        if (!envelope) return new Response(null, { status: 401 });
         if (Date.now() >= options.expiresAt)
           return Response.json({ expired: true });
         const hash = createHash("sha256").update(id).digest("hex");
@@ -111,7 +92,7 @@ export function makeProbe(options: Options) {
           return Response.json({ bounded: true });
         receipts.set(hash, {
           deliveries: (previous?.deliveries ?? 0) + 1,
-          scheduledAt: body.data.scheduled_at,
+          scheduledAt: envelope.timestamp,
         });
         // Deliberately request one retry to observe stable delivery IDs; no protected work.
         return Response.json(
@@ -130,7 +111,10 @@ export function makeProbe(options: Options) {
         !timingSafeEqual(supplied, expected)
       )
         return new Response(null, { status: 401 });
-      if (!(await emptyControl(request, options.expiresAt - receivedAt)))
+      if (
+        !(await emptyControl(request, options.expiresAt - receivedAt)) ||
+        request.signal.aborted
+      )
         return Response.json(
           {
             error: "unexpected-input",

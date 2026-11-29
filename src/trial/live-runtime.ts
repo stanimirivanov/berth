@@ -8,6 +8,7 @@ import { boundedObjectSdk } from "../providers/oci/client.ts";
 import { readinessTransport } from "../providers/oci/readiness.ts";
 import { monitoringTransport } from "../providers/oci/usage.ts";
 import { assertRuntimePrivileges } from "../storage/postgres/runtime-access.ts";
+import type { TrialAdmissionRequest } from "./admission-request.ts";
 import { runExecutor } from "./executor.ts";
 import { type ExecutionSnapshot, executorStore } from "./executor-store.ts";
 import type { LedgerDatabase } from "./ledger.ts";
@@ -220,7 +221,7 @@ async function withLiveDatabase<T>(
 /** Signed private admission uses the same prepared operation and SQL connection boundary. */
 export async function executeLiveAdmission(
   e: ReturnType<typeof liveEnvironment>,
-  request: Request,
+  input: TrialAdmissionRequest,
   ports: LivePorts = {},
 ) {
   return withLiveDatabase(e, ports, async (db, snapshot) => {
@@ -235,6 +236,6 @@ export async function executeLiveAdmission(
         snapshot.retryBucket ? snapshot.trial.bucket : undefined,
       ).readiness,
       snapshot.trial.bucket,
-    ).fetch(request);
+    ).fetch(input);
   });
 }

@@ -122,7 +122,7 @@ scope and CLI scaffold choice during code review.
 
 | Owner | Owned state/effects | Allowed dependencies |
 | --- | --- | --- |
-| runtime-probe.ts | HTTP admission, expiry, instance-local receipt observations | Node crypto/timers; injected protected operation |
+| runtime-probe.ts | HTTP admission, expiry, instance-local receipt observations | Node crypto/timers, shared empty-control and native schedule readers, injected protected operation |
 | synthetic-lifecycle.ts | Per-invocation synthetic provider and Alchemy state | Alchemy and Effect |
 | index.ts | Runtime credential checks, DB/SDK client lifetime, composition | Handler, synthetic engine, Node crypto, pg, OCI SDK |
 | deployment.ts | Closed environment map; no file or cloud access | No imports |

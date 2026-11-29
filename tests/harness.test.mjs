@@ -1085,12 +1085,17 @@ test("retained trial readers and OCI transports may reuse only their reviewed HT
   const files = {
     "src/http/bounded-json.ts": "",
     "src/http/empty-control.ts": "",
-    "src/trial/scheduled.ts": "import '../http/bounded-json.js';",
-    "src/trial/api.ts": "import '../http/bounded-json.js';",
+    "src/trial/admission-request.ts": "import '../http/bounded-json.js';",
+    "src/trial/schedule-envelope.ts": "import '../http/bounded-json.js';",
+    "src/trial/scheduled.ts": "import './schedule-envelope.js';",
+    "src/trial/api.ts": "import './admission-request.js';",
+    "src/trial/live-hosted.ts": "import './admission-request.js';",
+    "src/trial/live-runtime.ts":
+      "import type { TrialAdmissionRequest } from './admission-request.js';",
     "src/trial/runtime-probe.ts":
-      "import '../http/bounded-json.js'; import '../http/empty-control.js';",
+      "import './schedule-envelope.js'; import '../http/empty-control.js';",
     "src/trial/checkpoint-handler.ts":
-      "import '../http/bounded-json.js'; import '../http/empty-control.js';",
+      "import './schedule-envelope.js'; import '../http/empty-control.js';",
     "src/providers/oci/readiness.ts": "import '../../http/bounded-json.js';",
     "src/providers/oci/usage.ts": "import '../../http/bounded-json.js';",
     "src/providers/oci/client.ts": "import '../../http/bounded-json.js';",
@@ -1100,6 +1105,8 @@ test("retained trial readers and OCI transports may reuse only their reviewed HT
   for (const [owner, forbidden] of /** @type {[string, string][]} */ ([
     ["src/trial/scheduled.ts", "../http/empty-control.js"],
     ["src/trial/api.ts", "../http/empty-control.js"],
+    ["src/trial/admission-request.ts", "./live-runtime.js"],
+    ["src/trial/schedule-envelope.ts", "./live-hosted.js"],
     ["src/trial/runtime-probe.ts", "./checkpoint-handler.js"],
     ["src/trial/checkpoint-handler.ts", "./scheduled.js"],
     ["src/providers/oci/readiness.ts", "../../http/empty-control.js"],

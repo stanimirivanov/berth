@@ -1024,6 +1024,11 @@ test("throwing owned SDK disposal still releases the claim and publishes invento
       });
 
     assert.deepEqual(await run(851), { phase: "object" });
+    const lease = await owner.query(
+      "SELECT lease_until <= clock_timestamp() AS released FROM berth_ledger.trials WHERE operation=$1",
+      [trial.operation],
+    );
+    assert.equal(lease.rows[0]?.released, true);
     assert.deepEqual(await run(851), { phase: "duplicate" });
     assert.equal(closes, 1);
     const evidence = await owner.query(

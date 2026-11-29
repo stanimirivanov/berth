@@ -38,14 +38,16 @@ budget rules under the separate owner role. Preserve unresolved intents
 independently of lease expiry. See
 `docs/trial/operation-ledger.md` before adding a consumer.
 
-`api.ts` owns fixed private admission routes, bounded bodies and signed previews;
+`api.ts` owns fixed private admission routes and signed previews.
+`admission-request.ts` validates bounded JSON envelopes shared with live ingress.
 `preflight.ts` owns pure evidence/configuration checks and the common four-hour
-window projection. The handler may import shared bounded HTTP input, preflight
-and ledger types. SDKs and admin tooling stay outside admission. Preview has no persistence; accepted submission atomically
+window projection. The handler may import admission input, preflight and ledger types. SDKs and admin tooling stay outside admission. Preview has no persistence; accepted submission atomically
 records the signed previewed intent. Cleanup admission skips creation headroom but
 requires a durable owned-operation port. See docs/trial/admission-api.md.
 
 `scheduled.ts` admits gateway-attested deliveries before any DB connection.
+It shares native envelope validation with the qualification handlers through
+`schedule-envelope.ts`.
 `executor.ts` owns bounded phases/reconciliation; `executor-store.ts` exposes only
 owner-installed guarded SQL; `executor-resources.ts` adapts the real bucket provider
 to Alchemy state under the ledger fence. `executor-api.ts` composes admission with
