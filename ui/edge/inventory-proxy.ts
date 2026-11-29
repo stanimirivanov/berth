@@ -1,4 +1,4 @@
-import { projectInventoryPage } from "./inventory-page.js";
+import { decodeInventoryPage } from "../contracts/inventory.js";
 import { readProxy } from "./read-proxy.js";
 
 /** Inventory shares the owner's browser access and uses its own upstream bindings. */
@@ -28,7 +28,7 @@ export function inventoryProxy(
       browserToken: env.BERTH_HISTORY_ACCESS_TOKEN,
       upstreamToken:
         token === env.BERTH_HISTORY_UPSTREAM_TOKEN ? undefined : token,
-      project: projectInventoryPage,
+      project: decodeInventoryPage,
     },
     upstream,
   );

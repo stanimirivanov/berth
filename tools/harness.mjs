@@ -23,7 +23,7 @@ const runtimePackages = {
   "src/application/retry/observation.ts": [],
   "src/providers/oci/retry-observation.ts": ["effect"],
   "src/application/history/contract.ts": ["effect"],
-  "src/application/inventory/contract.ts": ["effect"],
+  "src/application/inventory/contract.ts": [],
   "src/application/inventory/api.ts": ["node:crypto"],
   "src/application/inventory/index.ts": [],
   "src/application/retained-trial-ledger/sql.ts": [],
@@ -132,11 +132,13 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/history/runtime.ts",
   ],
   "src/application/history/api.ts": ["src/application/history/contract.ts"],
+  "src/application/history/contract.ts": ["contracts/history-fields.ts"],
   "src/application/history/runtime.ts": [
     "src/application/history/contract.ts",
     "src/application/retained-trial-ledger/history.ts",
   ],
   "src/application/inventory/api.ts": ["src/application/inventory/contract.ts"],
+  "src/application/inventory/contract.ts": ["contracts/inventory.ts"],
   "src/application/inventory/index.ts": [
     "src/application/inventory/api.ts",
     "src/application/retained-trial-ledger/inventory.ts",
@@ -175,10 +177,17 @@ export function privatePath(name) {
     );
 }
 
-const storageWire = "contracts/oci-storage.ts";
-const storageWireReexport = "ui/contracts/oci-storage.ts";
+const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
+  "contracts/history-fields.ts": [],
+  "contracts/inventory.ts": ["contracts/history-fields.js"],
+  "contracts/oci-storage.ts": [],
+});
+const wireReexports = /** @type {Record<string, string>} */ ({
+  "ui/contracts/inventory.ts": "contracts/inventory.js",
+  "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
+});
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/oci-storage\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:history-fields|inventory|oci-storage)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;
@@ -352,7 +361,7 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
      * @param {ts.Node} node @param {ts.Node|undefined} target @param {boolean} typeOnly
      */
     function dependency(node, target, typeOnly) {
-      if (file === hostingUsageContract || file === storageWire) {
+      if (file === hostingUsageContract) {
         fail(
           node,
           "architecture",
@@ -374,15 +383,21 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
       const localPath = relative
         ? path.posix.join(path.posix.dirname(file), name.replaceAll("\\", "/"))
         : null;
-      if (
-        file === storageWireReexport &&
-        (!ts.isExportDeclaration(node) ||
-          localPath !== "contracts/oci-storage.js")
-      )
+      const allowed = wireDependencies[file];
+      if (allowed && (!localPath || !allowed.includes(localPath))) {
         fail(
           node,
           "architecture",
-          "The OCI storage UI contract can only re-export its neutral wire contract.",
+          "Shared wire contracts can only import their reviewed neutral dependencies.",
+        );
+        return;
+      }
+      const reexport = wireReexports[file];
+      if (reexport && (!ts.isExportDeclaration(node) || localPath !== reexport))
+        fail(
+          node,
+          "architecture",
+          "A UI contract bridge can only re-export its neutral wire contract.",
         );
       if (checkImportSpelling && relative && !name.endsWith(".ts"))
         fail(

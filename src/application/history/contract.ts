@@ -1,23 +1,14 @@
 import * as Schema from "effect/Schema";
+import {
+  isOperationId,
+  validTimestamp,
+} from "../../../contracts/history-fields.ts";
 
 /** Maximum number of records per History request and response page. */
 export const historyPageLimit = 50;
 
-const operationId = Schema.String.check(
-  Schema.isPattern(
-    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
-  ),
-);
-const timestampPattern =
-  /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
-const timestamp = Schema.String.check(
-  Schema.makeFilter((value) => {
-    if (!timestampPattern.test(value) || !Number.isFinite(Date.parse(value)))
-      return false;
-    const date = value.slice(0, 10);
-    return new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) === date;
-  }),
-);
+const operationId = Schema.String.check(Schema.makeFilter(isOperationId));
+const timestamp = Schema.String.check(Schema.makeFilter(validTimestamp));
 const count = Schema.Number.check(
   Schema.isInt(),
   Schema.isGreaterThanOrEqualTo(0),

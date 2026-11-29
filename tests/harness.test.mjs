@@ -711,11 +711,13 @@ test("live admission owns metering and cannot import credentials from administra
 
 test("Inventory HTTP uses its read port and leaves database wiring to its entry point", () => {
   const files = {
+    "contracts/inventory.ts": "",
     "src/application/inventory/index.ts":
       'import "./api.ts"; import "../retained-trial-ledger/inventory.ts";',
     "src/application/inventory/api.ts":
       'import "node:crypto"; import type { InventoryReader } from "./contract.ts";',
-    "src/application/inventory/contract.ts": 'import "effect/Schema";',
+    "src/application/inventory/contract.ts":
+      'export { decodeInventoryPage } from "../../../contracts/inventory.ts";',
     "src/application/retained-trial-ledger/inventory.ts":
       'import "./hosted-postgres.ts"; import "../inventory/contract.ts"; import "./sql.ts";',
     "src/application/retained-trial-ledger/hosted-postgres.ts": 'import "pg";',
@@ -786,6 +788,7 @@ test("History and Retry composition can use retained capabilities but cannot imp
 test("history boundaries permit only the read composition and reject provider or execution coupling", () => {
   const adapter = "src/application/retained-trial-ledger/";
   const sources = {
+    "contracts/inventory.ts": "",
     "src/application/history/index.ts":
       'import "./api.js"; import "./runtime.js";',
     "src/application/history/api.ts":
@@ -800,7 +803,8 @@ test("history boundaries permit only the read composition and reject provider or
     [`${adapter}retry.ts`]: 'import "../retry/contract.js"; import "./sql.js";',
     [`${adapter}sql.ts`]: "",
     [`${adapter}hosted-postgres.ts`]: 'import "pg";',
-    "src/application/inventory/contract.ts": 'import "effect/Schema";',
+    "src/application/inventory/contract.ts":
+      'export { decodeInventoryPage } from "../../../contracts/inventory.js";',
     "src/application/retry/contract.ts": "",
     "src/storage/postgres/runtime-access.ts": "",
     "src/trial/executor-store.ts": "",
@@ -1004,6 +1008,39 @@ test("OCI storage adapters share a neutral wire contract with no dependencies", 
       'export type { StorageSnapshot } from "../../src/application/oci-storage/contract.js";',
     [application]:
       'export type { StorageSnapshot } from "../../../ui/contracts/oci-storage.ts";',
+  })) {
+    assert.ok(
+      analyze({ ...files, [file]: source }).some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+      file,
+    );
+  }
+});
+
+test("Inventory adapters share the wire projection and its neutral History fields", () => {
+  const wire = "contracts/inventory.ts";
+  const fields = "contracts/history-fields.ts";
+  const bridge = "ui/contracts/inventory.ts";
+  const application = "src/application/inventory/contract.ts";
+  const files = {
+    [wire]: 'import { isOperationId } from "./history-fields.js";',
+    [fields]: "",
+    [bridge]:
+      'export { decodeInventoryPage } from "../../contracts/inventory.js";',
+    [application]:
+      'export type { InventoryPage } from "../../../contracts/inventory.ts";',
+    "src/application/history/contract.ts":
+      'import { isOperationId } from "../../../contracts/history-fields.ts";',
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, source] of Object.entries({
+    [wire]: 'import "../ui/contracts/inventory.js";',
+    [fields]: 'import "./inventory.js";',
+    [bridge]:
+      'export type { InventoryPage } from "../../src/application/inventory/contract.js";',
+    [application]:
+      'export type { InventoryPage } from "../../../ui/contracts/inventory.ts";',
   })) {
     assert.ok(
       analyze({ ...files, [file]: source }).some(

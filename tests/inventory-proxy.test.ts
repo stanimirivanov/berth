@@ -23,7 +23,7 @@ test("Inventory uses shared browser access, separate upstream credentials and an
   const requests: string[] = [];
   const at = "2026-01-01T10:00:00Z";
   const item = {
-    instance: cursor,
+    instance: "10000000-0000-4000-8000-000000000002",
     operation: "20000000-0000-4000-8000-000000000001",
     displayName: "fixture",
     region: "eu-frankfurt-1",
@@ -36,7 +36,7 @@ test("Inventory uses shared browser access, separate upstream credentials and an
     offering: "oci-object-storage-bucket",
     coverage: "incomplete",
     items: [item],
-    next: cursor,
+    next: item.instance,
   };
   const neon = inventoryApi(
     serviceToken,
@@ -123,6 +123,61 @@ test("Inventory suppresses denied requests and upstream errors without forwardin
   assert.equal(oversized.status, 503);
 });
 
+test("Inventory HTTP rejects a malformed retained next cursor before Pages can accept the page", async () => {
+  const page = {
+    offering: "oci-object-storage-bucket",
+    coverage: "complete",
+    items: [
+      {
+        instance: cursor,
+        operation: "20000000-0000-4000-8000-000000000001",
+        displayName: "fixture",
+        region: "eu-frankfurt-1",
+        presence: "verified-present",
+        observedAt: "2024-02-29T10:00:00.123456+00:00",
+        lastVerifiedAt: "2024-02-29T10:00:00.123456+00:00",
+        uncertainty: null,
+      },
+    ],
+    next: cursor,
+  };
+  for (const next of ["fixture-invalid-cursor", cursor]) {
+    const valid = next === cursor;
+    const backend = inventoryApi(
+      serviceToken,
+      retainedInventoryLedger({
+        async query() {
+          return { rows: [{ result: { ...page, next } }] };
+        },
+      }),
+    );
+    const expected = valid ? page : { error: "inventory-unavailable" };
+    const status = valid ? 200 : 503;
+    const upstreamReplies: Response[] = [];
+    const response = await onRequest(
+      {
+        request: new Request(`${site}/api/inventory?limit=1`, {
+          headers: { authorization: `Bearer ${browserToken}` },
+        }),
+        env,
+      },
+      async (input, init) => {
+        const upstream = await backend.fetch(new Request(input, init));
+        upstreamReplies.push(upstream.clone());
+        return upstream;
+      },
+    );
+    assert.equal(upstreamReplies.length, 1);
+    const [upstream] = upstreamReplies;
+    assert.ok(upstream);
+    assert.equal(upstream.status, status);
+    assert.equal(upstream.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await upstream.json(), expected);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), expected);
+  }
+});
+
 test("Pages routes only the two read APIs through Functions and catches nested Inventory misses", async () => {
   const routes = JSON.parse(
     await readFile("ui/public/_routes.json", "utf8"),
@@ -177,4 +232,50 @@ test("Inventory Pages validates successful upstream JSON and removes nonpublic f
   );
   assert.equal(valid.status, 200);
   assert.deepEqual(await valid.json(), page);
+});
+
+test("Inventory Pages rejects a successful upstream reply with invalid History fields or continuation", async () => {
+  const at = "2024-02-29T10:00:00.123456+00:00";
+  const row = {
+    instance: "10000000-0000-0000-0000-000000000002",
+    operation: "20000000-0000-4000-8000-000000000001",
+    displayName: "fixture",
+    region: "eu-frankfurt-1",
+    presence: "verified-present",
+    observedAt: at,
+    lastVerifiedAt: at,
+    uncertainty: null,
+  };
+  const after = "10000000-0000-0000-0000-000000000001";
+  const request = new Request(`${site}/api/inventory?after=${after}&limit=1`, {
+    headers: { authorization: `Bearer ${browserToken}` },
+  });
+  const page = {
+    offering: "oci-object-storage-bucket",
+    coverage: "complete",
+    items: [row],
+    next: row.instance,
+  };
+  for (const result of [
+    { ...page, items: [{ ...row, observedAt: "2026-02-30T10:00:00Z" }] },
+    { ...page, items: [{ ...row, operation: row.instance }] },
+    { ...page, items: [] },
+    { ...page, items: [row, row] },
+    { ...page, next: after },
+    { ...page, next: "00000000-0000-0000-0000-000000000000" },
+  ]) {
+    const response = await onRequest({ request, env }, async () =>
+      Response.json(result),
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "inventory-unavailable" });
+  }
+  const response = await onRequest({ request, env }, async () =>
+    Response.json({
+      ...page,
+      items: [{ ...row, privateProviderId: "fixture" }],
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), page);
 });

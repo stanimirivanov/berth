@@ -152,6 +152,8 @@ export function retainedInventoryLedger(
           "SELECT berth_inventory.inventory_page($1,$2) AS result",
           [after, limit],
         ),
+        after,
+        limit,
       );
     },
   };

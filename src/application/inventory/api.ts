@@ -1,7 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { InventoryReader } from "./contract.ts";
+import {
+  decodeInventoryPage,
+  type InventoryReader,
+  isInventoryCursor,
+} from "./contract.ts";
 
-const cursor = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const tokenShape = /^[A-Za-z0-9_-]{32,128}$/;
 
 /** Authenticate the Inventory service credential, then translate one bounded list request. */
@@ -45,14 +48,14 @@ export function inventoryApi(token: string, reader: InventoryReader) {
             !["after", "limit"].includes(key) ||
             url.searchParams.getAll(key).length !== 1,
         ) ||
-        (after !== null && !cursor.test(after)) ||
+        (after !== null && !isInventoryCursor(after)) ||
         (rawLimit !== null && !/^[1-9][0-9]?$/.test(rawLimit)) ||
         limit > 50
       )
         return reply({ error: "invalid-inventory-request" }, 400);
       try {
         const result = await reader.page(after, limit);
-        return result.items.length <= limit ? reply(result) : unavailable();
+        return reply(decodeInventoryPage(result, after, limit));
       } catch {
         return unavailable();
       }

@@ -7,12 +7,16 @@ The cursor is an opaque canonical UUID. A null `next` ends pagination.
 
 A successful page returns `offering`, `coverage`, `items` and `next`. Each item
 contains `instance`, `displayName`, `region`, `operation`, `presence`,
-`observedAt`, `lastVerifiedAt` and `uncertainty`. Complete coverage with
+`observedAt`, `lastVerifiedAt` and `uncertainty`. Instance IDs use canonical
+UUIDs. Operation IDs and dated observations follow the History UUID v4 and
+calendar timestamp rules. A continuation requires at least one row and, when
+the request supplies `after`, advances beyond that UUID. Complete coverage with
 zero rows on the first page means **No known instances**. Incomplete coverage
-retains any known rows and signals a coverage gap. An unavailable service
-returns `503` with `inventory-unavailable`. Pages returns `401` for denied
-browser credentials and `403` for an unsupported origin. Reads use retained
-SQL evidence and grant no execution authority.
+retains any known rows and signals a coverage gap. An unavailable service or
+invalid retained projection returns `503` with `inventory-unavailable`.
+Pages returns `401` for denied browser credentials and `403` for an
+unsupported origin. Reads use retained SQL evidence and grant no execution
+authority.
 
 ## Bindings and database access
 

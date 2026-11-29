@@ -154,9 +154,10 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     }),
   );
   expect(files.flat().sort()).toEqual([
+    "contracts/history-fields.ts",
+    "contracts/inventory.ts",
     "contracts/oci-storage.ts",
     "edge/history-proxy.ts",
-    "edge/inventory-page.ts",
     "edge/inventory-proxy.ts",
     "edge/oci-storage-proxy.ts",
     "edge/read-proxy.ts",
@@ -180,12 +181,14 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     exclude: [],
   });
 
-  expect(await readFile(join(root, "contracts/oci-storage.ts"), "utf8")).toBe(
-    await readFile(
-      resolve(import.meta.dirname, "../../contracts/oci-storage.ts"),
-      "utf8",
-    ),
-  );
+  for (const file of ["history-fields.ts", "inventory.ts", "oci-storage.ts"]) {
+    expect(await readFile(join(root, "contracts", file), "utf8")).toBe(
+      await readFile(
+        resolve(import.meta.dirname, "../../contracts", file),
+        "utf8",
+      ),
+    );
+  }
 
   const assets = await readdir(join(root, "browser"), { recursive: true });
   const scripts = assets.filter((asset) => asset.endsWith(".js"));

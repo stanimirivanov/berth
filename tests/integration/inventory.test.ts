@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Client } from "pg";
+import { inventoryApi } from "../../src/application/inventory/api.ts";
 import {
   inventoryReader,
   retainedInventoryLedger,
@@ -17,8 +18,7 @@ const bucketA = "ocid1.bucket.oc1..fixtureA";
 const bucketB = "ocid1.bucket.oc1..fixtureB";
 
 /** Create a retained operation with no implied OCI observations. */
-async function operation(owner: Client) {
-  const id = randomUUID();
+async function operation(owner: Client, id = randomUUID()) {
   await owner.query(
     `INSERT INTO berth_ledger.trials(
       operation, compartment, region, namespace, digest, bucket, expires_at,
@@ -250,6 +250,29 @@ test("retained inventory projects identity-bound presence and coverage through a
       items: [],
       next: null,
     });
+
+    const nonHistoryId = await operation(
+      owner,
+      "20000000-0000-1000-8000-000000000001",
+    );
+    await owner.query(
+      `INSERT INTO berth_inventory.instances(id, provider_id, operation, region, display_name)
+       VALUES ('10000000-0000-4000-8000-000000000003','ocid1.bucket.oc1..fixtureC',$1,'eu-frankfurt-1','fixture-bucket')`,
+      [nonHistoryId],
+    );
+    await owner.query(
+      `INSERT INTO berth_inventory.observations(provider_id, observed_at, kind, source)
+       VALUES ('ocid1.bucket.oc1..fixtureC','2024-02-29T10:00:00.123456Z','present','executor')`,
+    );
+    await assert.rejects(hosted.page(), /Invalid Inventory instance/);
+    const token = "i".repeat(40);
+    const response = await inventoryApi(token, hosted).fetch(
+      new Request("https://berth.invalid/api/inventory", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "inventory-unavailable" });
   } finally {
     await reader.end();
     try {
