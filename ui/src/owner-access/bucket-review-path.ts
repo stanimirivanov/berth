@@ -6,3 +6,9 @@ export {
   bucketVerificationPath,
   readBucketReviewName,
 } from "../../contracts/bucket-review-path";
+
+/** Owner teardown is exposed by the action-enabled build. */
+export {
+  bucketTeardownApprovalPath,
+  bucketTeardownReviewPath,
+} from "../../contracts/bucket-teardown";

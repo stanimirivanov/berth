@@ -1,5 +1,12 @@
-import { decodeBucketCancellation } from "../../contracts/bucket-review";
-import { bucketProvisioningStates } from "../../contracts/history-fields";
+import {
+  bucketRequestLimits,
+  decodeBucketCancellation,
+} from "../../contracts/bucket-review";
+import { bucketTeardownLimit } from "../../contracts/bucket-teardown";
+import {
+  bucketProvisioningStates,
+  bucketTeardownStates,
+} from "../../contracts/history-fields";
 import { validTimestamp } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import type { createOwnerSession } from "../owner-access/owner-session";
@@ -16,7 +23,9 @@ function record(value: unknown): Operation {
     typeof item.operation !== "string" ||
     !isOperationId(item.operation) ||
     item.verdict !== "partial" ||
-    (item.kind !== undefined && item.kind !== "bucket-provisioning") ||
+    (item.kind !== undefined &&
+      item.kind !== "bucket-provisioning" &&
+      item.kind !== "bucket-teardown") ||
     !["active", "needs-reconciliation", "succeeded", "failed"].includes(
       item.outcome,
     ) ||
@@ -49,12 +58,33 @@ function record(value: unknown): Operation {
       throw Error();
     }
   }
+  const teardown = item.teardown;
+  if (item.kind === "bucket-teardown") {
+    if (
+      !teardown ||
+      !isOperationId(teardown.provisioning) ||
+      !isOperationId(teardown.instance) ||
+      typeof teardown.name !== "string" ||
+      !bucketTeardownStates.includes(teardown.state) ||
+      !validTimestamp(teardown.changedAt) ||
+      !Number.isSafeInteger(teardown.cleanupRemaining) ||
+      teardown.cleanupRemaining < 0 ||
+      teardown.cleanupRemaining > bucketRequestLimits.cleanup ||
+      (teardown.removedAt !== undefined &&
+        !validTimestamp(teardown.removedAt)) ||
+      (teardown.ownerRemovedAt !== undefined &&
+        !validTimestamp(teardown.ownerRemovedAt)) ||
+      item.budgets?.cleanup?.limit !== bucketTeardownLimit ||
+      item.budgets?.normal?.limit !== 0
+    ) {
+      throw Error();
+    }
+  } else if (teardown !== undefined) {
+    throw Error();
+  }
   for (const key of ["normal", "cleanup", "monitoring", "neon"] as const) {
     const meter = item.budgets?.[key];
-    if (
-      item.kind === "bucket-provisioning" &&
-      (key === "monitoring" || key === "neon")
-    ) {
+    if (item.kind !== undefined && (key === "monitoring" || key === "neon")) {
       if (meter !== undefined) {
         throw Error();
       }
@@ -65,7 +95,8 @@ function record(value: unknown): Operation {
       !Number.isSafeInteger(meter.used) ||
       !Number.isSafeInteger(meter.limit) ||
       meter.used < 0 ||
-      meter.limit < 1 ||
+      meter.limit <
+        (item.kind === "bucket-teardown" && key === "normal" ? 0 : 1) ||
       meter.used > meter.limit
     ) {
       throw Error();

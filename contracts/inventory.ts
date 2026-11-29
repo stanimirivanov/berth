@@ -1,4 +1,9 @@
-import { isOperationId, validTimestamp } from "./history-fields.js";
+import {
+  type BucketTeardownState,
+  bucketTeardownStates,
+  isOperationId,
+  validTimestamp,
+} from "./history-fields.js";
 
 const cursor = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
@@ -42,6 +47,8 @@ export type InventoryInstance = {
   region: string;
   namespace?: string;
   canVerify?: true;
+  canTeardown?: true;
+  teardown?: { operation: string; state: BucketTeardownState };
   observedAt: string;
 } & (
   | {
@@ -74,6 +81,15 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/** Retain only the safe exact link and recorded teardown state from the Inventory response. */
+function decodeTeardownLink(value: unknown) {
+  const { operation, state } = record(value);
+  const match = bucketTeardownStates.find((candidate) => candidate === state);
+  if (!isOperationId(operation) || match === undefined)
+    throw Error("Invalid teardown link");
+  return { operation, state: match };
+}
+
 /** Require evidence that matches the presence state and project only public fields. */
 export function decodeInventoryInstance(value: unknown): InventoryInstance {
   const {
@@ -83,6 +99,8 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
     region,
     namespace,
     canVerify,
+    canTeardown,
+    teardown,
     presence,
     observedAt,
     lastVerifiedAt,
@@ -101,9 +119,12 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
         displayName === "." ||
         displayName === "..")) ||
     (canVerify !== undefined && canVerify !== true) ||
+    (canTeardown !== undefined && canTeardown !== true) ||
     !validTimestamp(observedAt)
   )
     throw Error("Invalid Inventory instance");
+  const operationEvidence =
+    teardown === undefined ? {} : { teardown: decodeTeardownLink(teardown) };
   const identity = {
     instance,
     operation,
@@ -112,6 +133,8 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
     observedAt,
     ...(namespace === undefined ? {} : { namespace }),
     ...(canVerify === true ? { canVerify: true as const } : {}),
+    ...(canTeardown === true ? { canTeardown: true as const } : {}),
+    ...operationEvidence,
   };
   if (
     presence === "verified-present" &&

@@ -17,6 +17,10 @@ import type {
 import { bucketProvisioning } from "../../src/application/bucket-provisioning/provisioning.ts";
 import { bucketRetryActions } from "../../src/application/bucket-provisioning/retry.ts";
 import { bucketProvisioningSchedule } from "../../src/application/bucket-provisioning/scheduled.ts";
+import type {
+  TeardownProvider,
+  TeardownStep,
+} from "../../src/application/bucket-provisioning/teardown.ts";
 import { verifyBucket } from "../../src/application/bucket-provisioning/verification.ts";
 import { retryApi } from "../../src/application/retry/api.ts";
 import { postgresBucketProvisioning } from "../../src/storage/postgres/bucket-provisioning.ts";
@@ -30,8 +34,37 @@ const trigger = "fixture-bucket-provisioning";
 /** A deliberate synthetic provider with no network, credential or object methods. */
 export function bucketProviderFixture() {
   const observations = new Map<string, BucketObservation>();
-  const calls: { action: "create" | "get"; target: BucketTarget }[] = [];
-  const provider: BucketProvider = {
+  const calls: {
+    action: "create" | "get" | TeardownStep;
+    target: BucketTarget;
+  }[] = [];
+  const revisions = new Map<string, string>();
+  const provider: BucketProvider & { teardown: TeardownProvider } = {
+    async teardown(step, target, providerId, revision) {
+      calls.push({ action: step, target });
+      const current = observations.get(target.name);
+      const latest =
+        revisions.get(target.name) ?? `revision-${current?.instance}`;
+      switch (step) {
+        case "identity":
+        case "revision":
+          if (!current) return { kind: "incomplete" };
+          return { kind: "identified", bucket: current, revision: latest };
+        case "objects":
+        case "versions":
+        case "uploads":
+          return { kind: "empty" };
+        case "delete":
+          if (!current || current.id !== providerId || latest !== revision)
+            return { kind: "changed" };
+          observations.delete(target.name);
+          return { kind: "deleted" };
+        case "absence":
+          return current || revision === null
+            ? { kind: "incomplete" }
+            : { kind: "absent", target, providerId, revision };
+      }
+    },
     async create(target, configuration) {
       calls.push({ action: "create", target });
       if (observations.has(target.name)) throw Error("Synthetic collision");
@@ -57,7 +90,7 @@ export function bucketProviderFixture() {
       return result;
     },
   };
-  return { provider, calls, observations };
+  return { provider, calls, observations, revisions };
 }
 
 /** Retain one saved synthetic observation between collection runs. */
@@ -84,7 +117,9 @@ export function savedBucketReviewFixtureReader() {
 /** Install the local schema on the explicitly selected disposable loopback database. */
 export async function bucketProvisioningFixture(
   evidence: ScopedBucketReviewReader = savedBucketReviewFixtureReader(),
-  provider: BucketProvider = bucketProviderFixture().provider,
+  provider: BucketProvider & {
+    teardown?: TeardownProvider;
+  } = bucketProviderFixture().provider,
   leaseMs = 20_000,
   legacyApproval?: { operation: string; name: string; expiresAt: string },
 ) {
@@ -146,6 +181,9 @@ export async function bucketProvisioningFixture(
     await installer.query(
       await readFile(`${migrations}/021_bucket_verification.sql`, "utf8"),
     );
+    await installer.query(
+      await readFile(`${migrations}/022_bucket_teardown.sql`, "utf8"),
+    );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
@@ -155,6 +193,18 @@ export async function bucketProvisioningFixture(
       GRANT SELECT ON berth_bucket.plan, berth_bucket.operation, berth_bucket.delivery,
         berth_bucket.request, berth_bucket.retry TO
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT SELECT ON berth_bucket.teardown, berth_bucket.teardown_request TO
+        berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT INSERT (provisioning, provider_id, reviewed_at, approval_expires_at, execution_expires_at, changed_at)
+        ON berth_bucket.teardown TO berth_bucket_fixture_writer;
+      GRANT INSERT (teardown, step, dispatched_at) ON berth_bucket.teardown_request TO berth_bucket_fixture_writer;
+      GRANT UPDATE (state, approved_at, changed_at, lease, lease_until, revision)
+        ON berth_bucket.teardown TO berth_bucket_fixture_writer;
+      GRANT UPDATE (state, changed_at, lease, lease_until, revision)
+        ON berth_bucket.teardown TO berth_bucket_fixture_removal;
+      GRANT UPDATE (owner_removed_at) ON berth_bucket.teardown TO berth_bucket_fixture_removal;
+      GRANT UPDATE (charged_at, result) ON berth_bucket.teardown_request TO
+        berth_bucket_fixture_writer, berth_bucket_fixture_removal;
       GRANT SELECT ON berth_bucket.verification TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
       GRANT SELECT (operation, observed_at, provider_id) ON berth_bucket.verification TO berth_bucket_fixture_removal;
       GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
@@ -238,6 +288,7 @@ export async function bucketProvisioningFixture(
     const reviewApi = bucketReviewFixtureApi(Date.now, {
       ...workflow,
       cancel: store.cancel,
+      teardown: store.teardown,
       history: store.history,
       inventory: store.inventory,
       verify: verifyBucket(
@@ -283,6 +334,7 @@ export async function bucketProvisioningFixture(
       },
       provider,
       workflow.qualifies,
+      provider.teardown,
     );
     return { api, schedule, recordRemoval: store.recordVerifiedRemoval };
   }

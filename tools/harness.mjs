@@ -13,9 +13,11 @@ const runtimePackages = {
   "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],
   "src/application/bucket-provisioning/retry.ts": [],
   "src/application/bucket-provisioning/verification.ts": [],
+  "src/application/bucket-provisioning/teardown.ts": [],
   "src/storage/postgres/bucket-provisioning.ts": [],
   "src/storage/postgres/bucket-retry.ts": [],
   "src/storage/postgres/bucket-verification.ts": [],
+  "src/storage/postgres/bucket-teardown.ts": [],
   "src/application/bucket-review/api.ts": ["node:crypto"],
   "src/application/bucket-review/contract.ts": [],
   "src/application/bucket-review/review.ts": [],
@@ -70,6 +72,7 @@ const runtimePackages = {
   "src/providers/oci/trial-object.ts": ["node:crypto", "node:stream"],
   "src/providers/oci/bucket.ts": ["alchemy", "effect"],
   "src/providers/oci/client.ts": ["oci-common", "oci-objectstorage"],
+  "src/providers/oci/managed-teardown.ts": [],
   "src/trial/ledger.ts": [],
   "src/trial/checkpoint-index.ts": ["node:crypto", "pg"],
   "src/trial/checkpoint-handler.ts": ["node:crypto"],
@@ -99,6 +102,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/inventory/contract.ts",
     "src/application/retry/continuation.ts",
     "src/application/retry/contract.ts",
+    "src/application/bucket-provisioning/teardown.ts",
   ],
   "src/application/bucket-provisioning/provisioning.ts": [
     "contracts/bucket-review.ts",
@@ -110,6 +114,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   ],
   "src/application/bucket-provisioning/scheduled.ts": [
     "src/application/bucket-provisioning/contract.ts",
+    "src/application/bucket-provisioning/teardown.ts",
     "src/http/bounded-json.ts",
   ],
   "src/application/bucket-provisioning/retry.ts": [
@@ -123,6 +128,31 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/bucket-provisioning/contract.ts",
     "src/http/bounded-json.ts",
   ],
+  "src/application/bucket-provisioning/teardown.ts": [
+    "contracts/bucket-review.ts",
+    "contracts/bucket-teardown.ts",
+    "contracts/history-fields.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/http/bounded-json.ts",
+  ],
+  "src/storage/postgres/bucket-teardown.ts": [
+    "contracts/bucket-review.ts",
+    "contracts/bucket-teardown.ts",
+    "contracts/history-fields.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/bucket-provisioning/teardown.ts",
+    "src/application/history/contract.ts",
+    "src/storage/postgres/bucket-retry.ts",
+  ],
+  "src/providers/oci/managed-teardown.ts": [
+    "contracts/bucket-review-path.ts",
+    "contracts/bucket-teardown.ts",
+    "contracts/history-fields.ts",
+    "contracts/oci-bucket-identity.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/bucket-provisioning/teardown.ts",
+    "src/providers/oci/client.ts",
+  ],
   "src/storage/postgres/bucket-verification.ts": [
     "contracts/inventory.ts",
     "src/application/bucket-provisioning/contract.ts",
@@ -130,6 +160,8 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   ],
   "src/storage/postgres/bucket-provisioning.ts": [
     "contracts/bucket-review.ts",
+    "contracts/bucket-teardown.ts",
+    "contracts/history-fields.ts",
     "contracts/inventory.ts",
     "contracts/oci-storage.ts",
     "src/application/bucket-provisioning/contract.ts",
@@ -137,6 +169,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/history/contract.ts",
     "src/http/bounded-json.ts",
     "src/storage/postgres/bucket-retry.ts",
+    "src/storage/postgres/bucket-teardown.ts",
     "src/storage/postgres/bucket-verification.ts",
   ],
   "src/storage/postgres/bucket-retry.ts": [
@@ -147,6 +180,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   "src/application/bucket-review/api.ts": [
     "contracts/bucket-review-path.ts",
     "contracts/bucket-review.ts",
+    "contracts/bucket-teardown.ts",
     "contracts/history-fields.ts",
     "contracts/inventory.ts",
     "src/http/bounded-json.ts",
@@ -290,12 +324,13 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
 const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/bucket-review-path.ts": "contracts/bucket-review-path.js",
   "ui/contracts/bucket-review.ts": "contracts/bucket-review.js",
+  "ui/contracts/bucket-teardown.ts": "contracts/bucket-teardown.js",
   "ui/contracts/history-fields.ts": "contracts/history-fields.js",
   "ui/contracts/inventory.ts": "contracts/inventory.js",
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:bucket-review(?:-path)?|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;
@@ -306,6 +341,7 @@ const bucketReviewFixture = "scripts/bucket-review-fixtures.ts";
 const bucketReviewFixtureImports = [
   "contracts/bucket-review-path.ts",
   "contracts/bucket-review.ts",
+  "contracts/bucket-teardown.ts",
   "contracts/inventory.ts",
   "contracts/oci-storage.ts",
   "src/application/bucket-review/api.ts",

@@ -36,3 +36,7 @@
 @if (consoleUrl(); as url) {
   <p><a href="{{ url }}" rel="noreferrer">Open {{ row.displayName }} in OCI Console</a></p>
 }
+
+@if (row.teardown; as teardown) {
+  <p><a href="/operations" [routerLink]="['/operations', teardown.operation]">Review teardown of {{ row.displayName }}</a></p>
+}

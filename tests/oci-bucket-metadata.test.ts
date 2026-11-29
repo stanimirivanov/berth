@@ -8,6 +8,7 @@ import {
   bucketClient,
   safeBucketSdk,
 } from "../src/providers/oci/client.ts";
+import { managedBucketTeardown } from "../src/providers/oci/managed-teardown.ts";
 import { dispatcher, FakeOci, intent } from "./fakes/oci.ts";
 
 test("real SDK requests opt-in bucket metadata through read and conditional teardown", async () => {
@@ -113,4 +114,135 @@ test("missing unknown or enabled auto-tiering blocks reads and deletion with a s
       );
     assert.equal(fake.deletes, 0);
   }
+});
+
+test("managed teardown uses each pinned SDK listing and sends only a revision-bound DELETE", async () => {
+  const target = {
+    tenancy: "synthetic-tenancy",
+    compartment: intent.compartment,
+    namespace: intent.namespace,
+    region: intent.region,
+    name: "Fixture.ManagedTeardown",
+    instance: intent.marker,
+  };
+  const id = "ocid1.bucket.oc1.eu-frankfurt-1.synthetic_managed_teardown";
+  const revision = "fixture-managed-revision";
+  const location = `/n/${target.namespace}/b/${target.name}`;
+  const seen: HttpRequest[] = [];
+  let contents:
+    | "empty"
+    | "version"
+    | "upload"
+    | "incomplete"
+    | "denied-absence" = "empty";
+  let deleteStatus = 204;
+  let deleted = false;
+  const provider = managedBucketTeardown(target, () =>
+    safeBucketSdk({
+      async send(request) {
+        seen.push(request);
+        const url = new URL(request.uri);
+        assert.equal(
+          url.hostname,
+          `objectstorage.${target.region}.oraclecloud.com`,
+        );
+        if (url.pathname === location && request.method === "DELETE") {
+          assert.equal(request.headers.get("if-match"), revision);
+          deleted = deleteStatus === 204;
+          return new Response(null, { status: deleteStatus });
+        }
+        assert.equal(request.method, "GET");
+        if (url.pathname === location) {
+          return Response.json(
+            {
+              id,
+              etag: revision,
+              name: target.name,
+              namespace: target.namespace,
+              compartmentId: target.compartment,
+              freeformTags: { "berth-marker": target.instance },
+              publicAccessType: "NoPublicAccess",
+              storageTier: "Standard",
+            },
+            { headers: { etag: revision } },
+          );
+        }
+        if (url.pathname === `${location}/o`) {
+          return Response.json(
+            contents === "incomplete"
+              ? { objects: [], nextStartWith: "more" }
+              : { objects: [] },
+          );
+        }
+        if (url.pathname === `${location}/objectversions`) {
+          return Response.json({
+            items:
+              contents === "version"
+                ? [
+                    {
+                      name: "old",
+                      versionId: "version-1",
+                      isDeleteMarker: true,
+                    },
+                  ]
+                : [],
+          });
+        }
+        if (url.pathname === `${location}/u`) {
+          return Response.json(
+            contents === "upload"
+              ? [
+                  {
+                    namespace: target.namespace,
+                    bucket: target.name,
+                    object: "pending",
+                    uploadId: "fixture-upload",
+                    timeCreated: "2026-11-29T14:00:00Z",
+                  },
+                ]
+              : [],
+          );
+        }
+        assert.equal(url.pathname, `/n/${target.namespace}/b`);
+        assert.equal(url.searchParams.get("compartmentId"), target.compartment);
+        assert.equal(deleted, true);
+        return contents === "denied-absence"
+          ? new Response(null, { status: 404 })
+          : Response.json([]);
+      },
+    }),
+  );
+  const signal = AbortSignal.timeout(1000);
+  const observe = (step: Parameters<typeof provider>[0], etag = revision) =>
+    provider(step, target, id, etag, signal);
+  assert.deepEqual(await observe("identity"), {
+    kind: "identified",
+    bucket: { ...target, id, access: "NoPublicAccess", tier: "Standard" },
+    revision,
+  });
+  for (const step of ["objects", "versions", "uploads"] as const) {
+    assert.deepEqual(await observe(step), { kind: "empty" });
+  }
+  contents = "version";
+  assert.deepEqual(await observe("versions"), { kind: "nonempty" });
+  contents = "upload";
+  assert.deepEqual(await observe("uploads"), { kind: "nonempty" });
+  contents = "incomplete";
+  assert.deepEqual(await observe("objects"), { kind: "incomplete" });
+  deleteStatus = 409;
+  assert.deepEqual(await observe("delete"), { kind: "rejected" });
+  deleteStatus = 412;
+  assert.deepEqual(await observe("delete"), { kind: "changed" });
+  deleteStatus = 204;
+  assert.deepEqual(await observe("delete"), { kind: "deleted" });
+  assert.deepEqual(await observe("absence"), {
+    kind: "absent",
+    target,
+    providerId: id,
+    revision,
+  });
+  contents = "denied-absence";
+  await assert.rejects(() => observe("absence"), BucketFailure);
+  assert.equal(seen.filter((request) => request.method === "DELETE").length, 3);
+  assert.equal(seen.length, 12);
 });

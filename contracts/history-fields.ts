@@ -34,3 +34,23 @@ export const bucketProvisioningStates = [
 
 /** The History status of pending or concluded pre-create provisioning. */
 export type BucketProvisioningState = (typeof bucketProvisioningStates)[number];
+
+/** Persist closed diagnostics and never surface provider exception details. */
+export const bucketTeardownStates = [
+  "queued",
+  "checking",
+  "deleting",
+  "verifying",
+  "removed",
+  "objects-present",
+  "versions-present",
+  "uploads-present",
+  "inspection-inconclusive",
+  "identity-changed",
+  "provider-rejected",
+  "removal-unconfirmed",
+  "expired",
+] as const;
+
+/** Current retained step or reason no additional work is authorized. */
+export type BucketTeardownState = (typeof bucketTeardownStates)[number];

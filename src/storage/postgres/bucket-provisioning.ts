@@ -1,4 +1,6 @@
 import { bucketRequestLimits } from "../../../contracts/bucket-review.ts";
+import { bucketTeardownLimit } from "../../../contracts/bucket-teardown.ts";
+import type { BucketTeardownState } from "../../../contracts/history-fields.ts";
 import type {
   InventoryInstance,
   VerificationUncertainty,
@@ -12,6 +14,7 @@ import {
   type ProvisioningStore,
   type SavedBucketPlan,
   sameBucketScope,
+  type VerifiedBucketRemoval,
 } from "../../application/bucket-provisioning/contract.ts";
 import type { RequestActivity } from "../../application/bucket-review/contract.ts";
 import type { HistoryDetail } from "../../application/history/contract.ts";
@@ -19,6 +22,13 @@ import type { HistoryDetail } from "../../application/history/contract.ts";
 import { untilAborted } from "../../http/bounded-json.ts";
 
 import { type BucketDatabase, postgresBucketRetry } from "./bucket-retry.ts";
+import {
+  activeBucketTeardown,
+  bucketTeardownHistory,
+  expireBucketTeardown,
+  postgresBucketTeardown,
+  spentBucketCleanup,
+} from "./bucket-teardown.ts";
 import {
   bucketCanObserve,
   postgresBucketVerification,
@@ -66,16 +76,21 @@ interface OperationRow {
   spent: number;
   unresolved: number;
   mutations: number;
+  cleanup_spent: number;
+  teardown_id: string | null;
+  teardown_state: BucketTeardownState | null;
+  teardown_changed_at: Date | null;
 }
 
 const { operation: normalLimit, cleanup: cleanupLimit } = bucketRequestLimits;
 const operationProjection = `
   SELECT o.*, p.region, p.namespace, p.compartment, p.execution_expires_at AS expires_at,
-    r.spent, r.unresolved, r.mutations,
+    r.spent, r.unresolved, r.mutations, (${spentBucketCleanup}) AS cleanup_spent,
     evidence.last_verified_at,
     failed.started_at AS verification_failed_at,
     COALESCE(failed.result, 'verification-unavailable') AS verification_failure,
-    (${bucketCanObserve}) AS can_verify
+    (${bucketCanObserve}) AS can_verify,
+    teardown.id AS teardown_id, teardown.state AS teardown_state, teardown.changed_at AS teardown_changed_at
   FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
   CROSS JOIN LATERAL (
     SELECT (count(*) FILTER (WHERE a.scope IS DISTINCT FROM 'after-expiry')
@@ -99,6 +114,11 @@ const operationProjection = `
     ORDER BY started_at DESC, id DESC LIMIT 1
   ) failed ON failed.result IS DISTINCT FROM 'verified-present'
     AND (evidence.last_verified_at IS NULL OR failed.started_at > evidence.last_verified_at)
+  LEFT JOIN LATERAL (
+    SELECT id, state, changed_at FROM berth_bucket.teardown
+    WHERE provisioning = o.id AND approved_at IS NOT NULL
+    ORDER BY approved_at DESC, id DESC LIMIT 1
+  ) teardown ON true
 `;
 const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
   p.reviewed_at, p.expires_at, p.execution_expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
@@ -171,7 +191,7 @@ function history(row: OperationRow, detail = false): HistoryDetail {
     verdict: "partial",
     budgets: {
       normal: { used: row.spent, limit: normalLimit },
-      cleanup: { used: 0, limit: cleanupLimit },
+      cleanup: { used: row.cleanup_spent, limit: cleanupLimit },
     },
     unresolved: { requests: row.unresolved, mutations: row.mutations },
   };
@@ -181,19 +201,46 @@ function history(row: OperationRow, detail = false): HistoryDetail {
 function instance(row: OperationRow, scope: BucketScope): InventoryInstance {
   const verifiedAt = row.last_verified_at;
   const failed = row.verification_failed_at;
-  const uncertainty = failed ? row.verification_failure : null;
+  const state = row.teardown_state;
+  const removalPending =
+    state === "deleting" ||
+    state === "verifying" ||
+    state === "removal-unconfirmed";
+  const presenceChanged =
+    state === "identity-changed" &&
+    row.teardown_changed_at &&
+    (!verifiedAt || row.teardown_changed_at > verifiedAt);
+  const uncertainty = removalPending
+    ? "delete-unresolved"
+    : presenceChanged
+      ? "verification-mismatch"
+      : failed
+        ? row.verification_failure
+        : null;
+  const sameScope =
+    row.namespace === scope.namespace &&
+    row.region === scope.region &&
+    row.compartment === scope.compartment;
+  const observedAt =
+    removalPending || presenceChanged ? row.teardown_changed_at : failed;
+  const canTeardown =
+    sameScope &&
+    verifiedAt &&
+    cleanupLimit - row.cleanup_spent >= bucketTeardownLimit &&
+    state !== "queued" &&
+    state !== "checking" &&
+    !removalPending;
   const identity = {
     instance: row.instance,
     operation: row.id,
     displayName: row.name,
     region: row.region,
     namespace: row.namespace,
-    observedAt: (failed ?? verifiedAt ?? row.changed_at).toISOString(),
-    ...(row.can_verify &&
-    row.namespace === scope.namespace &&
-    row.region === scope.region &&
-    row.compartment === scope.compartment
-      ? { canVerify: true as const }
+    observedAt: (observedAt ?? verifiedAt ?? row.changed_at).toISOString(),
+    ...(row.can_verify && sameScope ? { canVerify: true as const } : {}),
+    ...(canTeardown ? { canTeardown: true as const } : {}),
+    ...(state && row.teardown_id
+      ? { teardown: { state, operation: row.teardown_id } }
       : {}),
   };
   return verifiedAt === null || uncertainty !== null
@@ -259,12 +306,12 @@ async function activity(
     dispatched_at: Date;
   }>(
     `SELECT * FROM (
-      SELECT r.id, CASE WHEN a.scope = 'after-expiry' THEN a.id ELSE r.operation END AS reserve,
+      SELECT r.id, (CASE WHEN a.scope = 'after-expiry' THEN a.id ELSE r.operation END)::text AS reserve,
         r.dispatched_at, r.charged_at
         FROM berth_bucket.request r JOIN berth_bucket.operation o ON o.id = r.operation
         LEFT JOIN berth_bucket.retry a ON a.id = r.retry WHERE o.tenancy = $1
       UNION ALL
-      SELECT c.id, CASE WHEN c.scope = 'original-window' THEN c.operation END, c.started_at,
+      SELECT c.id, (CASE WHEN c.scope = 'original-window' THEN c.operation END)::text, c.started_at,
         CASE WHEN c.proof->>'kind' <> 'inconclusive' THEN c.observed_at END
         FROM berth_bucket.retry c JOIN berth_bucket.operation o ON o.id = c.operation WHERE o.tenancy = $1
       UNION ALL
@@ -272,6 +319,10 @@ async function activity(
         CASE WHEN v.result IN ('verified-present','verification-inconclusive','verification-mismatch','verification-stale')
           THEN v.settled_at END
         FROM berth_bucket.verification v JOIN berth_bucket.operation o ON o.id = v.operation WHERE o.tenancy = $1
+      UNION ALL
+      SELECT r.id, t.provisioning::text || '-cleanup', r.dispatched_at, r.charged_at
+        FROM berth_bucket.teardown_request r JOIN berth_bucket.teardown t ON t.id = r.teardown
+        JOIN berth_bucket.operation o ON o.id = t.provisioning WHERE o.tenancy = $1
       ) charges WHERE charged_at IS NULL OR charged_at >= $2 OR reserve::text = ANY($3::text[]) LIMIT 100001`,
     [tenancy, periodStart, activeReserves.map(({ id }) => id)],
   );
@@ -323,7 +374,7 @@ export function postgresBucketProvisioning(
   /** Public projections can only read this ledger, including under the disposable fixture login. */
   function readOnly<T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T> {
     return connections.read(async (sql) => {
-      await sql.query("BEGIN READ ONLY");
+      await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       try {
         return await work(sql);
       } finally {
@@ -395,8 +446,60 @@ export function postgresBucketProvisioning(
     },
   });
 
+  /** Record trusted evidence only for the exact saved identity, including after a name is reused. */
+  async function recordRemoval(
+    sql: BucketDatabase,
+    evidence: VerifiedBucketRemoval,
+  ): Promise<boolean> {
+    const { target, providerId, observedAt, presence } = evidence;
+    if (
+      presence !== "verified-absent" ||
+      target.tenancy !== tenancy ||
+      target.namespace !== namespace ||
+      target.region !== region ||
+      target.compartment !== compartment
+    )
+      return false;
+    const result = await sql.query(
+      `UPDATE berth_bucket.operation o SET removed_at = $6, removal = $7
+        FROM berth_bucket.plan p WHERE p.id = o.plan AND o.instance = $1
+          AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
+          AND o.provider_id = $8 AND o.name = $9 AND o.removed_at IS NULL
+          AND $6 > GREATEST(o.retry_verified_at, o.verified_at,
+            (SELECT max(observed_at) FROM berth_bucket.verification v WHERE v.operation = o.id AND v.provider_id = $8))
+          AND $6 <= clock_timestamp()`,
+      [
+        target.instance,
+        tenancy,
+        namespace,
+        region,
+        compartment,
+        observedAt,
+        evidence,
+        providerId,
+        target.name,
+      ],
+    );
+    return result.rowCount === 1;
+  }
+
+  const teardown = postgresBucketTeardown(
+    scope,
+    async (work) =>
+      transaction(async (sql) => {
+        await expire(sql);
+        await retry.expire(sql);
+        await expireBucketTeardown(sql, tenancy);
+        return work(sql);
+      }),
+    (work) => transaction(work, connections.removal),
+    recordRemoval,
+    leaseMs,
+  );
+
   return {
     retry,
+    teardown,
     verification: postgresBucketVerification(
       scope,
       transaction,
@@ -425,6 +528,7 @@ export function postgresBucketProvisioning(
       return transaction(async (sql) => {
         await expire(sql);
         await retry.expire(sql);
+        await expireBucketTeardown(sql, tenancy);
         const time = await sql.query<{ now: Date }>(
           "SELECT clock_timestamp() AS now",
         );
@@ -498,6 +602,7 @@ export function postgresBucketProvisioning(
                 SELECT id, tenancy, name FROM berth_bucket.plan WHERE id = $1
                   AND (tenancy, namespace, region, compartment) = ($2,$3,$4,$5)
                   AND name = $6 AND LEAST(expires_at, execution_expires_at, $7::timestamptz) > clock_timestamp()
+                  AND NOT EXISTS (${activeBucketTeardown})
                 ON CONFLICT DO NOTHING RETURNING id`,
               [
                 plan.id,
@@ -702,39 +807,28 @@ export function postgresBucketProvisioning(
         return true;
       });
     },
-    /** Release the name and cleanup hold only on newer absence evidence for the original instance. */
+    /** Release the name and cleanup hold only on newer independent absence evidence. */
     recordVerifiedRemoval(evidence) {
       return transaction(async (sql) => {
-        const { target, providerId, observedAt, presence } = evidence;
-        if (
-          presence !== "verified-absent" ||
-          target.tenancy !== tenancy ||
-          target.namespace !== namespace ||
-          target.region !== region ||
-          target.compartment !== compartment
-        )
-          return false;
-        const result = await sql.query(
-          `UPDATE berth_bucket.operation o SET removed_at = $6, removal = $7
-            FROM berth_bucket.plan p WHERE p.id = o.plan AND o.instance = $1
-              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
-              AND o.provider_id = $8 AND o.name = $9 AND o.removed_at IS NULL
-              AND $6 > GREATEST(o.retry_verified_at, o.verified_at,
-                (SELECT max(observed_at) FROM berth_bucket.verification v WHERE v.operation = o.id AND v.provider_id = $8))
-              AND $6 <= clock_timestamp()`,
-          [
-            target.instance,
-            tenancy,
-            namespace,
-            region,
-            compartment,
-            observedAt,
-            evidence,
-            providerId,
-            target.name,
-          ],
+        const active = await sql.query(
+          `SELECT FROM berth_bucket.teardown t JOIN berth_bucket.operation o ON o.id = t.provisioning
+            WHERE o.instance = $1 AND t.state IN ('checking','deleting','verifying')
+              AND t.lease_until > clock_timestamp()`,
+          [evidence.target.instance],
         );
-        return result.rowCount === 1;
+        if (active.rowCount || !(await recordRemoval(sql, evidence)))
+          return false;
+        await sql.query(
+          `UPDATE berth_bucket.teardown t SET owner_removed_at = $2
+            WHERE t.id = (
+              SELECT recent.id FROM berth_bucket.teardown recent
+                JOIN berth_bucket.operation o ON o.id = recent.provisioning
+                WHERE o.instance = $1 AND recent.approved_at <= $2 AND recent.state <> 'removed'
+                ORDER BY recent.approved_at DESC, recent.id DESC LIMIT 1
+            )`,
+          [evidence.target.instance, evidence.observedAt],
+        );
+        return true;
       }, connections.removal);
     },
     history: {
@@ -745,19 +839,51 @@ export function postgresBucketProvisioning(
           if (before !== null) {
             // Keep PostgreSQL's microsecond precision for the keyset boundary.
             const anchor = await sql.query<{ approved_at: string }>(
-              "SELECT approved_at::text FROM berth_bucket.operation WHERE tenancy = $1 AND id = $2",
+              `SELECT approved_at::text FROM berth_bucket.operation WHERE tenancy = $1 AND id = $2
+              UNION ALL
+              SELECT t.approved_at::text FROM berth_bucket.teardown t
+                JOIN berth_bucket.operation o ON o.id = t.provisioning
+                WHERE o.tenancy = $1 AND t.id = $2 AND t.approved_at IS NOT NULL`,
               [tenancy, before],
             );
             approvedAt = anchor.rows[0]?.approved_at;
             if (approvedAt === undefined) throw Error("Unknown History cursor");
           }
-          const { rows } = await sql.query<OperationRow>(
-            operationProjection +
-              `WHERE o.tenancy = $1 AND ($2::uuid IS NULL OR (o.approved_at, o.id) < ($3::timestamptz, $2))
-                ORDER BY o.approved_at DESC, o.id DESC LIMIT $4`,
+          const { rows } = await sql.query<{ id: string; teardown: boolean }>(
+            `SELECT id, teardown FROM (
+               SELECT id, approved_at, false AS teardown FROM berth_bucket.operation WHERE tenancy = $1
+               UNION ALL
+               SELECT t.id, t.approved_at, true FROM berth_bucket.teardown t JOIN berth_bucket.operation o ON o.id = t.provisioning
+                 WHERE o.tenancy = $1 AND t.approved_at IS NOT NULL
+             ) entries WHERE $2::uuid IS NULL OR (approved_at, id) < ($3::timestamptz, $2)
+             ORDER BY approved_at DESC, id DESC LIMIT $4`,
             [tenancy, before, approvedAt, limit + 1],
           );
-          const items = rows.slice(0, limit).map((row) => history(row));
+          const selected = rows.slice(0, limit);
+          const provision = await sql.query<OperationRow>(
+            operationProjection +
+              "WHERE o.tenancy = $1 AND o.id = ANY($2::uuid[])",
+            [
+              tenancy,
+              selected.filter((row) => !row.teardown).map(({ id }) => id),
+            ],
+          );
+          const teardownRecords = await bucketTeardownHistory(
+            sql,
+            tenancy,
+            selected.filter((row) => row.teardown).map(({ id }) => id),
+          );
+          const indexed = new Map(
+            [
+              ...provision.rows.map((row) => history(row)),
+              ...teardownRecords,
+            ].map((record) => [record.operation, record]),
+          );
+          const items = selected.map(({ id }) => {
+            const record = indexed.get(id);
+            if (!record) throw Error("Missing retained operation");
+            return record;
+          });
           return {
             items,
             next:
@@ -772,7 +898,11 @@ export function postgresBucketProvisioning(
             `${operationProjection}WHERE o.tenancy = $1 AND o.id = $2`,
             [tenancy, operation],
           );
-          return rows[0] ? history(rows[0], true) : null;
+          if (rows[0]) return history(rows[0], true);
+          const records = await bucketTeardownHistory(sql, tenancy, [
+            operation,
+          ]);
+          return records[0] ?? null;
         });
       },
     },

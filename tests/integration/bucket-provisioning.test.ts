@@ -2329,3 +2329,647 @@ test("Verify admits only a normal request beyond existing holds and keeps the sa
   assert.deepEqual(await inventoryFor(api, operation), result.item);
   assert.equal(fake.calls.length, calls + 1);
 });
+
+test("an owner can separately approve exact bucket teardown without current shared headroom", async (t) => {
+  let canProvision = true;
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        return canProvision ? evidence : { ...evidence, allowances: null };
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const created = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  await schedule.fetch(bucketScheduleRequest());
+  assert.equal((await detail(api, created.operation)).outcome, "succeeded");
+  const target = fake.calls[0]?.target;
+  assert.ok(target);
+  canProvision = false;
+
+  const teardownReview = "/api/inventory/teardown-review";
+  const teardownApproval = "/api/inventory/teardown-approval";
+  const review = await api.fetch(
+    ownerRequest(teardownReview, { instance: target.instance }),
+  );
+  assert.equal(review.status, 200);
+  const plan = await review.json();
+  assert.equal(plan.instance, target.instance);
+  assert.equal(plan.provisioning, created.operation);
+  assert.equal(plan.name, bucketName);
+  assert.equal(plan.namespace, target.namespace);
+  assert.equal(plan.region, target.region);
+  assert.equal(plan.requestLimit, 7);
+  assert.equal(plan.cleanupRemaining, 40);
+  assert.ok(Date.parse(plan.reviewedAt) < Date.parse(plan.approvalExpiresAt));
+  assert.ok(
+    Date.parse(plan.approvalExpiresAt) < Date.parse(plan.executionExpiresAt),
+  );
+  assert.equal(fake.calls.length, 2);
+  assert.equal(
+    (
+      await api.fetch(
+        ownerRequest(teardownApproval, {
+          plan: plan.id,
+          instance: target.instance,
+        }),
+      )
+    ).status,
+    400,
+  );
+  const crossOrigin = ownerRequest(teardownApproval, { plan: plan.id });
+  crossOrigin.headers.set("origin", "https://another-origin.invalid");
+  assert.equal((await api.fetch(crossOrigin)).status, 403);
+  const reloaded = fixture.restart().api;
+  const approvals = await Promise.all([
+    api.fetch(ownerRequest(teardownApproval, { plan: plan.id })),
+    reloaded.fetch(ownerRequest(teardownApproval, { plan: plan.id })),
+  ]);
+  assert.deepEqual(
+    approvals.map(({ status }) => status),
+    [200, 200],
+  );
+  const receipt = await approvals[0]?.json();
+  assert.deepEqual(await approvals[1]?.json(), receipt);
+  assert.notEqual(receipt.operation, created.operation);
+  const history = await detail(reloaded, receipt.operation);
+  assert.equal(history.kind, "bucket-teardown");
+  assert.equal(history.outcome, "active");
+  assert.equal(history.teardown.provisioning, created.operation);
+  assert.equal(history.teardown.instance, target.instance);
+  assert.deepEqual(history.budgets.cleanup, { used: 0, limit: 7 });
+  assert.deepEqual((await detail(api, created.operation)).budgets.cleanup, {
+    used: 0,
+    limit: 40,
+  });
+});
+
+/** Provision and separately approve one instance through the ordinary owner and schedule routes. */
+async function approveTeardown(
+  workflow: ReturnType<
+    Awaited<ReturnType<typeof bucketProvisioningFixture>>["restart"]
+  >,
+) {
+  const { api, schedule } = workflow;
+  const { approval } = await offer(api);
+  const created = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  for (const phase of ["created", "verified"]) {
+    assert.deepEqual(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+      { phase },
+    );
+  }
+  const row = (
+    await (await api.fetch(ownerRequest("/api/inventory"))).json()
+  ).items.find(
+    (item: { operation: string }) => item.operation === created.operation,
+  );
+  assert.ok(row);
+  const review = await api.fetch(
+    ownerRequest("/api/inventory/teardown-review", { instance: row.instance }),
+  );
+  assert.equal(review.status, 200);
+  const plan = await review.json();
+  const response = await api.fetch(
+    ownerRequest("/api/inventory/teardown-approval", { plan: plan.id }),
+  );
+  assert.equal(response.status, 200);
+  const receipt = await response.json();
+  return { row, plan, operation: receipt.operation };
+}
+
+test("a restarted schedule removes only the checked revision and retains exact dated History after verified absence", async (t) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  t.after(() => fixture.close());
+  const { row, operation } = await approveTeardown(fixture.restart());
+  const { api, schedule } = fixture.restart();
+  const delivery = bucketScheduleRequest();
+  const duplicate = delivery.clone();
+  const results = await Promise.all([
+    schedule.fetch(delivery),
+    schedule.fetch(duplicate),
+  ]);
+  assert.deepEqual(
+    (
+      await Promise.all(
+        results.map(async (response) => (await response.json()).phase),
+      )
+    ).sort(),
+    ["idle", "removed"],
+  );
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    [
+      "create",
+      "get",
+      "identity",
+      "objects",
+      "versions",
+      "uploads",
+      "revision",
+      "delete",
+      "absence",
+    ],
+  );
+  assert.ok(fake.calls.every(({ target }) => target.instance === row.instance));
+  assert.equal(fake.observations.has(bucketName), false);
+  const inventory = await (
+    await api.fetch(ownerRequest("/api/inventory"))
+  ).json();
+  assert.ok(
+    !inventory.items.some(
+      (item: { instance: string }) => item.instance === row.instance,
+    ),
+  );
+  const record = await detail(api, operation);
+  assert.equal(record.kind, "bucket-teardown");
+  assert.equal(record.outcome, "succeeded");
+  assert.equal(record.verdict, "partial");
+  assert.equal(record.teardown.state, "removed");
+  assert.ok(
+    Date.parse(record.teardown.removedAt) >= Date.parse(record.startedAt),
+  );
+  assert.deepEqual(record.budgets.cleanup, { used: 7, limit: 7 });
+  const original = await detail(api, row.operation);
+  assert.deepEqual(original.budgets.cleanup, { used: 7, limit: 40 });
+  assert.equal(original.outcome, "succeeded");
+  const replacement = await offer(api);
+  const receipt = await (
+    await api.fetch(
+      ownerRequest(approvalPath, { plan: replacement.approval.id }),
+    )
+  ).json();
+  assert.notEqual(receipt.operation, row.operation);
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "created" },
+  );
+  assert.notEqual(fake.calls.at(-1)?.target.instance, row.instance);
+});
+
+test("a retained version blocks deletion and invalidates an offer reviewed before the blocker", async (t) => {
+  const fake = bucketProviderFixture();
+  let blocked = true;
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async teardown(step, ...args) {
+      const response = await fake.provider.teardown(step, ...args);
+      return blocked && step === "versions" ? { kind: "nonempty" } : response;
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const created = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  await schedule.fetch(bucketScheduleRequest());
+  const target = fake.calls[0]?.target;
+  assert.ok(target);
+  const review = () =>
+    api.fetch(
+      ownerRequest("/api/inventory/teardown-review", {
+        instance: target.instance,
+      }),
+    );
+  const approvalFor = (plan: string) =>
+    api.fetch(ownerRequest("/api/inventory/teardown-approval", { plan }));
+  const current = await (await review()).json();
+  const stale = await (await review()).json();
+  const receipt = await (await approvalFor(current.id)).json();
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "versions-present" },
+  );
+  assert.equal(fake.observations.has(bucketName), true);
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    ["create", "get", "identity", "objects", "versions"],
+  );
+  assert.equal((await detail(api, receipt.operation)).outcome, "failed");
+  assert.equal((await detail(api, created.operation)).budgets.cleanup.used, 3);
+  blocked = false;
+  assert.equal((await approvalFor(stale.id)).status, 409);
+  const fresh = await (await review()).json();
+  assert.equal(fresh.cleanupRemaining, 37);
+  assert.equal((await approvalFor(fresh.id)).status, 200);
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "removed" },
+  );
+});
+
+test("a lost DELETE response holds the tenancy and exact Inventory row until trusted owner removal evidence", async (t) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async teardown(step, ...args) {
+      const response = await fake.provider.teardown(step, ...args);
+      if (step === "delete") throw Error("Synthetic response loss");
+      return response;
+    },
+  });
+  t.after(() => fixture.close());
+  const { row, operation } = await approveTeardown(fixture.restart());
+  const { api, schedule, recordRemoval } = fixture.restart();
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "removal-unconfirmed" },
+  );
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  assert.equal(
+    fake.calls.filter(({ action }) => action === "delete").length,
+    1,
+  );
+  assert.equal(
+    fake.calls.filter(({ action }) => action === "absence").length,
+    0,
+  );
+  const unresolved = await detail(api, operation);
+  assert.deepEqual(unresolved.unresolved, { requests: 1, mutations: 1 });
+  assert.equal(unresolved.outcome, "needs-reconciliation");
+  const current = (
+    await (await api.fetch(ownerRequest("/api/inventory"))).json()
+  ).items.find((item: { instance: string }) => item.instance === row.instance);
+  assert.equal(current.presence, "uncertain");
+  assert.equal(current.uncertainty, "delete-unresolved");
+  assert.equal(current.teardown.operation, operation);
+  assert.equal(
+    (
+      await api.fetch(
+        ownerRequest("/api/inventory/teardown-review", {
+          instance: row.instance,
+        }),
+      )
+    ).status,
+    409,
+  );
+  const competing = await offer(api, "Fixture.DuringDeletion");
+  assert.equal(
+    (
+      await api.fetch(
+        ownerRequest(approvalPath, { plan: competing.approval.id }),
+      )
+    ).status,
+    409,
+  );
+
+  const target = fake.calls[0]?.target;
+  assert.ok(target);
+  const providerId = `ocid1.bucket.oc1.eu-frankfurt-1.${target.instance}`;
+  const observedAt = new Date(fixture.now()).toISOString();
+  assert.equal(
+    await recordRemoval({
+      target: { ...target, instance: operation },
+      providerId,
+      observedAt,
+      presence: "verified-absent",
+    }),
+    false,
+  );
+  assert.equal(
+    await recordRemoval({
+      target,
+      providerId,
+      observedAt,
+      presence: "verified-absent",
+    }),
+    true,
+  );
+  const retained = await detail(api, operation);
+  assert.equal(retained.outcome, "needs-reconciliation");
+  assert.equal(retained.teardown.ownerRemovedAt, observedAt);
+  assert.equal(
+    (await (await api.fetch(ownerRequest("/api/inventory"))).json()).items.some(
+      (item: { instance: string }) => item.instance === row.instance,
+    ),
+    false,
+  );
+  assert.equal(
+    (
+      await api.fetch(
+        ownerRequest(approvalPath, { plan: competing.approval.id }),
+      )
+    ).status,
+    200,
+  );
+});
+
+test("teardown leaves the verified bucket untouched for each content or preflight blocker", async (t) => {
+  for (const [step, kind, expected] of [
+    ["objects", "nonempty", "objects-present"],
+    ["uploads", "nonempty", "uploads-present"],
+    ["objects", "incomplete", "inspection-inconclusive"],
+    ["versions", "incomplete", "inspection-inconclusive"],
+    ["uploads", "incomplete", "inspection-inconclusive"],
+    ["identity", "changed", "identity-changed"],
+  ] as const) {
+    await t.test(`${step} ${kind}`, async () => {
+      const fake = bucketProviderFixture();
+      const fixture = await bucketProvisioningFixture(undefined, {
+        ...fake.provider,
+        async teardown(action, ...args) {
+          const response = await fake.provider.teardown(action, ...args);
+          return action === step ? { kind } : response;
+        },
+      });
+      try {
+        const workflow = fixture.restart();
+        const { row, operation } = await approveTeardown(workflow);
+        assert.deepEqual(
+          await (await workflow.schedule.fetch(bucketScheduleRequest())).json(),
+          { phase: expected },
+        );
+        const history = await detail(workflow.api, operation);
+        assert.equal(history.teardown.state, expected);
+        assert.equal(history.outcome, "failed");
+        assert.equal(fake.observations.get(bucketName)?.instance, row.instance);
+        assert.equal(
+          fake.calls.some(({ action }) => action === "delete"),
+          false,
+        );
+      } finally {
+        await fixture.close();
+      }
+    });
+  }
+});
+
+test("post-check changes and incomplete absence cannot clear an unverified bucket", async (t) => {
+  for (const [changed, expected] of [
+    ["revision", "identity-changed"],
+    ["precondition", "identity-changed"],
+    ["delete", "provider-rejected"],
+    ["absence", "removal-unconfirmed"],
+    ["wrong-absence", "removal-unconfirmed"],
+  ] as const) {
+    await t.test(changed, async () => {
+      const fake = bucketProviderFixture();
+      const fixture = await bucketProvisioningFixture(undefined, {
+        ...fake.provider,
+        async teardown(action, ...args) {
+          if (action === "revision" && changed === "revision") {
+            fake.revisions.set(bucketName, "changed-after-listing");
+          }
+          if (action === "delete" && changed === "precondition") {
+            fake.revisions.set(bucketName, "changed-after-final-read");
+          }
+          if (action === "delete" && changed === "delete") {
+            return { kind: "rejected" };
+          }
+          const response = await fake.provider.teardown(action, ...args);
+          if (action === "absence" && changed === "absence")
+            return { kind: "incomplete" };
+          if (response.kind === "absent" && changed === "wrong-absence") {
+            return {
+              ...response,
+              providerId: "ocid1.bucket.oc1.fixture.wrong_identity",
+            };
+          }
+          return response;
+        },
+      });
+      try {
+        const workflow = fixture.restart();
+        const { row, operation } = await approveTeardown(workflow);
+        assert.deepEqual(
+          await (await workflow.schedule.fetch(bucketScheduleRequest())).json(),
+          { phase: expected },
+        );
+        const record = await detail(workflow.api, operation);
+        assert.equal(record.teardown.state, expected);
+        const inventory = await (
+          await workflow.api.fetch(ownerRequest("/api/inventory"))
+        ).json();
+        assert.ok(
+          inventory.items.some(
+            (item: { instance: string }) => item.instance === row.instance,
+          ),
+        );
+        assert.equal(
+          fake.observations.has(bucketName),
+          changed === "revision" ||
+            changed === "delete" ||
+            changed === "precondition",
+        );
+      } finally {
+        await fixture.close();
+      }
+    });
+  }
+});
+
+test("an expired teardown approval spends no cleanup requests and a fresh review is required", async (t) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  t.after(() => fixture.close());
+  const workflow = fixture.restart();
+  const { row, plan, operation } = await approveTeardown(workflow);
+  fixture.advanceClock(
+    Date.parse(plan.executionExpiresAt) - fixture.now() + 10,
+  );
+  assert.deepEqual(
+    await (await workflow.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  const result = await detail(workflow.api, operation);
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.teardown.state, "expired");
+  assert.deepEqual(result.budgets.cleanup, { used: 0, limit: 7 });
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    ["create", "get"],
+  );
+  const replay = await workflow.api.fetch(
+    ownerRequest("/api/inventory/teardown-approval", { plan: plan.id }),
+  );
+  assert.deepEqual(await replay.json(), { kind: "approved", operation });
+  const fresh = await workflow.api.fetch(
+    ownerRequest("/api/inventory/teardown-review", { instance: row.instance }),
+  );
+  assert.equal(fresh.status, 200);
+  assert.notEqual((await fresh.json()).id, plan.id);
+});
+
+test("hosted teardown charges only the target's protected cleanup reserve when shared requests are exhausted", async (t) => {
+  const fake = bucketProviderFixture();
+  let exhausted = false;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        const reading = evidence.allowances.monthly?.requests.reading;
+        if (reading && exhausted) reading.used = 50_000;
+        return evidence;
+      },
+    },
+    {
+      ...fake.provider,
+      async teardown(step, ...args) {
+        if (step === "delete") return { kind: "rejected" };
+        return fake.provider.teardown(step, ...args);
+      },
+    },
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  for (const name of ["Fixture.OtherReserve", bucketName]) {
+    const plan = await offer(api, name);
+    assert.equal(
+      (await api.fetch(ownerRequest(approvalPath, { plan: plan.approval.id })))
+        .status,
+      200,
+    );
+    await schedule.fetch(bucketScheduleRequest());
+    await schedule.fetch(bucketScheduleRequest());
+  }
+  const rows: { instance: string; operation: string; displayName: string }[] = (
+    await (await api.fetch(ownerRequest("/api/inventory"))).json()
+  ).items;
+  const target = rows.find(({ displayName }) => displayName === bucketName);
+  const other = rows.find(
+    ({ displayName }) => displayName === "Fixture.OtherReserve",
+  );
+  assert.ok(target && other);
+  exhausted = true;
+  const review = (instance: string) =>
+    api.fetch(ownerRequest("/api/inventory/teardown-review", { instance }));
+  for (const remaining of [40, 34, 28, 22, 16, 10]) {
+    const plan = await review(target.instance);
+    assert.equal(plan.status, 200);
+    const reviewed = await plan.json();
+    assert.equal(reviewed.cleanupRemaining, remaining);
+    const approved = await api.fetch(
+      ownerRequest("/api/inventory/teardown-approval", { plan: reviewed.id }),
+    );
+    assert.equal(approved.status, 200);
+    const receipt = await approved.json();
+    assert.deepEqual(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+      { phase: "provider-rejected" },
+    );
+    assert.equal(
+      (await detail(api, receipt.operation)).teardown.cleanupRemaining,
+      remaining - 6,
+    );
+  }
+  assert.equal((await review(target.instance)).status, 409);
+  const otherPlan = await review(other.instance);
+  assert.equal(otherPlan.status, 200);
+  assert.equal((await otherPlan.json()).cleanupRemaining, 40);
+  assert.deepEqual((await detail(api, target.operation)).budgets.cleanup, {
+    used: 36,
+    limit: 40,
+  });
+  assert.deepEqual((await detail(api, other.operation)).budgets.cleanup, {
+    used: 0,
+    limit: 40,
+  });
+});
+
+test("independent owner access can conditionally remove the same instance when hosted checks cannot finish", async (t) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async teardown(step, ...args) {
+      if (step === "objects") return { kind: "incomplete" };
+      return fake.provider.teardown(step, ...args);
+    },
+  });
+  t.after(() => fixture.close());
+  const workflow = fixture.restart();
+  const { row, operation } = await approveTeardown(workflow);
+  assert.deepEqual(
+    await (await workflow.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "inspection-inconclusive" },
+  );
+  const target = fake.calls[0]?.target;
+  const saved = fake.observations.get(bucketName);
+  assert.ok(target && saved);
+  const signal = AbortSignal.timeout(1000);
+  const peek = await fake.provider.teardown(
+    "identity",
+    target,
+    saved.id,
+    null,
+    signal,
+  );
+  assert.equal(peek.kind, "identified");
+  for (const step of ["objects", "versions", "uploads"] as const) {
+    assert.deepEqual(
+      await fake.provider.teardown(
+        step,
+        target,
+        saved.id,
+        peek.revision,
+        signal,
+      ),
+      { kind: "empty" },
+    );
+  }
+  assert.deepEqual(
+    await fake.provider.teardown(
+      "revision",
+      target,
+      saved.id,
+      peek.revision,
+      signal,
+    ),
+    peek,
+  );
+  assert.deepEqual(
+    await fake.provider.teardown(
+      "delete",
+      target,
+      saved.id,
+      peek.revision,
+      signal,
+    ),
+    { kind: "deleted" },
+  );
+  const proof = await fake.provider.teardown(
+    "absence",
+    target,
+    saved.id,
+    peek.revision,
+    signal,
+  );
+  assert.equal(proof.kind, "absent");
+  const observedAt = new Date(fixture.now()).toISOString();
+  assert.equal(
+    await workflow.recordRemoval({
+      target: proof.target,
+      providerId: proof.providerId,
+      observedAt,
+      presence: "verified-absent",
+    }),
+    true,
+  );
+  const history = await detail(workflow.api, operation);
+  assert.equal(history.outcome, "failed");
+  assert.equal(history.teardown.ownerRemovedAt, observedAt);
+  assert.equal(history.budgets.cleanup.used, 2);
+  const inventory = await (
+    await workflow.api.fetch(ownerRequest("/api/inventory"))
+  ).json();
+  assert.ok(
+    !inventory.items.some(
+      (item: { instance: string }) => item.instance === row.instance,
+    ),
+  );
+});

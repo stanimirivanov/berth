@@ -16,6 +16,7 @@ import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { RouterLink } from "@angular/router";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import { BucketReviewPanel } from "./bucket-review/bucket-review-panel";
+import { BucketTeardownPanel } from "./bucket-teardown/bucket-teardown-panel";
 import { offerings } from "./catalog";
 import { HostingUsage } from "./components/hosting-usage/hosting-usage";
 import { InventoryInstance } from "./components/inventory-instance/inventory-instance";
@@ -30,6 +31,7 @@ import { UsageStore } from "./usage-store";
   selector: "berth-infrastructure",
   imports: [
     BucketReviewPanel,
+    BucketTeardownPanel,
     DatePipe,
     HostingUsage,
     InventoryInstance,
