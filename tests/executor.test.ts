@@ -3,9 +3,11 @@ import test from "node:test";
 import { Client } from "pg";
 import { boundedObjectSdk, bucketClient } from "../src/providers/oci/client.ts";
 import { nextPhase, runExecutor, timing } from "../src/trial/executor.ts";
+import { planReconciliation } from "../src/trial/executor-decisions.ts";
 import { bucketLifecycle } from "../src/trial/executor-resources.ts";
 import { executorStore } from "../src/trial/executor-store.ts";
 import { syntheticSdk } from "../src/trial/executor-synthetic.ts";
+import { makeLedger } from "../src/trial/ledger.ts";
 
 const operation = "00000000-0000-4000-8000-000000000001";
 const owner = "00000000-0000-4000-8000-000000000002";
@@ -291,6 +293,86 @@ test("executor refuses malformed scope before dispatch and releases a valid clai
     "finish",
     "release",
   ]);
+});
+
+const journalId = (number: number) =>
+  `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`;
+
+async function readExecutorJournal(
+  attempts: { id: string; action: string; outcome?: string }[],
+  requests: {
+    id: string;
+    attempt: string;
+    mutation: boolean;
+    outcome?: string;
+  }[],
+) {
+  const identity = { operation, generation: 1 };
+  const ledger = makeLedger({
+    query: async () => ({
+      rows: [
+        {
+          result: {
+            trial: { operation },
+            attempts: attempts.map((entry) => ({
+              ...identity,
+              outcome: "open",
+              ...entry,
+            })),
+            requests: requests.map((entry) => ({
+              ...identity,
+              outcome: "unresolved",
+              ...entry,
+            })),
+          },
+        },
+      ],
+    }),
+  });
+  return ledger.read({ operation, owner, generation: "2" });
+}
+
+test("reconciliation retires interrupted reads before verifying an unresolved create", async () => {
+  const inspect = journalId(6);
+  const create = journalId(7);
+  const createRequest = journalId(8);
+  const readRequest = journalId(9);
+  const otherRead = journalId(10);
+  const journal = await readExecutorJournal(
+    [
+      { id: inspect, action: "inspect" },
+      { id: create, action: "create_bucket" },
+    ],
+    [
+      { id: otherRead, attempt: inspect, mutation: false },
+      { id: createRequest, attempt: create, mutation: true },
+      { id: readRequest, attempt: inspect, mutation: false },
+    ],
+  );
+  assert.deepEqual(planReconciliation(journal, false), {
+    interruptedReads: [otherRead, readRequest],
+    recoverBucket: true,
+    pendingMutations: [
+      { id: createRequest, attempt: create, action: "create_bucket" },
+    ],
+  });
+});
+
+test("reconciliation recovers a missing bucket checkpoint only for a possible or settled create", async () => {
+  const create = journalId(7);
+  for (const outcome of ["succeeded", "rejected"]) {
+    const attemptOutcome = outcome === "succeeded" ? "succeeded" : "failed";
+    const journal = await readExecutorJournal(
+      [{ id: create, action: "create_bucket", outcome: attemptOutcome }],
+      [{ id: journalId(8), attempt: create, mutation: true, outcome }],
+    );
+    assert.deepEqual(planReconciliation(journal, false), {
+      interruptedReads: [],
+      recoverBucket: outcome === "succeeded",
+      pendingMutations: [],
+    });
+    assert.equal(planReconciliation(journal, true).recoverBucket, false);
+  }
 });
 
 test("creation ends at minute thirty and cleanup starts no later than hour three", () => {

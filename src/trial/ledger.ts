@@ -22,14 +22,21 @@ export interface TrialIntent {
   monitoringLimit: number;
   neonLimit: number;
 }
+const mutations = [
+  "create_bucket",
+  "put_object",
+  "delete_object",
+  "delete_bucket",
+] as const;
+
+/** Actions that require a definite result or provider reconciliation. */
+export type MutationAction = (typeof mutations)[number];
+
 /** Fixed actions determine their meter; callers cannot label normal work as cleanup. */
 export type TrialAction =
-  | "create_bucket"
-  | "put_object"
+  | MutationAction
   | "inspect"
   | "inspect_cleanup"
-  | "delete_object"
-  | "delete_bucket"
   | "monitor"
   | "invoke";
 /** Stable identity returned by intent creation; complete details remain available through read. */
@@ -53,17 +60,9 @@ export interface Reservation {
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const mutations = new Set([
-  "create_bucket",
-  "put_object",
-  "delete_object",
-  "delete_bucket",
-]);
+const mutationActions: ReadonlySet<TrialAction> = new Set(mutations);
 const actions: TrialAction[] = [
-  "create_bucket",
-  "put_object",
-  "delete_object",
-  "delete_bucket",
+  ...mutations,
   "inspect",
   "inspect_cleanup",
   "monitor",
@@ -71,8 +70,10 @@ const actions: TrialAction[] = [
 ];
 
 /** Only the actions that can mutate provider resources require one-send handling. */
-export function isMutationAction(action: TrialAction): boolean {
-  return mutations.has(action);
+export function isMutationAction(
+  action: TrialAction,
+): action is MutationAction {
+  return mutationActions.has(action);
 }
 
 /** PostgreSQL UUIDs in the JSON document use canonical lowercase text. */
@@ -212,6 +213,13 @@ interface RequestRecord {
   outcome: "unresolved" | "succeeded" | "rejected";
 }
 
+/** Fenced journal whose decoder validates the request-to-attempt relationship. */
+export interface LedgerJournal {
+  trial: Record<string, unknown>;
+  attempts: AttemptRecord[];
+  requests: RequestRecord[];
+}
+
 /** Both journal tables encode generation as a JSON number, unlike claim results. */
 function journalIdentity(
   value: unknown,
@@ -230,7 +238,10 @@ function journalIdentity(
 }
 
 /** Validate the fields used for settlement and check that each request joins its attempt. */
-function decodeJournal(value: unknown, claim: LedgerClaim) {
+function decodeJournal(
+  value: unknown,
+  claim: LedgerClaim,
+): LedgerJournal | undefined {
   if (
     !isLedgerRecord(value) ||
     !isLedgerRecord(value.trial) ||

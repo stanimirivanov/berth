@@ -51,6 +51,7 @@ const runtimePackages = {
   "src/trial/schedule-envelope.ts": [],
   "src/trial/scheduled.ts": ["node:crypto"],
   "src/trial/executor.ts": ["node:crypto"],
+  "src/trial/executor-decisions.ts": [],
   "src/trial/executor-store.ts": ["alchemy"],
   "src/trial/executor-resources.ts": ["alchemy", "effect"],
   "src/trial/api.ts": ["node:crypto"],
@@ -576,10 +577,14 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
                 "src/trial/ledger.ts",
                 "src/trial/executor-store.ts",
                 "src/trial/executor-resources.ts",
+                "src/trial/executor-decisions.ts",
                 "src/providers/oci/bucket.ts",
                 "src/providers/oci/client.ts",
                 "src/providers/oci/trial-object.ts",
               ].includes(resolved)) ||
+            (file === "src/trial/executor-decisions.ts" &&
+              (resolved === "src/trial/ledger.ts" ||
+                (typeOnly && resolved === "src/trial/executor-store.ts"))) ||
             (file === "src/trial/executor-store.ts" &&
               [
                 "src/trial/preflight.ts",
