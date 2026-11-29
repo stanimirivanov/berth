@@ -1,5 +1,6 @@
 import { computed, InjectionToken, signal } from "@angular/core";
 import { isOperationId } from "../operation-id";
+import { bucketReviewPath, readBucketReviewName } from "./bucket-review-path";
 import { ownerEvidencePath } from "./owner-evidence-path";
 
 /** Browser access to retained records from a single owner session. */
@@ -20,12 +21,14 @@ const historyDetail = "/api/history/";
 
 /** Accept only canonical relative paths to the same-origin protected reads. */
 function protectedPath(path: string) {
-  const { pathname, search } = new URL(path, "https://berth.invalid");
+  const url = new URL(path, "https://berth.invalid");
+  const { pathname, search } = url;
   return (
     pathname + search === path &&
     (pathname === "/api/history" ||
       pathname === "/api/inventory" ||
       (pathname === "/api/inventory/oci-storage" && !search) ||
+      (pathname === bucketReviewPath && readBucketReviewName(url) !== null) ||
       (pathname.startsWith(historyDetail) &&
         !search &&
         isOperationId(pathname.slice(historyDetail.length))))

@@ -54,6 +54,14 @@
                   "with": "src/owner-access/read-only/owner-evidence-path.ts"
                 },
                 {
+                  "replace": "src/owner-access/bucket-review-path.ts",
+                  "with": "src/owner-access/read-only/bucket-review-path.ts"
+                },
+                {
+                  "replace": "src/infrastructure/bucket-review/bucket-review-panel.ts",
+                  "with": "src/infrastructure/read-only/bucket-review-panel.ts"
+                },
+                {
                   "replace": "src/operation-history/retry/retry-panel.ts",
                   "with": "src/operation-history/read-only/retry-panel.ts"
                 }

@@ -2,6 +2,8 @@ import { DatePipe } from "@angular/common";
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
+  DestroyRef,
   effect,
   inject,
   signal,
@@ -16,10 +18,12 @@ import { MatListModule } from "@angular/material/list";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { RouterLink } from "@angular/router";
 import { OWNER_SESSION } from "../owner-access/owner-session";
+import { BucketReviewPanel } from "./bucket-review/bucket-review-panel";
 import { offerings } from "./catalog";
 import { HostingUsage } from "./components/hosting-usage/hosting-usage";
 import { InventoryInstance } from "./components/inventory-instance/inventory-instance";
 import { OciStorageAllowance } from "./components/oci-storage-allowance/oci-storage-allowance";
+import type { InventoryInstance as ManagedInstance } from "./inventory-model";
 import { InventoryStore } from "./inventory-store";
 import { OciStorageStore } from "./oci-storage-store";
 import { UsageStore } from "./usage-store";
@@ -28,6 +32,7 @@ import { UsageStore } from "./usage-store";
 @Component({
   selector: "berth-infrastructure",
   imports: [
+    BucketReviewPanel,
     DatePipe,
     HostingUsage,
     InventoryInstance,
@@ -53,8 +58,21 @@ export class Infrastructure {
   protected readonly storage = inject(OciStorageStore);
   protected readonly offerings = offerings;
   protected readonly token = signal("");
+  protected readonly matchedInstance = signal<ManagedInstance | null>(null);
+  protected readonly inventoryRows = computed(() => {
+    const matched = this.matchedInstance();
+    const rows = this.store.rows();
+    // A review match remains available even when the inventory list has further pages.
+    return matched && !rows.some((row) => row.instance === matched.instance)
+      ? [...rows, matched]
+      : rows;
+  });
 
   constructor() {
+    const unsubscribe = this.owner.onClear(() =>
+      this.matchedInstance.set(null),
+    );
+    inject(DestroyRef).onDestroy(unsubscribe);
     effect(() => {
       if (this.owner.canRead()) {
         untracked(() => {

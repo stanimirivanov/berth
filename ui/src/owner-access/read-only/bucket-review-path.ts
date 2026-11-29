@@ -1,0 +1,7 @@
+/** The read-only release admits no bucket review requests. */
+export const bucketReviewPath: string | null = null;
+
+/** Disable request admission for the omitted capability. */
+export function readBucketReviewName(_url: URL): string | null {
+  return null;
+}

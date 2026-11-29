@@ -80,6 +80,8 @@ test("saved operation signs in separately, checks once and recovers a lost appro
     }),
   );
   const offered = proposal();
+  const statusPath = `${root}/continuation`;
+  const approvalPath = `${root}/proposals/${second}/approve`;
   let state: object = {
     operation: first,
     stage: "needs-attention",
@@ -121,6 +123,7 @@ test("saved operation signs in separately, checks once and recovers a lost appro
         },
       });
     }
+    expect(path).toBe(approvalPath);
     state = {
       operation: first,
       continuation: second,
@@ -147,12 +150,24 @@ test("saved operation signs in separately, checks once and recovers a lost appro
   await openDetail(page);
   await expect(page.getByLabel("Retry owner credential")).toBeFocused();
   await signIn(page);
-  await page.getByRole("button", { name: "Check provider" }).press("Enter");
+  const check = page.getByRole("button", { name: "Check provider" });
+  const status = page.getByRole("button", { name: "Check retry status" });
+  await expect(check).toBeVisible();
+  // The pending check and the recorded status use the same label.
+  await Promise.all([
+    page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname === statusPath,
+    ),
+    check.press("Enter"),
+  ]);
+  await expect(status).toBeVisible();
   await expect(
     page.getByText("Checking provider", { exact: true }),
   ).toBeVisible();
   state = offered;
-  await page.getByRole("button", { name: "Check retry status" }).click();
+  await status.click();
   await expect(
     page.getByRole("region", { name: "Retry provisioning" }),
   ).toHaveCSS("border-top-width", "1px");
@@ -165,19 +180,26 @@ test("saved operation signs in separately, checks once and recovers a lost appro
   await expect(
     page.getByText("Protected cleanup reserve", { exact: false }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Approve proposal" }).press("Enter");
-  // Wait for the lost response after the fixture has recorded the approval.
+  const approve = page.getByRole("button", { name: "Approve proposal" });
+  await expect(status).toBeVisible();
+  await approve.focus();
+  await expect(approve).toBeFocused();
+  await Promise.all([
+    page.waitForEvent(
+      "requestfailed",
+      (request) =>
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === approvalPath,
+    ),
+    page.keyboard.press("Enter"),
+  ]);
   await expect(
     page
       .getByRole("alert")
       .filter({ hasText: "The response was interrupted." }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Check retry status" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Approve proposal" }),
-  ).toHaveCount(0);
+  await expect(status).toBeVisible();
+  await expect(approve).toHaveCount(0);
   await page.reload();
   await openDetail(page);
   await signIn(page);
@@ -188,9 +210,9 @@ test("saved operation signs in separately, checks once and recovers a lost appro
     page.getByText("Partial / no-go", { exact: true }),
   ).toBeVisible();
   state = { ...state, stage: "completed", progress: "completed" };
-  await page.getByRole("button", { name: "Check retry status" }).click();
+  await status.click();
   await expect(page.getByText("Completed", { exact: true })).toBeVisible();
-  expect(writes).toEqual([root, `${root}/proposals/${second}/approve`]);
+  expect(writes).toEqual([root, approvalPath]);
 });
 
 test("Retry shows original authority and owner guidance for blocked states without dispatching a write", async ({

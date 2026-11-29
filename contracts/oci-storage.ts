@@ -1,6 +1,9 @@
 /** Decimal-byte ceiling used for an eligible Always Free-only tenancy. */
 export const storageAllowance = 20_000_000_000;
 
+/** Maximum age in milliseconds of Always Free-only account verification. */
+export const accountEligibilityAge = 86_400_000;
+
 /** Fixed owner-visible explanations. Internal OCI data stays inside the collector. */
 export type StorageGap =
   | "account-unverified"
@@ -302,7 +305,7 @@ export function qualifyOwnerEvidence(
   if (
     !Number.isFinite(accountUntil) ||
     accountUntil <= now ||
-    accountUntil > now + 86_400_000
+    accountUntil > now + accountEligibilityAge
   ) {
     return { error: "account-unverified" };
   }

@@ -1,0 +1,19 @@
+/** Fixed read-only endpoint used by the local review preview. */
+export const bucketReviewPath = "/api/inventory/bucket-review";
+
+/** OCI bucket names are case-sensitive and accept only these ASCII characters. */
+export function isBucketName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= 256 &&
+    !/[^A-Za-z0-9._-]/.test(value)
+  );
+}
+
+/** The route admits exactly one OCI name, including names that are dot-only. */
+export function readBucketReviewName(url: URL): string | null {
+  if (url.pathname !== bucketReviewPath || url.search.length > 262) return null;
+  const name = url.searchParams.get("name");
+  return url.searchParams.size === 1 && isBucketName(name) ? name : null;
+}

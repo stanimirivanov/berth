@@ -94,6 +94,10 @@ test("the read-only browser artifact opens retained reads without Retry provisio
   ).toBeVisible();
   await expect(outbound).not.toContainText("threshold reached");
 
+  await expect(page.getByRole("button", { name: "Review plan" })).toHaveCount(
+    0,
+  );
+
   const response = await page.goto(`/operations/${first}`);
   expect(response?.status()).toBe(200);
   expect(response?.headers()["content-security-policy"]).toContain(
@@ -208,6 +212,7 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     expect(/Retry provisioning|Retry access|\/api\/retry/.test(bundle)).toBe(
       false,
     );
+    expect(bundle).not.toContain("/api/inventory/bucket-review");
   }
 });
 

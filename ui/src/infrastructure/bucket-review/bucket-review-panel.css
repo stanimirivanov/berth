@@ -1,0 +1,51 @@
+berth-bucket-review-panel {
+  display: block;
+}
+
+berth-bucket-review-panel mat-card {
+  margin-block: 1rem;
+  padding: 1rem;
+}
+
+berth-bucket-review-panel h2 {
+  margin: 0;
+}
+
+berth-bucket-review-panel form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+berth-bucket-review-panel input,
+berth-bucket-review-panel mat-form-field {
+  min-inline-size: 0;
+}
+
+berth-bucket-review-panel mat-form-field {
+  inline-size: min(100%, 26rem);
+}
+
+berth-bucket-review-panel dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+}
+
+berth-bucket-review-panel dt {
+  font-weight: 600;
+}
+
+berth-bucket-review-panel dd {
+  margin-inline-start: 0;
+  overflow-wrap: anywhere;
+}
+
+berth-bucket-review-panel dd span {
+  display: block;
+}
+
+berth-bucket-review-panel p {
+  overflow-wrap: anywhere;
+}
