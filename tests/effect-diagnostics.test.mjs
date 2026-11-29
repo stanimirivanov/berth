@@ -33,25 +33,51 @@ test("Effect diagnostics inspect included source files and reject a floating Eff
   );
   const trial = join(directory, "src", "trial");
   mkdirSync(trial, { recursive: true });
-  const source = join(trial, "state-probe.ts");
-  const imports = 'import * as Effect from "effect/Effect";\n';
-  const check = () =>
+  const ownerSource = join(trial, "state-probe.ts");
+  const nonOwnerSource = join(trial, "non-owner.ts");
+  const adapterSource = `import * as FetchHttpClient from "effect/http/FetchHttpClient";
+export const fetchLayer = FetchHttpClient.layer;
+`;
+  const effectImport = 'import * as Effect from "effect/Effect";\n';
+  // Run the repository gate in the isolated project with a 30-second timeout.
+  // Reuse the caller's installed dependency graph without installing in the fixture.
+  const runEffectDiagnostics = () =>
     spawnSync("pnpm", ["run", "check:effect"], {
       cwd: directory,
       encoding: "utf8",
+      env: { ...process.env, pnpm_config_verify_deps_before_run: "false" },
       timeout: 30000,
     });
 
-  writeFileSync(source, `${imports}export const result = Effect.succeed(1);\n`);
-  const passing = check();
+  writeFileSync(
+    ownerSource,
+    `${effectImport}${adapterSource}export const result = Effect.succeed(1);\n`,
+  );
+  const passing = runEffectDiagnostics();
   assert.ifError(passing.error);
   assert.equal(passing.status, 0, passing.stdout + passing.stderr);
 
-  writeFileSync(source, `${imports}Effect.succeed(1);\n`);
-  const failing = check();
-  assert.ifError(failing.error);
-  const diagnostics = failing.stdout + failing.stderr;
-  assert.equal(failing.status, 1, diagnostics);
-  assert.match(diagnostics, /src[/\\]trial[/\\]state-probe\.ts/);
-  assert.match(diagnostics, /floatingEffect/);
+  writeFileSync(nonOwnerSource, adapterSource);
+  const misplaced = runEffectDiagnostics();
+  assert.ifError(misplaced.error);
+  const misplacedDiagnostics = misplaced.stdout + misplaced.stderr;
+  assert.equal(misplaced.status, 1, misplacedDiagnostics);
+  assert.match(
+    misplacedDiagnostics,
+    /src[/\\]trial[/\\]non-owner\.ts.*effect\(unstableApiUsage\).*FetchHttpClient#layer/,
+  );
+
+  rmSync(nonOwnerSource);
+  writeFileSync(
+    ownerSource,
+    `${effectImport}${adapterSource}Effect.succeed(1);\n`,
+  );
+  const floating = runEffectDiagnostics();
+  assert.ifError(floating.error);
+  const diagnostics = floating.stdout + floating.stderr;
+  assert.equal(floating.status, 1, diagnostics);
+  assert.match(
+    diagnostics,
+    /src[/\\]trial[/\\]state-probe\.ts.*effect\(floatingEffect\)/,
+  );
 });

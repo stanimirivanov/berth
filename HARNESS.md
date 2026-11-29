@@ -177,21 +177,27 @@ The full gate still checks Angular templates through the AOT build.
 `pnpm check:effect` runs [Effect-tsgo 0.74.1](https://github.com/Effect-TS/tsgo/blob/e638160/README.md)
 in standalone diagnostics mode with `tsconfig.effect.json`. The release supports
 TypeScript 7.0.2, and the project inherits the backend compiler's file set and
-type options. The fast gate fails on Effect warnings and errors. A harness test
-runs the same command against an isolated project where a used Effect passes
-and a floating Effect fails. Add `--list-files` to see the files checked. The
-existing `pnpm typecheck` runs the native compilers independently.
+type options. The fast gate runs the command in strict mode, so every reported
+Effect warning and error blocks verification. A harness test runs the same gate
+in an isolated project. It checks that the HTTP client Layer passes in its
+owning file, that the same usage outside that file causes a failing exit, and
+that a floating Effect is rejected even in the owning file. Add `--list-files`
+to see the files checked. The existing `pnpm typecheck` runs the native compilers
+independently.
 
-The Effect project permits four unstable exports in their owning files. Review
-these boundaries when updating `effect` or `@effect/sql-pg` from 4.1.4, Alchemy
-from 2.0.0-beta.86, or the diagnostics tool.
+The Effect diagnostics control introduced in #219 permits exactly the four
+unstable export and file pairs below. The `unstableApiUsage` diagnostic applies
+to those exports in every other file and to other unstable exports in these
+files. Review the export and owner pairs and their uses when updating `effect`
+or `@effect/sql-pg` from 4.1.4, Alchemy from 2.0.0-beta.86, or the diagnostics
+tool.
 
 | Export | Owner and use |
 | --- | --- |
 | `effect/http/FetchHttpClient#layer` | `src/trial/state-probe.ts` builds the HTTP client required by Alchemy's synthetic HTTP state adapter. |
-| `effect/http/FetchHttpClient#Fetch` | The same adapter injects the per-phase transport that pins the origin, rejects redirects, and bounds dispatches and time. |
+| `effect/http/FetchHttpClient#Fetch` | `src/trial/state-probe.ts` injects the per-phase transport that pins the origin, rejects redirects, and bounds dispatches and time. |
 | `@effect/sql-pg/PgClient#make` | `tests/integration/state-contract.test.ts` opens independent scoped pools for the native Alchemy state candidate on disposable PostgreSQL. |
-| `effect/reactivity/Reactivity#layer` | The same qualification fixture supplies the SQL client's required reactivity service within the pool scope. |
+| `effect/reactivity/Reactivity#layer` | `tests/integration/state-contract.test.ts` supplies the SQL client's required reactivity service within the pool scope. |
 
 `pnpm lint:spacing` adds ESLint Stylistic's
 [`padding-line-between-statements`](https://eslint.style/rules/padding-line-between-statements)
