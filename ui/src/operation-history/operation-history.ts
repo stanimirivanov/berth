@@ -180,7 +180,7 @@ export class OperationHistory {
   protected readonly retryAccessLabel = RetryPanel.accessLabel;
   private readonly retryOriginalDeadline = computed(() => {
     const detail = this.detail();
-    return detail && this.retryAccessLabel
+    return detail && RetryPanel.enabled
       ? timestampCeilingMillis(detail.record.expiresAt)
       : null;
   });

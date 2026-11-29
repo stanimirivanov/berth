@@ -1,11 +1,11 @@
 import { validTimestamp } from "./history-fields.js";
 
-/** Validate a Retry timestamp without rounding the retained offset or fractional seconds. */
+/** Validate a Retry timestamp with at most six fractional digits, preserving its original text. */
 export function validRetryTimestamp(value: unknown): value is string {
   return validTimestamp(value) && !/\.\d{7}/.test(value);
 }
 
-/** Compare validated timestamps as UTC instants, including sub-millisecond digits. */
+/** Convert a validated Retry timestamp to microseconds since the Unix epoch. */
 function timestampMicros(value: string): bigint {
   const remainder = /\.\d{3}(\d{1,3})/.exec(value)?.[1];
   return (

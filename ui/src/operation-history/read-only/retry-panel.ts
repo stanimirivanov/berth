@@ -14,6 +14,7 @@ import {
   encapsulation: ViewEncapsulation.None,
 })
 export class RetryPanel {
+  static readonly enabled = false;
   static readonly accessLabel = null;
   readonly operation = input.required<string>();
   readonly originalExpired = input.required<boolean>();
