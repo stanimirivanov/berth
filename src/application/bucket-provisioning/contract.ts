@@ -15,6 +15,29 @@ export interface BucketScope {
   namespace: string;
 }
 
+/** Compare all provider fields that select a managed bucket scope. */
+export function sameBucketScope(
+  left: BucketScope,
+  right: BucketScope,
+): boolean {
+  return (
+    left.tenancy === right.tenancy &&
+    left.compartment === right.compartment &&
+    left.region === right.region &&
+    left.namespace === right.namespace
+  );
+}
+
+/** Bind the name observation to the full bucket scope independently of allowance scope. */
+export interface ScopedBucketReviewEvidence extends ReviewEvidence {
+  nameTarget: BucketScope & { name: string };
+}
+
+/** Read name evidence with the scope required to authorize an exact provider request. */
+export interface ScopedBucketReviewReader {
+  read(name: string, now: number): Promise<ScopedBucketReviewEvidence>;
+}
+
 /** Exact target of a single managed instance. The instance is also the ownership marker. */
 export interface BucketTarget extends BucketScope {
   name: string;
@@ -48,9 +71,10 @@ export interface BucketProvider {
 export interface SavedBucketPlan {
   id: string;
   name: string;
+  scope: BucketScope;
   reviewedAt: string;
   expiresAt: string;
-  evidence: ReviewEvidence;
+  evidence: ScopedBucketReviewEvidence;
   reviewedActivity: RequestActivity;
 }
 
@@ -102,6 +126,7 @@ export interface VerifiedBucketRemoval {
 
 /** All authority and evidence survive the lifetime of a hosted invocation. */
 export interface ProvisioningStore {
+  readonly scope: BucketScope;
   admission<T>(
     project: (view: ProvisioningAdmission) => Promise<T>,
   ): Promise<T>;

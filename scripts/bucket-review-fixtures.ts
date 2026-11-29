@@ -45,6 +45,11 @@ export const fixtureTarget = {
   tenancy: "ocid1.tenancy.oc1..bucketreviewfixture",
   region: "eu-frankfurt-1",
 };
+export const fixtureBucketScope = {
+  ...fixtureTarget,
+  compartment: "ocid1.compartment.oc1..bucketreviewfixture",
+  namespace: "bucketReviewFixture",
+};
 const target = fixtureTarget;
 const retainedAt = "2026-11-20T09:00:00Z";
 const managed: InventoryInstance = {
@@ -52,6 +57,7 @@ const managed: InventoryInstance = {
   operation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa21",
   displayName: fixtureNames.inventory,
   region: target.region,
+  namespace: fixtureBucketScope.namespace,
   presence: "verified-present",
   observedAt: retainedAt,
   lastVerifiedAt: retainedAt,
@@ -144,13 +150,14 @@ function observeName(name: string, observedAt: string): NameObservation {
 }
 
 /** Supply complete synthetic name, account, allowance and request evidence without external calls. */
-export const bucketReviewFixtureReader: BucketReviewReader = {
+export const bucketReviewFixtureReader = {
   async read(name, now) {
     const observedAt = iso(now);
     const allowances = snapshot(name, now);
     const cutoff = allowances.monthly?.requests.reading?.accountingCutoff;
     return {
       target,
+      nameTarget: { ...fixtureBucketScope, name },
       account:
         name === fixtureNames.account
           ? null
@@ -188,7 +195,7 @@ export const bucketReviewFixtureReader: BucketReviewReader = {
         : null,
     };
   },
-};
+} satisfies BucketReviewReader;
 
 /** Provide the linked History read with fixed synthetic records and delayed provisioning. */
 function record(row: InventoryInstance): HistoryDetail {
@@ -234,10 +241,22 @@ export function bucketReviewFixtureApi(
   );
   const records = [record(provisioning), record(managed)];
   const historyRead: HistoryRead = {
-    async list(before, limit) {
-      const remaining = before
-        ? records.filter(({ operation }) => operation < before)
-        : records;
+    async list(before, limit = 20) {
+      const retainedIndex = records.findIndex(
+        (entry) => entry.operation === before,
+      );
+      if (retainedIndex === -1 && before != null && !workflow)
+        throw Error("Unknown History cursor");
+      // The fixed prior records predate approvals in the local workflow.
+      const recent =
+        retainedIndex === -1
+          ? await workflow?.history.list(before, limit)
+          : undefined;
+      if (recent?.next) return recent;
+      const remaining = [
+        ...(recent?.items ?? []),
+        ...records.slice(retainedIndex + 1),
+      ];
       const items = remaining.slice(0, limit);
       return {
         items,
@@ -248,20 +267,28 @@ export function bucketReviewFixtureApi(
       };
     },
     async detail(operation) {
-      return records.find((entry) => entry.operation === operation) ?? null;
+      return (
+        records.find((entry) => entry.operation === operation) ??
+        (await workflow?.history.detail(operation)) ??
+        null
+      );
     },
   };
-  const history = historyApi(fixtureOwner, workflow?.history ?? historyRead);
+  const history = historyApi(fixtureOwner, historyRead);
   const inventoryRead: InventoryReader = {
-    async page(after, limit) {
-      const remaining = [managed, provisioning].filter(
+    async page(after, limit = 20) {
+      const retained = [managed, provisioning].filter(
         (row) => after == null || after < row.instance,
+      );
+      const recent = await workflow?.inventory.page(after, limit);
+      const remaining = [...retained, ...(recent?.items ?? [])].sort(
+        (left, right) => left.instance.localeCompare(right.instance),
       );
       const items = remaining.slice(0, limit);
       return {
         items,
         next:
-          items.length < remaining.length
+          recent?.next || items.length < remaining.length
             ? (items.at(-1)?.instance ?? null)
             : null,
         coverage: "complete",
@@ -269,10 +296,7 @@ export function bucketReviewFixtureApi(
       };
     },
   };
-  const inventory = inventoryApi(
-    fixtureOwner,
-    workflow?.inventory ?? inventoryRead,
-  );
+  const inventory = inventoryApi(fixtureOwner, inventoryRead);
   return {
     /** Dispatch only the existing owner routes and the opt-in local approval. */
     async fetch(request: Request): Promise<Response> {

@@ -1,33 +1,32 @@
 import { randomUUID } from "node:crypto";
 import type { BucketPlanReview } from "../../../contracts/bucket-review.ts";
 import type {
-  BucketReviewReader,
   RequestActivity,
   ReviewEvidence,
 } from "../bucket-review/contract.ts";
 import { reviewBucket } from "../bucket-review/review.ts";
 import { isStorageTarget } from "../oci-storage/contract.ts";
-import type {
-  BucketScope,
-  ProvisioningStore,
-  SavedBucketPlan,
+import {
+  type BucketScope,
+  type ProvisioningStore,
+  type SavedBucketPlan,
+  type ScopedBucketReviewEvidence,
+  type ScopedBucketReviewReader,
+  sameBucketScope,
 } from "./contract.ts";
 
 /** Combine the saved external accounting view with all durable managed-operation activity. */
 function withLedger(
   source: ReviewEvidence,
-  now: number,
   activity: RequestActivity,
 ): ReviewEvidence {
   const base = source.requests;
   const observed = Date.parse(base?.observedAt ?? "");
   return {
     ...source,
+    ...(base ? { externalRequestObservedAt: base.observedAt } : {}),
     requests:
       base?.periodStart === activity.periodStart &&
-      observed <= now &&
-      now < observed + 15 * 60_000 &&
-      base.observedAt === new Date(observed).toISOString() &&
       base.dispatches.every(
         ({ dispatchedAt, chargedAt }) =>
           Date.parse(dispatchedAt) <= observed &&
@@ -49,23 +48,33 @@ function withLedger(
 /** Add approval to the existing review projection only when the exact plan is eligible. */
 export function bucketProvisioning(
   scope: BucketScope,
-  evidenceReader: BucketReviewReader,
+  evidenceReader: ScopedBucketReviewReader,
   store: ProvisioningStore,
 ) {
   if (
+    !sameBucketScope(scope, store.scope) ||
     !isStorageTarget(scope) ||
     !/^[A-Za-z0-9_-]{1,64}$/.test(scope.namespace) ||
     !/^ocid1\.compartment\.oc1\.\.[a-z0-9]{8,}$/.test(scope.compartment)
   )
     throw Error("Invalid managed bucket scope");
 
-  /** Evidence for one OCI connection cannot authorize another connection. */
+  /** Check the name proof and account evidence against the same configured connection. */
+  function matchesEvidence(name: string, source: ScopedBucketReviewEvidence) {
+    return (
+      source.target.tenancy === scope.tenancy &&
+      source.target.region === scope.region &&
+      source.nameTarget?.name === name &&
+      sameBucketScope(source.nameTarget, scope) &&
+      (source.bucket?.kind !== "owned" ||
+        source.bucket.instance.namespace === scope.namespace)
+    );
+  }
+
+  /** Fail closed if the reader supplies a name proof for another provider target. */
   async function read(name: string, now: number) {
     const source = await evidenceReader.read(name, now);
-    if (
-      source.target.tenancy !== scope.tenancy ||
-      source.target.region !== scope.region
-    )
+    if (!matchesEvidence(name, source))
       throw Error("Unexpected bucket review target");
     return source;
   }
@@ -77,13 +86,18 @@ export function bucketProvisioning(
     activity: RequestActivity,
   ) {
     let expiresAt = Date.parse(plan.expiresAt);
-    if (expiresAt <= now) return null;
+    if (
+      expiresAt <= now ||
+      !sameBucketScope(plan.scope, scope) ||
+      !matchesEvidence(plan.name, plan.evidence)
+    )
+      return null;
     const current = await read(plan.name, now);
     for (const evidence of [plan.evidence, current]) {
       const review = await reviewBucket(
         plan.name,
         {
-          read: async () => withLedger(evidence, now, activity),
+          read: async () => withLedger(evidence, activity),
         },
         () => now,
       );
@@ -112,7 +126,6 @@ export function bucketProvisioning(
                 name === "." || name === ".."
                   ? { ...evidence, bucket: null }
                   : evidence,
-                view.now,
                 view.activity,
               ),
           },
@@ -123,6 +136,7 @@ export function bucketProvisioning(
         await view.savePlan({
           id,
           name,
+          scope,
           reviewedAt: review.reviewedAt,
           expiresAt: review.validUntil,
           evidence,

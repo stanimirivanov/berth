@@ -96,7 +96,9 @@ test("the owner approves in Infrastructure and returns to verified presence and 
     const managed = returned.getByRole("navigation", {
       name: "Managed instances",
     });
-    const row = managed.getByRole("link", { name: /Review operation/ });
+    const row = managed
+      .getByRole("link", { name: /Review operation/ })
+      .filter({ hasText: name });
     await expect(row).toContainText(name);
     await expect(row).toContainText("Verified present");
     await expect(row).toContainText("bucketReviewFixture");

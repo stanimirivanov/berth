@@ -1,12 +1,13 @@
 import { bucketRequestLimits } from "../../../contracts/bucket-review.ts";
 import type { InventoryInstance } from "../../../contracts/inventory.ts";
 import { usagePeriod } from "../../../contracts/oci-storage.ts";
-import type {
-  BucketClaim,
-  BucketScope,
-  ProvisioningAdmission,
-  ProvisioningStore,
-  SavedBucketPlan,
+import {
+  type BucketClaim,
+  type BucketScope,
+  type ProvisioningAdmission,
+  type ProvisioningStore,
+  type SavedBucketPlan,
+  sameBucketScope,
 } from "../../application/bucket-provisioning/contract.ts";
 import type { RequestActivity } from "../../application/bucket-review/contract.ts";
 import type { HistoryDetail } from "../../application/history/contract.ts";
@@ -17,6 +18,18 @@ export interface BucketDatabase {
     text: string,
     values?: unknown[],
   ): Promise<{ rows: Row[]; rowCount: number | null }>;
+}
+
+/** Acquire a dedicated connection for one ledger read or transaction. */
+type BucketConnection = <T>(
+  work: (db: BucketDatabase) => Promise<T>,
+) => Promise<T>;
+
+/** Use independent connections for owner reads, execution, and trusted removal evidence. */
+interface BucketConnections {
+  read: BucketConnection;
+  write: BucketConnection;
+  removal: BucketConnection;
 }
 
 /** An operation joined to its immutable approval and aggregated request evidence. */
@@ -55,18 +68,28 @@ const operationProjection = `
   ) r
 `;
 const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
-  p.reviewed_at, p.expires_at`;
+  p.reviewed_at, p.expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
 /** Raw plan fields read only from the configured scope. PostgreSQL returns timestamps as Dates. */
-type SavedPlanRow = Omit<SavedBucketPlan, "reviewedAt" | "expiresAt"> & {
-  reviewed_at: Date;
-  expires_at: Date;
-};
+type SavedPlanRow = Omit<
+  SavedBucketPlan,
+  "reviewedAt" | "expiresAt" | "scope"
+> &
+  BucketScope & {
+    reviewed_at: Date;
+    expires_at: Date;
+  };
 
 /** Convert PostgreSQL timestamps into the saved evidence vocabulary. */
 function savedPlan(row: SavedPlanRow): SavedBucketPlan {
   return {
     id: row.id,
     name: row.name,
+    scope: {
+      tenancy: row.tenancy,
+      namespace: row.namespace,
+      region: row.region,
+      compartment: row.compartment,
+    },
     evidence: row.evidence,
     reviewedActivity: row.reviewedActivity,
     reviewedAt: row.reviewed_at.toISOString(),
@@ -170,7 +193,7 @@ async function activity(
 
 /** Wire the durable ledger without coupling it to either the hosted trial or a provider SDK. */
 export function postgresBucketProvisioning(
-  connected: <T>(work: (db: BucketDatabase) => Promise<T>) => Promise<T>,
+  connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
 ): ProvisioningStore {
@@ -181,8 +204,9 @@ export function postgresBucketProvisioning(
   /** Serialize all admissions and request commitments for the same OCI tenancy. */
   function transaction<T>(
     work: (sql: BucketDatabase) => Promise<T>,
+    connect = connections.write,
   ): Promise<T> {
-    return connected(async (sql) => {
+    return connect(async (sql) => {
       await sql.query("BEGIN");
       try {
         await sql.query(
@@ -201,7 +225,7 @@ export function postgresBucketProvisioning(
 
   /** Public projections can only read this ledger, including under the disposable fixture login. */
   function readOnly<T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T> {
-    return connected(async (sql) => {
+    return connections.read(async (sql) => {
       await sql.query("BEGIN READ ONLY");
       try {
         return await work(sql);
@@ -226,6 +250,7 @@ export function postgresBucketProvisioning(
   }
 
   return {
+    scope: { tenancy, namespace, region, compartment },
     /** Review and approve against one locked tenancy view, including unmetered request charges. */
     admission<T>(project: (view: ProvisioningAdmission) => Promise<T>) {
       return transaction(async (sql) => {
@@ -242,8 +267,9 @@ export function postgresBucketProvisioning(
           async existing(name) {
             const result = await sql.query<OperationRow>(
               operationProjection +
-                "WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.state <> 'failed'",
-              [tenancy, name],
+                `WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.state <> 'failed'
+                  AND (p.namespace, p.region, p.compartment) = ($3,$4,$5)`,
+              [tenancy, name, namespace, region, compartment],
             );
             const row = result.rows[0];
             return row
@@ -254,15 +280,17 @@ export function postgresBucketProvisioning(
           },
           /** Save server-supplied evidence and target scope before returning the plan ID. */
           async savePlan(plan) {
+            if (!sameBucketScope(plan.scope, scope))
+              throw Error("Unexpected saved plan target");
             await sql.query(
               `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, evidence, reviewed_activity)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
               [
                 plan.id,
-                tenancy,
-                namespace,
-                region,
-                compartment,
+                plan.scope.tenancy,
+                plan.scope.namespace,
+                plan.scope.region,
+                plan.scope.compartment,
                 plan.name,
                 plan.reviewedAt,
                 plan.expiresAt,
@@ -284,20 +312,31 @@ export function postgresBucketProvisioning(
           /** Replay always returns the original operation, even after expiry or verified removal. */
           async approved(id) {
             const result = await sql.query<{ id: string }>(
-              "SELECT id FROM berth_bucket.operation WHERE plan = $1 AND tenancy = $2",
-              [id, tenancy],
+              `SELECT o.id FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
+                WHERE p.id = $1 AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)`,
+              [id, tenancy, namespace, region, compartment],
             );
             const row = result.rows[0];
             return row ? { kind: "approved", operation: row.id } : null;
           },
           /** A uniqueness conflict or expired proof cannot allocate a second authorization. */
           async accept(plan, evidenceDeadline) {
+            if (!sameBucketScope(plan.scope, scope)) return null;
             const result = await sql.query<{ id: string }>(
               `INSERT INTO berth_bucket.operation (plan, tenancy, name)
-                SELECT id, tenancy, name FROM berth_bucket.plan WHERE id = $1 AND tenancy = $2
-                  AND LEAST(expires_at, $3::timestamptz) > clock_timestamp()
+                SELECT id, tenancy, name FROM berth_bucket.plan WHERE id = $1
+                  AND (tenancy, namespace, region, compartment) = ($2,$3,$4,$5)
+                  AND name = $6 AND LEAST(expires_at, $7::timestamptz) > clock_timestamp()
                 ON CONFLICT DO NOTHING RETURNING id`,
-              [plan.id, tenancy, new Date(evidenceDeadline)],
+              [
+                plan.id,
+                tenancy,
+                namespace,
+                region,
+                compartment,
+                plan.name,
+                new Date(evidenceDeadline),
+              ],
             );
             const row = result.rows[0];
             return row ? { kind: "approved", operation: row.id } : null;
@@ -334,8 +373,16 @@ export function postgresBucketProvisioning(
           `SELECT ${savedPlanProjection}, clock_timestamp() AS now
             FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
             WHERE o.id = $1 AND o.lease = $2 AND o.lease_until > clock_timestamp()
-              AND p.tenancy = $3 AND o.state = 'queued'`,
-          [claim.operation, claim.lease, tenancy],
+              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($3,$4,$5,$6)
+              AND o.state = 'queued'`,
+          [
+            claim.operation,
+            claim.lease,
+            tenancy,
+            namespace,
+            region,
+            compartment,
+          ],
         );
         const plan = pending.rows[0];
         const evidenceDeadline = plan
@@ -353,6 +400,7 @@ export function postgresBucketProvisioning(
           );
           return null;
         }
+        // The scheduler subtracts monotonic elapsed time from before the reservation transaction.
         const result = await sql.query<{
           id: string;
           action: "create" | "get";
@@ -379,7 +427,7 @@ export function postgresBucketProvisioning(
             RETURNING id, action, operation
           )
           SELECT reservation.id, reservation.action, claimed.name, claimed.instance, claimed.provider_id,
-            floor(extract(epoch FROM (claimed.lease_until - clock_timestamp())) * 1000)::int AS remaining_ms
+            floor(extract(epoch FROM (claimed.lease_until - transaction_timestamp())) * 1000)::int AS remaining_ms
             FROM reservation JOIN claimed ON reservation.operation = claimed.id`,
           [
             claim.operation,
@@ -423,7 +471,8 @@ export function postgresBucketProvisioning(
               lease = NULL, lease_until = NULL
             FROM berth_bucket.request r, berth_bucket.plan p
             WHERE r.operation = o.id AND p.id = o.plan AND o.id = $1 AND o.lease = $2
-              AND p.tenancy = $6 AND o.lease_until > clock_timestamp() AND p.expires_at > clock_timestamp()
+              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($6,$7,$8,$9)
+              AND o.lease_until > clock_timestamp() AND p.expires_at > clock_timestamp()
               AND r.lease = $2 AND r.id = $3 AND r.action = $4 AND r.charged_at IS NULL
               AND (r.action = 'create' AND o.state = 'creating' AND o.provider_id IS NULL
                 OR r.action = 'get' AND o.state = 'created' AND ($5::text IS NULL OR o.provider_id = $5))`,
@@ -434,6 +483,9 @@ export function postgresBucketProvisioning(
             request.action,
             id,
             tenancy,
+            namespace,
+            region,
+            compartment,
           ],
         );
         if (!result.rowCount) return false;
@@ -476,16 +528,27 @@ export function postgresBucketProvisioning(
           ],
         );
         return result.rowCount === 1;
-      });
+      }, connections.removal);
     },
     history: {
       /** Serve the stable History cursor under a read-only transaction. */
       list(before = null, limit = 20) {
         return readOnly(async (sql) => {
+          let approvedAt = null;
+          if (before !== null) {
+            // Keep PostgreSQL's microsecond precision for the keyset boundary.
+            const anchor = await sql.query<{ approved_at: string }>(
+              "SELECT approved_at::text FROM berth_bucket.operation WHERE tenancy = $1 AND id = $2",
+              [tenancy, before],
+            );
+            approvedAt = anchor.rows[0]?.approved_at;
+            if (approvedAt === undefined) throw Error("Unknown History cursor");
+          }
           const { rows } = await sql.query<OperationRow>(
             operationProjection +
-              "WHERE o.tenancy = $1 AND ($2::uuid IS NULL OR o.id < $2) ORDER BY o.id DESC LIMIT $3",
-            [tenancy, before, limit + 1],
+              `WHERE o.tenancy = $1 AND ($2::uuid IS NULL OR (o.approved_at, o.id) < ($3::timestamptz, $2))
+                ORDER BY o.approved_at DESC, o.id DESC LIMIT $4`,
+            [tenancy, before, approvedAt, limit + 1],
           );
           const items = rows.slice(0, limit).map(history);
           return {

@@ -3,6 +3,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   bucketReviewFixtureReader,
+  fixtureBucketScope,
   fixtureOwner,
 } from "../../scripts/bucket-review-fixtures.ts";
 import {
@@ -189,9 +190,11 @@ test("a restarted hosted delivery verifies the exact bucket with a protected res
   const inventory = await (
     await api.fetch(ownerRequest("/api/inventory"))
   ).json();
-  assert.equal(inventory.items.length, 1);
+  const created = inventory.items.filter(
+    (row: { displayName: string }) => row.displayName === bucketName,
+  );
   assert.deepEqual(
-    inventory.items.map((row: Record<string, unknown>) => ({
+    created.map((row: Record<string, unknown>) => ({
       name: row.displayName,
       operation: row.operation,
       namespace: row.namespace,
@@ -208,11 +211,8 @@ test("a restarted hosted delivery verifies the exact bucket with a protected res
       },
     ],
   );
-  assert.equal(inventory.items[0].instance, fake.calls[0]?.target.instance);
-  assert.equal(
-    inventory.items[0].lastVerifiedAt,
-    inventory.items[0].observedAt,
-  );
+  assert.equal(created[0].instance, fake.calls[0]?.target.instance);
+  assert.equal(created[0].lastVerifiedAt, created[0].observedAt);
   assert.equal(fake.calls.length, 2);
 });
 
@@ -358,6 +358,10 @@ test("only exact retained removal evidence releases the name for a different man
     presence: "verified-absent" as const,
     observedAt: new Date().toISOString(),
   };
+  await assert.rejects(
+    fixture.restart({ removalAsWriter: true }).recordRemoval(removal),
+    { code: "42501" },
+  );
   assert.equal(
     await recordRemoval({ ...removal, providerId: `${observation.id}-wrong` }),
     false,
@@ -371,9 +375,14 @@ test("only exact retained removal evidence releases the name for a different man
     await recordRemoval({ ...removal, observedAt: new Date().toISOString() }),
     true,
   );
-  assert.deepEqual(
-    (await (await api.fetch(ownerRequest("/api/inventory"))).json()).items,
-    [],
+  const inventory = await (
+    await api.fetch(ownerRequest("/api/inventory"))
+  ).json();
+  assert.equal(
+    inventory.items.some(
+      (row: { displayName: string }) => row.displayName === bucketName,
+    ),
+    false,
   );
   const replacement = await offer(api);
   const second = await (
@@ -438,8 +447,11 @@ test("expiry of a queued authorization spends zero requests and makes the name r
     {
       async read(name, now) {
         const evidence = await bucketReviewFixtureReader.read(name, now);
-        const reading = evidence.allowances?.monthly?.requests.reading;
-        if (reading) reading.expiresAt = new Date(now + 750).toISOString();
+        if (evidence.requests) {
+          const observedAt = new Date(now - 900_000 + 750).toISOString();
+          evidence.requests.observedAt = observedAt;
+          evidence.requests.dispatches = [];
+        }
         return evidence;
       },
     },
@@ -448,6 +460,11 @@ test("expiry of a queued authorization spends zero requests and makes the name r
   t.after(() => fixture.close());
   const { api, schedule } = fixture.restart();
   const plan = await offer(api);
+  const externalExpiry = new Date(
+    Date.parse(plan.reviewedAt) + 750,
+  ).toISOString();
+  assert.equal(plan.requests.expiresAt, externalExpiry);
+  assert.equal(plan.validUntil, externalExpiry);
   const receipt = await (
     await api.fetch(ownerRequest(approvalPath, { plan: plan.approval.id }))
   ).json();
@@ -494,6 +511,172 @@ test("a returned public bucket cannot become verified private presence", async (
   const inventory = await (
     await api.fetch(ownerRequest("/api/inventory"))
   ).json();
-  assert.equal(inventory.items[0].presence, "uncertain");
-  assert.equal(inventory.items[0].lastVerifiedAt, null);
+  const row = inventory.items.find(
+    (entry: { displayName: string }) => entry.displayName === bucketName,
+  );
+  assert.equal(row.presence, "uncertain");
+  assert.equal(row.lastVerifiedAt, null);
+});
+
+test("only evidence for the exact compartment, namespace and name can approve or dispatch", async (t) => {
+  const fake = bucketProviderFixture();
+  let mismatch = {};
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        return {
+          ...(await bucketReviewFixtureReader.read(name, now)),
+          nameTarget: {
+            ...fixtureBucketScope,
+            name,
+            ...mismatch,
+          },
+        };
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  assert.throws(
+    () =>
+      fixture.restart({
+        applicationScope: {
+          ...fixtureBucketScope,
+          namespace: "differentFixture",
+        },
+      }),
+    /Invalid managed bucket scope/,
+  );
+  const { api, schedule } = fixture.restart();
+  mismatch = { compartment: "ocid1.compartment.oc1..differentfixture" };
+  assert.equal(
+    (await api.fetch(ownerRequest(`${reviewPath}?name=${bucketName}`))).status,
+    503,
+  );
+  mismatch = {};
+  const { approval } = await offer(api);
+  mismatch = { namespace: "differentFixture" };
+  assert.equal(
+    (await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))).status,
+    503,
+  );
+  mismatch = {};
+  assert.equal(
+    (await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))).status,
+    200,
+  );
+  mismatch = { name: "Fixture.Different" };
+  assert.equal((await schedule.fetch(bucketScheduleRequest())).status, 503);
+  assert.deepEqual(fake.calls, []);
+});
+
+test("retained fixture names still open the exact Inventory and History entries when approval is enabled", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  const { api } = fixture.restart();
+  const managed = await (
+    await api.fetch(ownerRequest(`${reviewPath}?name=Fixture.Managed`))
+  ).json();
+  assert.equal(managed.kind, "inventory");
+  const page = await api.fetch(ownerRequest("/api/inventory?limit=1"));
+  assert.equal(page.status, 200);
+  const inventory = await page.json();
+  assert.deepEqual(inventory.items, [managed.instance]);
+  assert.equal(inventory.next, managed.instance.instance);
+  const pending = await (
+    await api.fetch(ownerRequest(`${reviewPath}?name=Fixture.Provisioning`))
+  ).json();
+  assert.equal(pending.kind, "history");
+  const record = await detail(api, pending.operation);
+  assert.equal(record.operation, pending.operation);
+  assert.equal(record.outcome, "needs-reconciliation");
+});
+
+test("History lists by approval time with an operation ID tie-breaker across page boundaries", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  const earlier = "f0000000-0000-4000-8000-000000000008";
+  const sameTimeLower = "20000000-0000-4000-8000-000000000008";
+  const sameTimeHigher = "30000000-0000-4000-8000-000000000008";
+  await fixture.retainApprovals([
+    { operation: sameTimeLower, startedAt: "2026-11-25T10:00:00.000123Z" },
+    { operation: earlier, startedAt: "2026-11-25T10:00:00.000122Z" },
+    { operation: sameTimeHigher, startedAt: "2026-11-25T10:00:00.000123Z" },
+  ]);
+  const { api } = fixture.restart();
+  let cursor = "";
+  for (const expected of [
+    sameTimeHigher,
+    sameTimeLower,
+    earlier,
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa22",
+  ]) {
+    const response = await api.fetch(
+      ownerRequest(`/api/history?limit=1${cursor}`),
+    );
+    assert.equal(response.status, 200);
+    const page = await response.json();
+    assert.deepEqual(
+      page.items.map((item: { operation: string }) => item.operation),
+      [expected],
+    );
+    assert.equal(page.next, expected);
+    cursor = `&before=${page.next}`;
+  }
+});
+
+test("the reader connection cannot approve or dispatch a bucket operation", async (t) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  t.after(() => fixture.close());
+  const { api } = fixture.restart();
+  const { approval } = await offer(api);
+  const readOnly = fixture.restart({ writeAsReader: true });
+  const pending = ownerRequest(approvalPath, { plan: approval.id });
+  assert.equal((await readOnly.api.fetch(pending)).status, 503);
+  assert.equal(
+    (await readOnly.api.fetch(ownerRequest("/api/history"))).status,
+    200,
+  );
+  const accepted = await api.fetch(
+    ownerRequest(approvalPath, { plan: approval.id }),
+  );
+  assert.equal(accepted.status, 200);
+  const receipt = await accepted.json();
+  assert.equal(
+    (await readOnly.schedule.fetch(bucketScheduleRequest())).status,
+    503,
+  );
+  assert.equal((await detail(api, receipt.operation)).outcome, "active");
+  assert.deepEqual(fake.calls, []);
+});
+
+test("qualification time is counted once against the committed request lease", async (t) => {
+  const fake = bucketProviderFixture();
+  let dispatching = false;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        if (dispatching) await delay(1900);
+        return bucketReviewFixtureReader.read(name, now);
+      },
+    },
+    fake.provider,
+    3000,
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const accepted = await api.fetch(
+    ownerRequest(approvalPath, { plan: approval.id }),
+  );
+  assert.equal(accepted.status, 200);
+  dispatching = true;
+  const delivery = await schedule.fetch(bucketScheduleRequest());
+  assert.equal(delivery.status, 200);
+  assert.deepEqual(await delivery.json(), { phase: "created" });
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    ["create"],
+  );
 });

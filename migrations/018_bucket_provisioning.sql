@@ -45,6 +45,7 @@ CREATE TABLE berth_bucket.operation (
   CHECK (removed_at IS NULL OR removed_at > verified_at)
 );
 
+CREATE INDEX berth_bucket_history ON berth_bucket.operation (tenancy, approved_at DESC, id DESC);
 CREATE UNIQUE INDEX berth_bucket_tenancy_slot ON berth_bucket.operation (tenancy)
   WHERE state IN ('queued', 'creating', 'created', 'uncertain');
 CREATE UNIQUE INDEX berth_bucket_managed_name ON berth_bucket.operation (tenancy, name)
