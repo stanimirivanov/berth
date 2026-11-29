@@ -80,4 +80,29 @@ export const fetchLayer = FetchHttpClient.layer;
     diagnostics,
     /src[/\\]trial[/\\]state-probe\.ts.*effect\(floatingEffect\)/,
   );
+
+  const cacheSource = `import type { Effect } from "effect";
+import { Context } from "effect";
+class Storage extends Context.Service<Storage, {
+  read: Effect.Effect<string>;
+}>()("Storage") {}
+export class Cache extends Context.Service<Cache, {
+  read: Effect.Effect<string, never, Storage>;
+  write: (value: string) => Effect.Effect<void, never, Storage>;
+}>()("Cache") {}
+`;
+  writeFileSync(ownerSource, cacheSource.replaceAll(", Storage", ""));
+  const internal = runEffectDiagnostics();
+  assert.ifError(internal.error);
+  assert.equal(internal.status, 0, internal.stdout + internal.stderr);
+
+  writeFileSync(ownerSource, cacheSource);
+  const leaking = runEffectDiagnostics();
+  assert.ifError(leaking.error);
+  const leakingDiagnostics = leaking.stdout + leaking.stderr;
+  assert.equal(leaking.status, 1, leakingDiagnostics);
+  assert.match(
+    leakingDiagnostics,
+    /src[/\\]trial[/\\]state-probe\.ts.*error effect\(leakingRequirements\).*Storage/,
+  );
 });
