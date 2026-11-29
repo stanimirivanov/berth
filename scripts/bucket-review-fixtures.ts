@@ -1,4 +1,4 @@
-import { bucketReviewPath } from "../contracts/bucket-review.ts";
+import { bucketReviewPath } from "../contracts/bucket-review-path.ts";
 import type { InventoryInstance } from "../contracts/inventory.ts";
 import {
   type StorageSnapshot,
@@ -26,6 +26,7 @@ export const fixtureNames = {
   collision: "Fixture.Collision",
   exhausted: "Fixture.Exhausted",
   expired: "Fixture.Expired",
+  outbound: "Fixture.Outbound",
   account: "Fixture.AccountUnknown",
 } as const;
 
@@ -95,7 +96,27 @@ function snapshot(name: string, now: number): StorageSnapshot {
               },
             }
           : { gap: "usage-coverage-unverified", reading: null },
-      outbound: { gap: "outbound-scope-unverified", reading: null },
+      outbound:
+        name === fixtureNames.outbound &&
+        now >= start + 1 &&
+        Date.parse(periodEnd) - now > 1
+          ? {
+              gap: null,
+              reading: {
+                sku: "B88327",
+                used: 9_600_000,
+                source: "OCI Usage API",
+                periodStart,
+                periodEnd,
+                observedAt: iso(now),
+                respondedAt: iso(now),
+                reportedThrough: accountingCutoff,
+                accountingCutoff,
+                coverage: "complete",
+                expiresAt: iso(Math.min(Date.parse(periodEnd), now + 60_000)),
+              },
+            }
+          : { gap: "outbound-scope-unverified", reading: null },
     },
   };
 }
@@ -121,7 +142,14 @@ export const bucketReviewFixtureReader: BucketReviewReader = {
       account:
         name === fixtureNames.account
           ? null
-          : { ...target, observedAt, plan: "always-free-only" },
+          : {
+              ...target,
+              observedAt:
+                name === fixtureNames.expired
+                  ? iso(now - 86_400_000 + 900_000)
+                  : observedAt,
+              plan: "always-free-only",
+            },
       allowances,
       bucket: observeName(name, observedAt),
       requests: cutoff

@@ -1,10 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   type BucketPlanReview,
-  bucketReviewPath,
   decodeBucketReview,
-  readBucketReviewName,
 } from "../../../contracts/bucket-review.ts";
+import {
+  bucketReviewPath,
+  readBucketReviewName,
+} from "../../../contracts/bucket-review-path.ts";
 
 const tokenShape = /^[A-Za-z0-9_-]{32,128}$/;
 

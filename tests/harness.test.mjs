@@ -94,6 +94,48 @@ test("History preview requires relative paths for direct local imports", () => {
   );
 });
 
+test("loopback bucket review fixtures compose only the reviewed contracts and read adapters", () => {
+  const fixtures = "scripts/bucket-review-fixtures.ts";
+  const composition = [
+    'import { bucketReviewPath } from "../contracts/bucket-review-path.ts";',
+    'import { bucketReviewApi } from "../src/application/bucket-review/api.ts";',
+    'import type { HistoryDetail } from "../src/application/history/contract.ts";',
+  ].join("\n");
+  const files = {
+    "scripts/history-server.ts": 'import "./bucket-review-fixtures.ts";',
+    [fixtures]: composition,
+    "contracts/bucket-review-path.ts": "",
+    "src/application/bucket-review/api.ts": "",
+    "src/application/history/contract.ts": "",
+    "scripts/oci-files.ts": "",
+    "scripts/private-fixtures.ts": "",
+    "neon.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const specifier of [
+    "./oci-files.ts",
+    "./private-fixtures.ts",
+    "../neon.ts",
+    "oci-objectstorage",
+    "node:fs",
+    "/fixtures/local-module.mjs",
+    "C:\\fixtures\\local-module.mjs",
+    "file:///fixtures/local-module.mjs",
+  ]) {
+    const findings = analyze({
+      ...files,
+      [fixtures]: `${composition}\nimport ${JSON.stringify(specifier)};`,
+    });
+    assert.ok(
+      findings.some(
+        (finding) =>
+          finding.file === fixtures && finding.rule === "architecture",
+      ),
+      specifier,
+    );
+  }
+});
+
 test("runtime cycles fail while type-only cycles do not", () => {
   const files = {
     "scripts/a.ts": 'import "./b.js";',

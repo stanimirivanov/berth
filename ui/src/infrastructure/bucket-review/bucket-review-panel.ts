@@ -13,10 +13,8 @@ import { MatCard } from "@angular/material/card";
 import { MatFormFieldModule } from "@angular/material/form-field";
 import { MatInputModule } from "@angular/material/input";
 import { RouterLink } from "@angular/router";
-import {
-  type BucketReviewBlocker,
-  isBucketName,
-} from "../../../contracts/bucket-review";
+import type { BucketReviewBlocker } from "../../../contracts/bucket-review";
+import { isBucketName } from "../../../contracts/bucket-review-path";
 import {
   monthlyAllowance,
   storageAllowance,
@@ -66,7 +64,7 @@ export class BucketReviewPanel {
   protected readonly blockerMessage = blockerMessage;
   protected readonly evidenceStatus = evidenceStatus;
   protected readonly warnings = computed(() => {
-    const result = this.store.result();
+    const result = this.store.display();
     if (result?.kind !== "plan") {
       return [];
     }

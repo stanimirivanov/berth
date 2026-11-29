@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { decodeBucketReview } from "../contracts/bucket-review.ts";
 import {
   bucketReviewFixtureReader,
   fixtureNames,
@@ -97,6 +98,7 @@ test("a delayed meter and a partly spent active reserve charge each Berth reques
     status: "current",
     used: 49_800,
     remaining: 200,
+    expiresAt: "2026-11-28T14:25:00.000Z",
     unreported: 2,
     uncertain: 1,
     reserved: 7,
@@ -211,4 +213,131 @@ test("the owner can review a dot-only name as a query and cannot change the targ
     name: "Other.Name",
   }));
   assert.equal((await mismatched.fetch(request())).status, 503);
+});
+
+test("bucket review decoding rejects contradictory allowance, eligibility and response claims", async (t) => {
+  const now = Date.parse("2026-11-28T14:15:00.000Z");
+  const plan = await reviewBucket(
+    fixtureNames.outbound,
+    bucketReviewFixtureReader,
+    () => now,
+  );
+  const blocked = await reviewBucket(
+    fixtureNames.exhausted,
+    bucketReviewFixtureReader,
+    () => now,
+  );
+  assert.equal(plan.kind, "plan");
+  assert.equal(plan.storage.status, "current");
+  assert.equal(plan.requests.status, "current");
+  assert.equal(plan.outbound.status, "current");
+  assert.equal(blocked.kind, "plan");
+  assert.deepEqual(decodeBucketReview(plan, plan.name), plan);
+  assert.deepEqual(decodeBucketReview(blocked, blocked.name), blocked);
+
+  for (const [description, response] of [
+    ["unknown required storage", { ...plan, storage: { status: "unknown" } }],
+    [
+      "exhausted storage without its blocker",
+      {
+        ...plan,
+        storage: { ...plan.storage, used: 20_000_000_000, remaining: 0 },
+      },
+    ],
+    [
+      "impossible storage arithmetic",
+      { ...plan, storage: { ...plan.storage, remaining: 20_000_000_000 } },
+    ],
+    ["unknown required requests", { ...plan, requests: { status: "unknown" } }],
+    [
+      "insufficient requests without their blocker",
+      { ...plan, requests: { ...plan.requests, used: 49_801, remaining: 199 } },
+    ],
+    [
+      "impossible request arithmetic",
+      { ...plan, requests: { ...plan.requests, remaining: 50_000 } },
+    ],
+    [
+      "adjustments exceeding effective requests",
+      { ...plan, requests: { ...plan.requests, reserved: plan.requests.used } },
+    ],
+    [
+      "impossible outbound arithmetic",
+      { ...plan, outbound: { ...plan.outbound, remaining: 10_000_000 } },
+    ],
+    [
+      "an unverified account with current allowances",
+      {
+        ...plan,
+        accountVerified: false,
+        accountExpiresAt: null,
+        blockers: ["account-unverified"],
+        validUntil: null,
+      },
+    ],
+    [
+      "an unverified account without its blocker",
+      {
+        ...plan,
+        accountVerified: false,
+        accountExpiresAt: null,
+        storage: { status: "stale" },
+        requests: { status: "stale" },
+        outbound: { status: "unknown" },
+        blockers: ["storage-unverified", "requests-unverified"],
+        validUntil: null,
+      },
+    ],
+    [
+      "an expired current meter",
+      { ...plan, outbound: { ...plan.outbound, expiresAt: plan.reviewedAt } },
+    ],
+    [
+      "a claim beyond the maximum account qualification lifetime",
+      { ...plan, accountExpiresAt: "2026-11-29T14:15:00.001Z" },
+    ],
+    [
+      "a meter outliving account eligibility",
+      {
+        ...plan,
+        outbound: { ...plan.outbound, expiresAt: "2026-11-30T00:00:00.000Z" },
+      },
+    ],
+    [
+      "an eligibility deadline outliving required headroom",
+      { ...plan, validUntil: "2026-11-28T14:25:01.000Z" },
+    ],
+    [
+      "a blocked plan with an eligibility deadline",
+      { ...plan, blockers: ["name-unverified"] },
+    ],
+    [
+      "duplicate blockers",
+      { ...blocked, blockers: [...blocked.blockers, ...blocked.blockers] },
+    ],
+    [
+      "a blocker contradicted by current headroom",
+      { ...plan, blockers: ["storage-unverified"], validUntil: null },
+    ],
+    [
+      "an unavailable meter with quantities",
+      { ...plan, outbound: { ...plan.outbound, status: "unknown" } },
+    ],
+    [
+      "a result shape with unrelated fields",
+      { ...plan, operation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa22" },
+    ],
+    [
+      "a collision with plan fields",
+      { kind: "collision", name: plan.name, storage: plan.storage },
+    ],
+    [
+      "execution limits with unrecognized fields",
+      { ...plan, limits: { ...plan.limits, monthly: 50_000 } },
+    ],
+  ] as const) {
+    await t.test(description, () => {
+      assert.throws(() => decodeBucketReview(response, response.name));
+    });
+  }
 });

@@ -2,16 +2,19 @@ import {
   type BucketPlanReview,
   type BucketReviewBlocker,
   bucketRequestLimits,
-  isBucketName,
   type KnownHeadroom,
   type RequestHeadroom,
   type UnknownHeadroom,
 } from "../../../contracts/bucket-review.ts";
+import { isBucketName } from "../../../contracts/bucket-review-path.ts";
 import {
   accountEligibilityUnverified,
   decodeStorageSnapshot,
+  type MonthlyReading,
   monthlyAllowance,
   qualifiedOciAllowances,
+  type SavedOwnerReading,
+  type StorageReading,
   storageAllowance,
   usagePeriod,
 } from "../../../contracts/oci-storage.ts";
@@ -44,8 +47,31 @@ function unavailableMeter(reading: unknown): UnknownHeadroom {
 }
 
 /** Convert the qualified quantity to capped headroom while preserving overage for warnings. */
-function headroom(used: number, limit: number): KnownHeadroom {
-  return { status: "current", used, remaining: Math.max(0, limit - used) };
+function headroom(
+  used: number,
+  limit: number,
+  expiresAt: number,
+): KnownHeadroom {
+  return {
+    status: "current",
+    used,
+    remaining: Math.max(0, limit - used),
+    expiresAt: new Date(expiresAt).toISOString(),
+  };
+}
+
+/** Account scope, billing boundaries and an overdue refresh can each end the current reading. */
+function allowanceDeadline(
+  reading: StorageReading | MonthlyReading | SavedOwnerReading,
+  accountUntil: number,
+  pendingUntil: number,
+): number {
+  return Math.min(
+    Date.parse(reading.expiresAt),
+    "periodEnd" in reading ? Date.parse(reading.periodEnd) : Infinity,
+    reading.source === "owner" ? Infinity : pendingUntil,
+    accountUntil,
+  );
 }
 
 /** Count possible charges once and add only the unused portions of still-active reserves. */
@@ -54,11 +80,13 @@ function adjustedRequests(
   cutoff: string,
   activity: RequestActivity | null,
   now: number,
+  meterUntil: number,
 ): RequestHeadroom {
   const period = usagePeriod(now);
+  const activityUntil = activity ? deadline(activity.observedAt, now) : 0;
   if (
     !activity ||
-    !deadline(activity.observedAt, now) ||
+    !activityUntil ||
     activity.periodStart !== period.periodStart ||
     activity.dispatches.length > ledgerBound ||
     activity.activeReserves.length > ledgerBound
@@ -114,7 +142,11 @@ function adjustedRequests(
   const effective = used + unreported + uncertain + reserved;
   return Number.isSafeInteger(effective)
     ? {
-        ...headroom(effective, monthlyAllowance.requests),
+        ...headroom(
+          effective,
+          monthlyAllowance.requests,
+          Math.min(meterUntil, activityUntil),
+        ),
         unreported,
         uncertain,
         reserved,
@@ -162,12 +194,15 @@ export async function reviewBucket(
           snapshot.ownerEvidenceTarget === evidence.target.tenancy)));
   const meters =
     accountVerified && snapshot ? qualifiedOciAllowances(snapshot, now) : null;
+  const pending = snapshot?.provenance?.pending?.overdueAt;
+  const pendingUntil = pending ? Date.parse(pending) : Infinity;
   const storage = meters?.storage
     ? headroom(
         "usedBytes" in meters.storage
           ? meters.storage.usedBytes
           : Number(meters.storage.amount),
         storageAllowance,
+        allowanceDeadline(meters.storage, accountUntil, pendingUntil),
       )
     : unavailableMeter(
         snapshot &&
@@ -182,6 +217,7 @@ export async function reviewBucket(
         meters.requests.accountingCutoff,
         evidence.requests,
         now,
+        allowanceDeadline(meters.requests, accountUntil, pendingUntil),
       )
     : unavailableMeter(
         snapshot &&
@@ -189,7 +225,11 @@ export async function reviewBucket(
             snapshot.monthly?.requests.reading?.accountingCutoff),
       );
   const outbound = meters?.outbound
-    ? headroom(meters.outbound.used, monthlyAllowance.outbound)
+    ? headroom(
+        meters.outbound.used,
+        monthlyAllowance.outbound,
+        allowanceDeadline(meters.outbound, accountUntil, pendingUntil),
+      )
     : unavailableMeter(snapshot?.monthly?.outbound.reading?.accountingCutoff);
   const blockers: BucketReviewBlocker[] = [];
   if (found?.kind !== "available") blockers.push("name-unverified");
@@ -207,27 +247,15 @@ export async function reviewBucket(
     bucketRequestLimits.operation + bucketRequestLimits.cleanup
   )
     blockers.push("requests-insufficient");
-  const pending = snapshot?.provenance?.pending?.overdueAt;
-  const automaticUntil =
-    pending &&
-    (meters?.storage?.source === "OCI" ||
-      meters?.requests?.source === "OCI Usage API")
-      ? Date.parse(pending)
-      : Infinity;
   const validUntil =
     blockers.length === 0 &&
-    meters?.storage &&
-    meters.requests &&
-    evidence.requests
+    storage.status === "current" &&
+    requests.status === "current"
       ? new Date(
           Math.min(
             nameSeen,
-            accountUntil,
-            automaticUntil,
-            deadline(evidence.requests.observedAt, now),
-            Date.parse(meters.storage.expiresAt),
-            Date.parse(meters.requests.expiresAt),
-            Date.parse(meters.requests.periodEnd),
+            Date.parse(storage.expiresAt),
+            Date.parse(requests.expiresAt),
           ),
         ).toISOString()
       : null;
@@ -240,6 +268,9 @@ export async function reviewBucket(
     reviewedAt: new Date(now).toISOString(),
     validUntil,
     accountVerified,
+    accountExpiresAt: accountVerified
+      ? new Date(accountUntil).toISOString()
+      : null,
     storage,
     requests,
     outbound,

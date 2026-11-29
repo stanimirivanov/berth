@@ -122,14 +122,14 @@ test("a denied review clears the current plan and protected Infrastructure state
   await expect(
     panel.getByRole("region", { name: "Bucket plan review" }),
   ).toBeVisible();
+  const instances = page.getByRole("navigation", { name: "Managed instances" });
+  await expect(instances).toBeVisible();
   await page.route("**/api/inventory/bucket-review?*", (route) =>
     route.fulfill({ status: 403 }),
   );
   await review(page, "Denied.Fixture");
   await expect(panel).toHaveCount(0);
-  await expect(
-    page.getByRole("region", { name: "Managed instances" }),
-  ).toHaveCount(0);
+  await expect(instances).toHaveCount(0);
   await expect(page.getByRole("alert")).toContainText(
     "Access to Infrastructure is blocked",
   );
@@ -146,6 +146,54 @@ test("the visible review expires and the owner can review again", async ({
     "Review evidence expired",
   );
   await expect(panel).not.toContainText("2,490 requests");
+  await expect(panel).toContainText("3 GB");
+  await expect(panel).toContainText("Advisory for an empty bucket");
   await review(page, fixtureNames.accepted);
+  await expect(panel.getByRole("status")).toContainText("No approval blockers");
+});
+
+test("a blocked review ages current meters and its account indicator while preserving Unknown", async ({
+  page,
+}) => {
+  const panel = await connect(page);
+  await review(page, fixtureNames.expired);
+  await expect(panel.getByRole("status")).toContainText("Approval blockers");
+  await expect(panel).toContainText("2,490 requests");
+  await expect(panel).toContainText("Advisory for an empty bucket");
+
+  await page.clock.fastForward(600_000);
+  const definitions = panel.getByRole("definition");
+  await expect(definitions.filter({ hasText: "Stale" })).toHaveCount(2);
+  await expect(definitions.filter({ hasText: "Unknown" })).toHaveCount(1);
+  await expect(panel).not.toContainText("2,490 requests");
+  await expect(panel).not.toContainText("95% threshold reached");
+  await expect(panel).toContainText("Advisory for an empty bucket");
+
+  await page.clock.fastForward(300_000);
+  await expect(panel).not.toContainText("Advisory for an empty bucket");
+  await expect(panel.getByRole("status")).toContainText("Approval blockers");
+});
+
+test("outbound evidence can expire while required headroom remains eligible", async ({
+  page,
+}) => {
+  const panel = await connect(page);
+  await review(page, fixtureNames.outbound);
+  await expect(panel.getByRole("status")).toContainText("No approval blockers");
+  await expect(panel).toContainText("400 GB");
+  await expect(panel).toContainText(
+    "Outbound transfer · Near limit (95% threshold reached)",
+  );
+
+  await page.clock.fastForward(60_000);
+  await expect(
+    panel.getByRole("definition").filter({ hasText: "Stale" }),
+  ).toHaveCount(1);
+  await expect(panel).not.toContainText("400 GB");
+  await expect(panel).not.toContainText(
+    "Outbound transfer · Near limit (95% threshold reached)",
+  );
+  await expect(panel).toContainText("2,490 requests");
+  await expect(panel).toContainText("Advisory for an empty bucket");
   await expect(panel.getByRole("status")).toContainText("No approval blockers");
 });

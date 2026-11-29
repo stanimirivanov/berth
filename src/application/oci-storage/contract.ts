@@ -8,7 +8,10 @@ import type {
   StorageSnapshot,
   UsageSku,
 } from "../../../contracts/oci-storage.ts";
-import { isAllowanceTenancy } from "../../../contracts/oci-storage.ts";
+import {
+  accountEligibilityAge,
+  isAllowanceTenancy,
+} from "../../../contracts/oci-storage.ts";
 
 export type {
   MonthlyReading,
@@ -130,6 +133,6 @@ export function eligibilityExpiry(
   return Number.isFinite(observed) &&
     new Date(observed).toISOString() === value.observedAt &&
     observed <= now
-    ? observed + 86_400_000
+    ? observed + accountEligibilityAge
     : 0;
 }

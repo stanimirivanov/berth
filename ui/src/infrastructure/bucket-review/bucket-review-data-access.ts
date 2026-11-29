@@ -1,7 +1,5 @@
-import {
-  bucketReviewPath,
-  decodeBucketReview,
-} from "../../../contracts/bucket-review";
+import { decodeBucketReview } from "../../../contracts/bucket-review";
+import { bucketReviewPath } from "../../../contracts/bucket-review-path";
 import type { createOwnerSession } from "../../owner-access/owner-session";
 
 /** Review exactly one name through the existing protected owner session. */

@@ -2,4 +2,4 @@
 export {
   bucketReviewPath,
   readBucketReviewName,
-} from "../../contracts/bucket-review";
+} from "../../contracts/bucket-review-path";

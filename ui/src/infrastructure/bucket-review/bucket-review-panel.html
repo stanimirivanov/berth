@@ -21,7 +21,7 @@
       <p role="status">Reviewing bucket plan…</p>
     } @else if (store.unavailable()) {
       <p role="alert">Bucket plan review is unavailable.</p>
-    } @else if (store.result(); as result) {
+    } @else if (store.display(); as result) {
       @switch (result.kind) {
         @case ("collision") {
           <p role="status">A bucket already uses {{ result.name }}. Berth could not verify ownership. Choose another name.</p>
@@ -38,8 +38,8 @@
           <section aria-labelledby="bucket-plan-title">
             <h3 id="bucket-plan-title">Bucket plan review</h3>
             <p role="status">
-              @if (store.expired()) {
-                Review evidence expired. Review the plan again for current headroom.
+              @if (result.expired) {
+                Review evidence expired. Review the plan again to check approval blockers.
               } @else if (result.blockers.length) {
                 Approval blockers found.
               } @else {
@@ -57,38 +57,35 @@
               <div>
                 <dt>Storage</dt>
                 <dd>
-                  @if (store.expired()) { Stale }
-                  @else if (result.storage.status === "current") { {{ (result.storage.remaining / 1_000_000_000) | number: "1.0-9" }} GB }
+                  @if (result.storage.status === "current") { {{ (result.storage.remaining / 1_000_000_000) | number: "1.0-9" }} GB }
                   @else { {{ evidenceStatus[result.storage.status] }} }
                 </dd>
               </div>
               <div>
                 <dt>Monthly API requests</dt>
                 <dd>
-                  @if (store.expired()) { Stale }
-                  @else if (result.requests.status === "current") { {{ result.requests.remaining | number }} requests }
+                  @if (result.requests.status === "current") { {{ result.requests.remaining | number }} requests }
                   @else { {{ evidenceStatus[result.requests.status] }} }
                 </dd>
               </div>
               <div>
                 <dt>Outbound transfer</dt>
                 <dd>
-                  @if (store.expired() && result.outbound.status === "current") { Stale }
-                  @else if (result.outbound.status === "current") { {{ (result.outbound.remaining / 1_000) | number: "1.0-3" }} GB }
+                  @if (result.outbound.status === "current") { {{ (result.outbound.remaining / 1_000) | number: "1.0-3" }} GB }
                   @else { {{ evidenceStatus[result.outbound.status] }} }
-                  @if (result.accountVerified && !store.expired()) {
+                  @if (result.accountVerified) {
                     <span>Advisory for an empty bucket on a verified Always Free-only account.</span>
                   }
                 </dd>
               </div>
             </dl>
-            @if (result.requests.status === "current" && !store.expired()) {
+            @if (result.requests.status === "current") {
               <p class="request-accounting">After the cutoff: {{ result.requests.unreported | number }} additional requests.
                 Uncertain dispatches: {{ result.requests.uncertain | number }}.
                 Unused active reserves: {{ result.requests.reserved | number }} requests.
                 Uncertain dispatches may overlap OCI’s reported usage.</p>
             }
-            @if (warnings().length && !store.expired()) {
+            @if (warnings().length) {
               <h4>Allowance warnings</h4>
               <ul>
                 @for (warning of warnings(); track warning) {
