@@ -1,10 +1,14 @@
 import { decodeInventoryPage } from "../contracts/inventory.js";
-import { readProxy } from "./read-proxy.js";
+import {
+  type OwnerEvidenceBindings,
+  ownerEvidenceCredentials,
+  readProxy,
+} from "./read-proxy.js";
 
 /** Inventory shares the owner's browser access and uses its own upstream bindings. */
 export interface InventoryContext {
   request: Request;
-  env: {
+  env: OwnerEvidenceBindings & {
     BERTH_HISTORY_SITE_ORIGIN?: string;
     BERTH_HISTORY_ACCESS_TOKEN?: string;
     BERTH_HISTORY_UPSTREAM_TOKEN?: string;
@@ -26,6 +30,7 @@ export function inventoryProxy(
       siteOrigin: env.BERTH_HISTORY_SITE_ORIGIN,
       upstreamOrigin: env.BERTH_INVENTORY_NEON_ORIGIN,
       browserToken: env.BERTH_HISTORY_ACCESS_TOKEN,
+      actionToken: ownerEvidenceCredentials(env)?.browser,
       upstreamToken:
         token === env.BERTH_HISTORY_UPSTREAM_TOKEN ? undefined : token,
       project: (value, query) =>

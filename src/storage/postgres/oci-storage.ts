@@ -1,4 +1,8 @@
-import { decodeStorageSnapshot } from "../../../contracts/oci-storage.ts";
+import {
+  decodeStorageSnapshot,
+  isAllowanceTenancy,
+  type OwnerReading,
+} from "../../../contracts/oci-storage.ts";
 import type {
   StorageEvidence,
   StorageRepository,
@@ -10,16 +14,15 @@ import {
 
 /** Validate the dedicated login, host, and TLS options before connecting. */
 function storageConnection(
-  env: Record<string, string | undefined>,
+  configured: string | undefined,
+  role: string,
+  injected: Array<string | undefined> = [],
 ): HostedPostgresConfig {
-  const configured = env.BERTH_OCI_STORAGE_DATABASE_URL;
   const url = new URL(configured ?? "");
   if (
-    [env.DATABASE_URL, env.DATABASE_URL_UNPOOLED].some(
-      (value) => value !== undefined && value !== configured,
-    ) ||
+    injected.some((value) => value !== undefined && value !== configured) ||
     url.protocol !== "postgresql:" ||
-    url.username !== "berth_oci_storage_runtime" ||
+    url.username !== role ||
     !url.password ||
     !/^ep-[a-z0-9-]+\.[a-z0-9.-]+\.neon\.tech$/.test(url.hostname) ||
     (url.port && url.port !== "5432") ||
@@ -52,7 +55,7 @@ function storageConnection(
 
 /** Fail closed before a read or claim if the dedicated login has acquired broader Berth access. */
 const verifyStorageRole = `SELECT
-  current_user = 'berth_oci_storage_runtime' AND session_user = current_user
+  current_user = $1 AND session_user = current_user
     AND current_database() = 'neondb' AND r.rolcanlogin
     AND NOT (r.rolsuper OR r.rolinherit OR r.rolcreatedb OR r.rolcreaterole
       OR r.rolreplication OR r.rolbypassrls OR has_database_privilege(r.oid, current_database(), 'CREATE'))
@@ -70,27 +73,26 @@ const verifyStorageRole = `SELECT
       SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
       WHERE left(n.nspname, 6) = 'berth_'
         AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
-        AND NOT (n.nspname = 'berth_oci_allowances' AND
-          p.oid IN ('berth_oci_allowances.storage_snapshot(text)'::regprocedure,
-                    'berth_oci_allowances.claim_storage(text,timestamptz)'::regprocedure,
-                    'berth_oci_allowances.finish_storage(text,timestamptz,text,jsonb)'::regprocedure))
+        AND NOT (n.nspname = 'berth_oci_allowances'
+          AND p.oid = ANY($2::regprocedure[]))
     )
   AS restricted FROM pg_roles r WHERE r.rolname = current_user`;
 
-/** Expose only the alert snapshot and two bounded settlement operations for one configured tenancy. */
-export function storageRepository(
+/** Connect only as the expected role and reject extra Berth privileges before querying. */
+function scopedQuery(
   tenancy: string,
-  env: Record<string, string | undefined>,
-  client = hostedPostgresClient,
-): StorageRepository {
-  /** Open a short-lived, verified-TLS connection. Application code cannot execute free-form SQL. */
-  async function query(text: string, parameters: unknown[] = []) {
-    if (!/^ocid1\.tenancy\.oc1\.\.[A-Za-z0-9]{1,128}$/.test(tenancy))
-      throw Error("Invalid storage tenancy");
-    const connection = client(storageConnection(env));
+  role: string,
+  allowed: string[],
+  configured: string | undefined,
+  client: typeof hostedPostgresClient,
+  injected?: Array<string | undefined>,
+) {
+  return async (text: string, parameters: unknown[] = []) => {
+    if (!isAllowanceTenancy(tenancy)) throw Error("Invalid storage tenancy");
+    const connection = client(storageConnection(configured, role, injected));
     try {
       await connection.connect();
-      const check = await connection.query(verifyStorageRole);
+      const check = await connection.query(verifyStorageRole, [role, allowed]);
       if (check.rows.length !== 1 || check.rows[0]?.restricted !== true)
         throw Error("OCI storage database privilege boundary failed");
       const { rows } = await connection.query(text, [tenancy, ...parameters]);
@@ -99,7 +101,27 @@ export function storageRepository(
     } finally {
       await connection.end();
     }
-  }
+  };
+}
+
+/** Expose the snapshot and two bounded scheduled settlement operations for one tenancy. */
+export function storageRepository(
+  tenancy: string,
+  env: Record<string, string | undefined>,
+  client = hostedPostgresClient,
+): StorageRepository {
+  const query = scopedQuery(
+    tenancy,
+    "berth_oci_storage_runtime",
+    [
+      "berth_oci_allowances.storage_snapshot(text)",
+      "berth_oci_allowances.claim_storage(text,timestamptz)",
+      "berth_oci_allowances.finish_storage(text,timestamptz,text,jsonb)",
+    ],
+    env.BERTH_OCI_STORAGE_DATABASE_URL,
+    client,
+    [env.DATABASE_URL, env.DATABASE_URL_UNPOOLED],
+  );
 
   return {
     /** Read the latest snapshot without contacting the provider or changing its freshness. */
@@ -132,5 +154,29 @@ export function storageRepository(
         ],
       );
     },
+  };
+}
+
+/** Save a qualified owner reading with a login that cannot read or settle collector state. */
+export function ownerEvidenceWriter(
+  tenancy: string,
+  env: Record<string, string | undefined>,
+  client = hostedPostgresClient,
+) {
+  const query = scopedQuery(
+    tenancy,
+    "berth_oci_evidence_runtime",
+    ["berth_oci_allowances.save_owner_evidence(text,timestamptz,jsonb)"],
+    env.BERTH_OCI_EVIDENCE_DATABASE_URL,
+    client,
+  );
+  return async (reading: OwnerReading, accountUntil: number) => {
+    const result = await query(
+      "SELECT berth_oci_allowances.save_owner_evidence($1, $2, $3) AS result",
+      [new Date(accountUntil).toISOString(), reading],
+    );
+    if (typeof result !== "boolean")
+      throw Error("Owner allowance evidence unavailable");
+    return result;
   };
 }

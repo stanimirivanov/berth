@@ -10,6 +10,7 @@ import {
 import { MatButtonModule } from "@angular/material/button";
 import {
   type MonthlyMeter,
+  type OwnerSubmission,
   outboundZones,
   requestUsageSku,
   type StorageSnapshot,
@@ -17,8 +18,11 @@ import {
 import {
   type CollectionView,
   type MonthlyMeterView,
+  type OwnerEvidenceView,
+  warningMessage,
   warningThreshold,
 } from "../../oci-allowance-model";
+import { OciOwnerEvidence } from "../oci-owner-evidence/oci-owner-evidence";
 
 const monthlyMeters = [
   {
@@ -34,12 +38,6 @@ const monthlyMeters = [
     divisor: 1_000,
   },
 ] as const;
-
-const warningMessage = {
-  80: "Approaching limit (80% threshold reached)",
-  95: "Near limit (95% threshold reached)",
-  100: "Limit reached (100% threshold reached)",
-};
 
 /** Explain the monthly observation's status and the latest settled gap in owner-facing terms. */
 function monthlyReasonMessage(
@@ -77,7 +75,7 @@ function monthlyReasonMessage(
 /** Present the tenancy-wide reading and let the owner reread the saved result. */
 @Component({
   selector: "berth-oci-storage-allowance",
-  imports: [DatePipe, DecimalPipe, MatButtonModule],
+  imports: [DatePipe, DecimalPipe, MatButtonModule, OciOwnerEvidence],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./oci-storage-allowance.html",
   styleUrl: "./oci-storage-allowance.css",
@@ -90,8 +88,13 @@ export class OciStorageAllowance {
     input.required<Record<MonthlyMeter, MonthlyMeterView>>();
   readonly unavailable = input.required<boolean>();
   readonly expired = input.required<boolean>();
+  readonly storageCurrent = input.required<boolean>();
+  readonly storageArrived = input.required<boolean>();
+  readonly storageOwner = input.required<OwnerEvidenceView>();
+  readonly requestOwner = input.required<OwnerEvidenceView>();
   readonly loading = input.required<boolean>();
   readonly refresh = output<void>();
+  readonly save = output<OwnerSubmission>();
 
   protected readonly reading = computed(() => this.snapshot()?.reading ?? null);
   protected readonly pending = computed(
@@ -132,7 +135,7 @@ export class OciStorageAllowance {
     if (this.stale()) {
       return "Stale";
     }
-    return this.reading()?.accountingCutoff ? "Current" : "Unknown";
+    return this.storageCurrent() ? "Current" : "Unknown";
   });
   protected readonly settledReason = computed(() => {
     switch (this.snapshot()?.gap) {
@@ -153,13 +156,13 @@ export class OciStorageAllowance {
     }
   });
   protected readonly reason = computed(() => {
-    if (this.unavailable()) {
-      return "Saved OCI storage evidence could not be read.";
-    }
     if (this.expired()) {
       return "The saved OCI reading has expired.";
     }
-    if (this.pending()) {
+    if (!this.storageArrived()) {
+      return "The saved OCI observation time has not arrived.";
+    }
+    if (this.pending() || this.unavailable()) {
       return null;
     }
     return (
@@ -178,13 +181,13 @@ export class OciStorageAllowance {
   protected readonly gigabyte = 1_000_000_000;
   protected readonly remaining = computed(() => {
     const value = this.reading();
-    return value?.accountingCutoff && !this.stale()
+    return value?.accountingCutoff && this.status() === "Current"
       ? Math.max(0, value.limitBytes - value.usedBytes) / this.gigabyte
       : null;
   });
   protected readonly warning = computed(() => {
     const value = this.reading();
-    if (!value?.accountingCutoff || this.stale()) {
+    if (!value?.accountingCutoff || this.status() !== "Current") {
       return null;
     }
     const warning = warningThreshold(value.usedBytes, value.limitBytes);

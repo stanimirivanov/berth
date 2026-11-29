@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Client } from "pg";
+import { qualifiedOciAllowances } from "../../contracts/oci-storage.ts";
 import { ociStorageApi } from "../../src/application/oci-storage/api.ts";
 import type { MonthlySubmission } from "../../src/application/oci-storage/contract.ts";
-import { storageRepository } from "../../src/storage/postgres/oci-storage.ts";
+import {
+  ownerEvidenceWriter,
+  storageRepository,
+} from "../../src/storage/postgres/oci-storage.ts";
 import { onRequest } from "../../ui/functions/api/inventory/oci-storage.ts";
 
 const tenancy = "ocid1.tenancy.oc1..allowancesfixture";
@@ -30,6 +34,8 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
   const owner = new Client({ ...config, user: "neondb_owner" });
   const runtime = { ...config, user: "berth_oci_storage_runtime" };
   const restricted = new Client(runtime);
+  const writerConfig = { ...config, user: "berth_oci_evidence_runtime" };
+  const writer = new Client(writerConfig);
   try {
     await admin.connect();
     const existing = await admin.query(
@@ -57,6 +63,12 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
     );
     await owner.query(
       await readFile("migrations/016_oci_monthly_usage.sql", "utf8"),
+    );
+    await admin.query(
+      "CREATE ROLE berth_oci_evidence_runtime LOGIN NOINHERIT PASSWORD 'berth-test-only'",
+    );
+    await owner.query(
+      await readFile("migrations/017_oci_owner_evidence.sql", "utf8"),
     );
     const unrelatedFunctions = await owner.query(
       `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -507,7 +519,95 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
       lastSettledAttemptAt: latest,
       pending: null,
     });
+
+    const save = ownerEvidenceWriter(
+      tenancy,
+      {
+        BERTH_OCI_EVIDENCE_DATABASE_URL:
+          "postgresql://berth_oci_evidence_runtime:fixture@ep-fixture.aws.neon.tech/neondb",
+      },
+      () => new Client(writerConfig),
+    );
+    const accountUntil = Date.now() + 3_600_000;
+    const observedAt = new Date(Date.now() - 1_000).toISOString();
+    const submission = {
+      meter: "storage",
+      tenancy,
+      coverage: "complete",
+      unit: "bytes",
+      amount: "16500123456",
+      zeroVerified: false,
+      source: "owner",
+      evidenceSource: "oci-console",
+      observedAt,
+      accountingCutoff: observedAt,
+      expiresAt: new Date(accountUntil).toISOString(),
+    } as const;
+    await writer.connect();
+    await assert.rejects(
+      writer.query("SELECT berth_oci_allowances.storage_snapshot($1)", [
+        tenancy,
+      ]),
+      { code: "42501" },
+    );
+    await assert.rejects(
+      restricted.query(
+        "SELECT berth_oci_allowances.save_owner_evidence($1,$2,$3)",
+        [tenancy, new Date(accountUntil), submission],
+      ),
+      { code: "42501" },
+    );
+    await assert.rejects(
+      writer.query(
+        "SELECT berth_oci_allowances.save_owner_evidence($1,$2,$3)",
+        [tenancy, new Date(accountUntil), { ...submission, amount: "0" }],
+      ),
+      { message: "Invalid owner allowance evidence" },
+    );
+    assert.equal(await save(submission, accountUntil), true);
+    assert.equal(await save(submission, accountUntil), true);
+    assert.equal(
+      await save({ ...submission, amount: "16500123457" }, accountUntil),
+      false,
+    );
+    assert.equal(
+      await save(
+        { ...submission, observedAt: new Date().toISOString() },
+        accountUntil,
+      ),
+      false,
+    );
+    const { tenancy: _scope, ...projected } = submission;
+    assert.deepEqual((await repository.read()).ownerEvidence, {
+      storage: projected,
+    });
+    assert.deepEqual(
+      qualifiedOciAllowances(await repository.read(), Date.now()).storage,
+      projected,
+    );
+    assert.equal(
+      qualifiedOciAllowances(await repository.read(), accountUntil).storage,
+      null,
+    );
+    await owner.query(
+      "UPDATE berth_oci_allowances.storage SET attempted_at = attempted_at - interval '1 hour' WHERE tenancy = $1",
+      [tenancy],
+    );
+    const nextCollection = new Date().toISOString();
+    assert.equal(await repository.claim(nextCollection), true);
+    await repository.finish(nextCollection, {
+      gap: "oci-unavailable",
+      reading: null,
+    });
+    assert.deepEqual((await repository.read()).ownerEvidence, {
+      storage: projected,
+    });
   } finally {
-    await Promise.all([restricted.end(), owner.end(), admin.end()]);
+    await Promise.all([
+      writer.end(),
+      restricted.end(),
+      owner.end(),
+      admin.end(),
+    ]);
   }
 });

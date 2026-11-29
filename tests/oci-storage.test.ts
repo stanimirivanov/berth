@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
-import type { MonthlyReading } from "../contracts/oci-storage.ts";
+import {
+  type MonthlyReading,
+  qualifiedOciAllowances,
+} from "../contracts/oci-storage.ts";
 import { ociStorageApi } from "../src/application/oci-storage/api.ts";
 import type {
   StorageEvidence,
@@ -549,4 +552,230 @@ test("protected snapshot reads never collect and a repeated schedule slot dispat
     reading: null,
   });
   assert.equal(calls, 1);
+});
+
+test("the scoped owner action admits a dated exact storage reading without collecting OCI", async () => {
+  const actionToken = "a".repeat(40);
+  const saved: unknown[] = [];
+  const api = ociStorageApi(
+    token,
+    {
+      async read() {
+        return { attemptedAt: null, gap: null, reading: null };
+      },
+      async claim() {
+        assert.fail("Owner evidence cannot claim a collection");
+      },
+      async finish() {
+        assert.fail("Owner evidence cannot settle scheduled evidence");
+      },
+    },
+    async () => assert.fail("Owner evidence cannot collect OCI"),
+    "fixture",
+    () => now,
+    {
+      token: actionToken,
+      tenancy,
+      accountUntil: () => now + 3_600_000,
+      async save(reading: unknown) {
+        saved.push(reading);
+        return true;
+      },
+    },
+  );
+  const storage = {
+    meter: "storage",
+    tenancy,
+    unit: "bytes",
+    amount: "0",
+    coverage: "complete",
+    zeroVerified: true,
+    evidenceSource: "oci-console",
+    observedAt: iso(now - 600_000),
+    accountingCutoff: iso(now - 900_000),
+  };
+  const read = await api.fetch(
+    new Request("https://fixture.test/api/inventory/oci-storage", {
+      headers: { authorization: `Bearer ${token}` },
+    }),
+  );
+  assert.deepEqual(await read.json(), {
+    attemptedAt: null,
+    gap: null,
+    reading: null,
+    ownerEvidenceTarget: tenancy,
+    ownerEvidenceServerTime: iso(now),
+  });
+  const post = (submission: unknown, access = actionToken) =>
+    api.fetch(
+      new Request("https://fixture.test/api/oci-allowance-evidence", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${access}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(submission),
+      }),
+    );
+
+  assert.equal((await post(storage, token)).status, 401);
+  const wrongScope = await post({ ...storage, tenancy: "another tenancy" });
+  assert.equal(wrongScope.status, 400);
+  assert.deepEqual(await wrongScope.json(), { error: "scope-unverified" });
+  const zero = await post({ ...storage, zeroVerified: false });
+  assert.equal(zero.status, 400);
+  assert.deepEqual(await zero.json(), { error: "quantity-unverified" });
+  assert.equal(saved.length, 0);
+  assert.equal((await post(storage)).status, 200);
+  assert.deepEqual(saved, [
+    {
+      ...storage,
+      source: "owner",
+      expiresAt: iso(now + 3_600_000),
+    },
+  ]);
+});
+
+test("monthly owner admission checks current period, exact requests and account evidence", async () => {
+  let serverNow = now;
+  let accountUntil = now + 600_000;
+  const saved: unknown[] = [];
+  const actionToken = "a".repeat(40);
+  const api = ociStorageApi(
+    token,
+    {
+      async read() {
+        return { attemptedAt: null, gap: null, reading: null };
+      },
+      async claim() {
+        return false;
+      },
+      async finish() {
+        assert.fail("An evidence intake cannot settle automatic evidence");
+      },
+    },
+    async () => assert.fail("An evidence intake cannot collect"),
+    "fixture",
+    () => serverNow,
+    {
+      token: actionToken,
+      tenancy,
+      accountUntil: () => accountUntil,
+      async save(observation) {
+        saved.push(observation);
+        return true;
+      },
+    },
+  );
+  const reading = {
+    meter: "requests",
+    tenancy,
+    unit: "requests",
+    amount: "48000",
+    coverage: "complete",
+    evidenceSource: "oci-usage-report",
+    zeroVerified: false,
+    observedAt: iso(now),
+    accountingCutoff: iso(now - 3_600_000),
+    periodStart: "2026-11-01T00:00:00.000Z",
+    periodEnd: "2026-12-01T00:00:00.000Z",
+  };
+  const post = (body: unknown, headers: HeadersInit = {}) =>
+    api.fetch(
+      new Request("https://fixture.test/api/oci-allowance-evidence", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${actionToken}`,
+          "content-type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+
+  const rejected = [
+    [{ ...reading, unit: "10K Requests" }, "quantity-unverified"],
+    [{ ...reading, amount: "9007199254740992" }, "quantity-unverified"],
+    [{ ...reading, amount: "48000.001" }, "quantity-unverified"],
+    [{ ...reading, coverage: "partial" }, "scope-unverified"],
+    [{ ...reading, evidenceSource: "response-header" }, "source-unverified"],
+    [
+      { ...reading, periodEnd: "2026-11-30T00:00:00.000Z" },
+      "period-unverified",
+    ],
+    [{ ...reading, observedAt: iso(now + 1) }, "time-unverified"],
+    [{ ...reading, accountingCutoff: iso(now + 1) }, "time-unverified"],
+  ] as const;
+  for (const [submission, error] of rejected) {
+    const response = await post(submission);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error });
+  }
+  assert.equal(
+    (await post(reading, { origin: "https://elsewhere.test" })).status,
+    403,
+  );
+  assert.equal(saved.length, 0);
+  assert.deepEqual(await (await post(reading)).json(), { saved: true });
+  assert.deepEqual(saved, [
+    { ...reading, source: "owner", expiresAt: iso(accountUntil) },
+  ]);
+  accountUntil = now;
+  assert.deepEqual(await (await post(reading)).json(), {
+    error: "account-unverified",
+  });
+  serverNow = Date.parse(reading.periodEnd);
+  assert.deepEqual(await (await post(reading)).json(), {
+    error: "period-unverified",
+  });
+  assert.equal(saved.length, 1);
+});
+
+test("owner allowances require verified account eligibility across automatic meter outcomes", () => {
+  const owner = {
+    source: "owner",
+    coverage: "complete",
+    amount: "48000",
+    zeroVerified: false,
+    evidenceSource: "oci-console",
+    observedAt: iso(now - 60_000),
+    accountingCutoff: iso(now - 120_000),
+    expiresAt: iso(now + 600_000),
+  } as const;
+  const storage = { ...owner, meter: "storage", unit: "bytes" } as const;
+  const requests = {
+    ...owner,
+    meter: "requests",
+    unit: "requests",
+    periodStart: "2026-11-01T00:00:00.000Z",
+    periodEnd: "2026-12-01T00:00:00.000Z",
+  } as const;
+  const snapshot = {
+    attemptedAt: iso(now),
+    gap: "storage-coverage-unverified",
+    reading: null,
+    monthly: {
+      requests: { gap: "oci-unavailable", reading: null },
+      outbound: { gap: "usage-coverage-unverified", reading: null },
+    },
+    ownerEvidence: { storage, requests },
+  } satisfies StorageSnapshot;
+  assert.deepEqual(qualifiedOciAllowances(snapshot, now), {
+    storage,
+    requests,
+    outbound: null,
+  });
+
+  const unverified = { gap: "account-unverified", reading: null } as const;
+  for (const saved of [
+    { ...snapshot, ...unverified },
+    { ...snapshot, monthly: { ...snapshot.monthly, requests: unverified } },
+    { ...snapshot, monthly: { ...snapshot.monthly, outbound: unverified } },
+  ]) {
+    assert.deepEqual(qualifiedOciAllowances(saved, now), {
+      storage: null,
+      requests: null,
+      outbound: null,
+    });
+  }
 });

@@ -103,6 +103,61 @@ export interface StorageProvenance {
   } | null;
 }
 
+/** The two required meters that a complete owner observation can qualify. */
+export type OwnerMeter = "storage" | "requests";
+
+/** A fixed OCI provenance label. Raw evidence stays with the owner. */
+export type OwnerEvidenceSource = "oci-console" | "oci-usage-report";
+
+/** Dated, explicitly qualified evidence for the configured tenancy's complete meter. */
+type OwnerObservation = {
+  coverage: "complete";
+  amount: string;
+  zeroVerified: boolean;
+  evidenceSource: OwnerEvidenceSource;
+  observedAt: string;
+  accountingCutoff: string;
+} & (
+  | { meter: "storage"; unit: "bytes" }
+  | {
+      meter: "requests";
+      unit: "requests";
+      periodStart: string;
+      periodEnd: string;
+    }
+);
+
+/** Evidence submission identifies the exact configured tenancy. */
+export type OwnerSubmission = OwnerObservation & { tenancy: string };
+
+/** The saved public projection preserves original dates and a safe provenance label. */
+export type SavedOwnerReading = OwnerObservation & {
+  source: "owner";
+  expiresAt: string;
+};
+
+/** Settlement also carries the tenancy, which the database checks and keeps private. */
+export type OwnerReading = SavedOwnerReading & { tenancy: string };
+
+/** A fixed, owner-actionable rejection code safe to return through Pages. */
+export type OwnerEvidenceError =
+  | "invalid-evidence"
+  | "scope-unverified"
+  | "quantity-unverified"
+  | "source-unverified"
+  | "period-unverified"
+  | "time-unverified"
+  | "account-unverified"
+  | "evidence-conflict";
+
+/** Only an exact, bounded tenancy identifier can be used for evidence scope. */
+export function isAllowanceTenancy(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^ocid1\.tenancy\.oc1\.\.[A-Za-z0-9]{1,128}$/.test(value)
+  );
+}
+
 /** The latest slot, latest settled gap and last retained reading can describe different attempts. */
 export interface StorageSnapshot {
   attemptedAt: string | null;
@@ -110,6 +165,9 @@ export interface StorageSnapshot {
   reading: StorageReading | null;
   provenance?: StorageProvenance;
   monthly?: MonthlyEvidence;
+  ownerEvidence?: Partial<Record<OwnerMeter, SavedOwnerReading>>;
+  ownerEvidenceTarget?: string;
+  ownerEvidenceServerTime?: string;
 }
 
 /** Require an ordinary JSON object before reading interpreted fields. */
@@ -128,6 +186,182 @@ function timestamp(value: unknown): value is string {
     Number.isFinite(Date.parse(value)) &&
     new Date(value).toISOString() === value
   );
+}
+
+/** Derive the existing freshness ceilings using the original evidence times. */
+function ownerDeadline(observation: OwnerObservation) {
+  return observation.meter === "storage"
+    ? Date.parse(observation.accountingCutoff) + 7_200_000
+    : Math.min(
+        Date.parse(observation.observedAt) + 86_400_000,
+        Date.parse(observation.periodEnd),
+      );
+}
+
+/** Validate the entire observation. Decimal text avoids JSON number rounding at admission. */
+function ownerObservation(
+  value: unknown,
+): { reading: OwnerObservation } | { error: OwnerEvidenceError } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "invalid-evidence" };
+  }
+  const {
+    meter,
+    coverage,
+    unit,
+    amount,
+    zeroVerified,
+    evidenceSource,
+    observedAt,
+    accountingCutoff,
+    periodStart,
+    periodEnd,
+    ...extra
+  } = record(value);
+  if (
+    (meter !== "storage" && meter !== "requests") ||
+    Object.keys(extra).length
+  ) {
+    return { error: "invalid-evidence" };
+  }
+  if (coverage !== "complete") {
+    return { error: "scope-unverified" };
+  }
+  if (
+    unit !== (meter === "storage" ? "bytes" : "requests") ||
+    typeof amount !== "string" ||
+    !/^(0|[1-9][0-9]{0,15})$/.test(amount) ||
+    !Number.isSafeInteger(Number(amount)) ||
+    zeroVerified !== (amount === "0")
+  ) {
+    return { error: "quantity-unverified" };
+  }
+  if (
+    evidenceSource !== "oci-console" &&
+    evidenceSource !== "oci-usage-report"
+  ) {
+    return { error: "source-unverified" };
+  }
+  if (
+    !timestamp(observedAt) ||
+    !timestamp(accountingCutoff) ||
+    accountingCutoff > observedAt
+  ) {
+    return { error: "time-unverified" };
+  }
+  const common = {
+    coverage,
+    amount,
+    zeroVerified,
+    evidenceSource,
+    observedAt,
+    accountingCutoff,
+  } as const;
+  if (meter === "storage") {
+    return periodStart === undefined && periodEnd === undefined
+      ? { reading: { ...common, meter, unit: "bytes" } }
+      : { error: "period-unverified" };
+  }
+  const period = usagePeriod(Date.parse(observedAt));
+  if (
+    periodStart !== period.periodStart ||
+    periodEnd !== period.periodEnd ||
+    accountingCutoff <= period.periodStart
+  ) {
+    return { error: "period-unverified" };
+  }
+  return { reading: { ...common, meter, unit: "requests", ...period } };
+}
+
+/** Qualify a new owner submission against the configured tenancy and server clock. */
+export function qualifyOwnerEvidence(
+  value: unknown,
+  tenancy: string,
+  now: number,
+  accountUntil: number,
+): { reading: OwnerReading } | { error: OwnerEvidenceError } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "invalid-evidence" };
+  }
+  const { tenancy: submittedTenancy, ...fields } = record(value);
+  if (submittedTenancy !== tenancy || !isAllowanceTenancy(tenancy)) {
+    return { error: "scope-unverified" };
+  }
+  const result = ownerObservation(fields);
+  if ("error" in result) return result;
+  const reading = result.reading;
+  if (
+    reading.meter === "requests" &&
+    reading.periodStart !== usagePeriod(now).periodStart
+  ) {
+    return { error: "period-unverified" };
+  }
+  if (Date.parse(reading.observedAt) > now || ownerDeadline(reading) <= now) {
+    return { error: "time-unverified" };
+  }
+  if (
+    !Number.isFinite(accountUntil) ||
+    accountUntil <= now ||
+    accountUntil > now + 86_400_000
+  ) {
+    return { error: "account-unverified" };
+  }
+  return {
+    reading: {
+      ...reading,
+      tenancy,
+      source: "owner",
+      expiresAt: new Date(
+        Math.min(accountUntil, ownerDeadline(reading)),
+      ).toISOString(),
+    },
+  };
+}
+
+/** Revalidate saved observations while allowing previously valid readings to expire naturally. */
+function decodeOwnerEvidence(
+  value: unknown,
+): Partial<Record<OwnerMeter, SavedOwnerReading>> {
+  const evidence = record(value);
+  const result: Partial<Record<OwnerMeter, SavedOwnerReading>> = {};
+  for (const [meter, item] of Object.entries(evidence)) {
+    const { source, expiresAt, ...fields } = record(item);
+    const decoded = ownerObservation(fields);
+    if (
+      "error" in decoded ||
+      (meter !== "storage" && meter !== "requests") ||
+      meter !== decoded.reading.meter ||
+      source !== "owner" ||
+      !timestamp(expiresAt) ||
+      expiresAt <= decoded.reading.observedAt ||
+      Date.parse(expiresAt) > ownerDeadline(decoded.reading)
+    ) {
+      throw Error("Invalid owner allowance evidence");
+    }
+    result[meter] = { ...decoded.reading, source, expiresAt };
+  }
+  return result;
+}
+
+/** Project a save result through the fixed public outcome vocabulary. */
+export function decodeOwnerEvidenceResult(
+  value: unknown,
+): { saved: true } | { error: OwnerEvidenceError } {
+  const { saved, error } = record(value);
+  if (saved === true) return { saved };
+  switch (error) {
+    case "invalid-evidence":
+    case "scope-unverified":
+    case "quantity-unverified":
+    case "source-unverified":
+    case "period-unverified":
+    case "time-unverified":
+    case "account-unverified":
+    case "evidence-conflict":
+      return { error };
+    default:
+      throw Error("Invalid owner allowance outcome");
+  }
 }
 
 /** Return only declared reading fields. Provider-specific attributes never reach the browser. */
@@ -314,9 +548,17 @@ export function decodeStorageSnapshot(value: unknown): StorageSnapshot {
     reading: saved,
     provenance,
     monthly,
+    ownerEvidence,
+    ownerEvidenceTarget,
+    ownerEvidenceServerTime,
   } = record(value);
   if (
     (attemptedAt !== null && !timestamp(attemptedAt)) ||
+    (ownerEvidenceTarget !== undefined &&
+      !isAllowanceTenancy(ownerEvidenceTarget)) ||
+    (ownerEvidenceServerTime !== undefined &&
+      (ownerEvidenceTarget === undefined ||
+        !timestamp(ownerEvidenceServerTime))) ||
     (gap !== null &&
       gap !== "account-unverified" &&
       gap !== "region-coverage-unverified" &&
@@ -353,5 +595,116 @@ export function decodeStorageSnapshot(value: unknown): StorageSnapshot {
     reading: observation,
     ...(collection === undefined ? {} : { provenance: collection }),
     ...(monthly === undefined ? {} : { monthly: decodeMonthly(monthly) }),
+    ...(ownerEvidence === undefined
+      ? {}
+      : { ownerEvidence: decodeOwnerEvidence(ownerEvidence) }),
+    ...(ownerEvidenceTarget === undefined ? {} : { ownerEvidenceTarget }),
+    ...(ownerEvidenceServerTime === undefined
+      ? {}
+      : { ownerEvidenceServerTime }),
+  };
+}
+
+/** Determine whether a decoded reading is current using explicit time and observed expiry. */
+export function allowanceReadingIsCurrent(
+  reading: StorageReading | MonthlyReading | SavedOwnerReading,
+  now: number,
+  observedThrough = now,
+) {
+  return (
+    reading.accountingCutoff !== null &&
+    Date.parse(reading.accountingCutoff) <= now &&
+    Date.parse(reading.observedAt) <= now &&
+    observedThrough < Date.parse(reading.expiresAt) &&
+    (!("periodStart" in reading) ||
+      (Date.parse(reading.periodStart) <= now &&
+        observedThrough < Date.parse(reading.periodEnd)))
+  );
+}
+
+/** Qualify a complete automatic observation with a verified settled result. */
+export function qualifiedAutomaticAllowance<
+  T extends StorageReading | MonthlyReading,
+>(
+  reading: T | null | undefined,
+  gap: StorageGap | MonthlyGap | null | undefined,
+  now: number,
+  observedThrough = now,
+): T | null {
+  return gap === null &&
+    reading &&
+    (!("coverage" in reading) || reading.coverage === "complete") &&
+    allowanceReadingIsCurrent(reading, now, observedThrough)
+    ? reading
+    : null;
+}
+
+/** An explicit account eligibility failure applies to the entire saved tenancy. */
+export function accountEligibilityUnverified(snapshot: StorageSnapshot) {
+  return (
+    snapshot.gap === "account-unverified" ||
+    snapshot.monthly?.requests.gap === "account-unverified" ||
+    snapshot.monthly?.outbound.gap === "account-unverified"
+  );
+}
+
+/** Owner evidence can cover a meter gap while account eligibility remains verified. */
+export function qualifiedOwnerAllowance<Meter extends OwnerMeter>(
+  snapshot: StorageSnapshot,
+  meter: Meter,
+  now: number,
+  observedThrough?: number,
+): Extract<SavedOwnerReading, { meter: Meter }> | null;
+
+export function qualifiedOwnerAllowance(
+  snapshot: StorageSnapshot,
+  meter: OwnerMeter,
+  now: number,
+  observedThrough = now,
+): SavedOwnerReading | null {
+  const reading = snapshot.ownerEvidence?.[meter];
+  return reading?.meter === meter &&
+    !accountEligibilityUnverified(snapshot) &&
+    allowanceReadingIsCurrent(reading, now, observedThrough)
+    ? reading
+    : null;
+}
+
+/** Resolve saved meters for downstream admission using the caller's server clock. */
+export function qualifiedOciAllowances(snapshot: StorageSnapshot, now: number) {
+  const pending = snapshot.provenance?.pending;
+  const automaticAvailable =
+    !pending ||
+    (pending.startedAt !== null &&
+      pending.overdueAt !== null &&
+      !pending.previousObservationStale &&
+      now < Date.parse(pending.overdueAt));
+  const autoRequests = snapshot.monthly?.requests;
+  const autoOutbound = snapshot.monthly?.outbound;
+  const automatic = automaticAvailable
+    ? {
+        storage: qualifiedAutomaticAllowance(
+          snapshot.reading,
+          snapshot.gap,
+          now,
+        ),
+        requests: qualifiedAutomaticAllowance(
+          autoRequests?.reading,
+          autoRequests?.gap,
+          now,
+        ),
+        outbound: qualifiedAutomaticAllowance(
+          autoOutbound?.reading,
+          autoOutbound?.gap,
+          now,
+        ),
+      }
+    : { storage: null, requests: null, outbound: null };
+  return {
+    storage:
+      automatic.storage ?? qualifiedOwnerAllowance(snapshot, "storage", now),
+    requests:
+      automatic.requests ?? qualifiedOwnerAllowance(snapshot, "requests", now),
+    outbound: automatic.outbound,
   };
 }

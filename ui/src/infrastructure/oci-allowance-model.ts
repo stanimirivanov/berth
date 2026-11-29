@@ -4,7 +4,28 @@ import {
   type MonthlyOutcome,
   type MonthlyReading,
   monthlyAllowance,
+  type OwnerEvidenceError,
+  qualifiedAutomaticAllowance,
+  type SavedOwnerReading,
 } from "../../contracts/oci-storage";
+
+/** Evidence and action state for the portion of an allowance meter filled by the owner. */
+export interface OwnerEvidenceView {
+  reading: SavedOwnerReading | null;
+  current: boolean;
+  staleReason:
+    | "account-unverified"
+    | "unavailable"
+    | "previous-period"
+    | "expired"
+    | "awaiting-observation"
+    | null;
+  target: string | null;
+  period: { periodStart: string; periodEnd: string };
+  saveInProgress: boolean;
+  saving: boolean;
+  error: OwnerEvidenceError | "unavailable" | null;
+}
 
 /** A pending claim's status and its effect on observations from prior collections. */
 export interface CollectionView {
@@ -32,6 +53,13 @@ export interface MonthlyMeterView {
   remaining: number | null;
   warning: WarningThreshold | null;
 }
+
+/** Owner-visible explanations for each qualified warning threshold. */
+export const warningMessage = {
+  80: "Approaching limit (80% threshold reached)",
+  95: "Near limit (95% threshold reached)",
+  100: "Limit reached (100% threshold reached)",
+};
 
 /** Use the same thresholds for each qualified OCI allowance reading. */
 export function warningThreshold(
@@ -93,7 +121,13 @@ export function monthlyMeterView(
         (gap !== "accounting-cutoff-unverified" || cutoff !== null)));
   const applicable = reading !== null && !awaitingObservation && !stale;
   const current =
-    applicable && reading.coverage === "complete" && cutoff !== null;
+    applicable &&
+    qualifiedAutomaticAllowance(
+      reading,
+      gap,
+      context.now,
+      context.observedThrough,
+    ) !== null;
   const limit = monthlyAllowance[meter];
   let reason: MonthlyMeterView["reason"] =
     gap === undefined && !context.unavailable ? "no-reading" : null;

@@ -92,9 +92,14 @@
     [collection]="storage.collection()"
     [monthlyReadings]="storage.monthly()"
     [expired]="storage.expired()"
+    [storageCurrent]="storage.storageCurrent()"
+    [storageArrived]="storage.storageArrived()"
+    [storageOwner]="storage.storageOwner()"
+    [requestOwner]="storage.requestOwner()"
     [unavailable]="storage.unavailable()"
     [loading]="storage.loading()"
-    (refresh)="storage.refresh()" />
+    (refresh)="storage.refresh()"
+    (save)="storage.submit($event)" />
 }
 
 <berth-hosting-usage

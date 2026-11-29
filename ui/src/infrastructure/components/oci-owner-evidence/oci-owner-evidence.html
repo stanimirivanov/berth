@@ -1,0 +1,79 @@
+@if (view().reading; as value) {
+  <section [attr.aria-label]="view().current ? 'Current owner evidence' : 'Previous owner observation'">
+    @if (!view().current) {
+      <h4>Previous owner observation</h4>
+    }
+    <p role="status">
+      <strong>{{ view().current ? "Current" : "Stale" }}</strong>
+      {{ stale() }}
+    </p>
+    <dl>
+      <dt>{{ view().current ? "Used allowance" : "Last reported usage" }}</dt>
+      <dd>{{ used() / size().divisor | number: "1.0-9" }} {{ size().unit }}</dd>
+      @if (view().current) {
+        <dt>Remaining allowance</dt>
+        <dd>{{ remaining() | number: "1.0-9" }} {{ size().unit }}</dd>
+      }
+      <dt>Source</dt>
+      <dd>Owner evidence · {{ value.evidenceSource === "oci-console" ? "OCI Console" : "OCI usage report" }}</dd>
+      @if (value.meter === "requests") {
+        <dt>UTC billing period</dt>
+        <dd>
+          <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
+          to
+          <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
+        </dd>
+      }
+      <dt>Observed</dt>
+      <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
+      <dt>Accounting cutoff</dt>
+      <dd><time [attr.datetime]="value.accountingCutoff">{{ value.accountingCutoff | date: "medium" : "UTC" }} UTC</time></dd>
+      <dt>Observation expiry</dt>
+      <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
+    </dl>
+    @if (warning(); as message) {
+      <p class="oci-storage-warning"><strong>{{ message }}</strong></p>
+    }
+  </section>
+}
+
+@if (view().target; as target) {
+  <form (submit)="submit($event, amount.value, source.value, observed.value, cutoff.value, complete.checked, zero.checked)">
+    <fieldset [disabled]="view().saveInProgress">
+      <legend>Supply the missing {{ meter() === "storage" ? "storage" : "monthly request" }} reading</legend>
+      <p>Tenancy <strong>{{ target }}</strong></p>
+      @if (meter() === "storage") {
+        <p>Use a whole byte count that covers all eligible storage tiers and regions, including buckets outside Berth.</p>
+      } @else {
+        <p>Use the conservative whole request count for SKU B91627 across the tenancy, including use outside Berth.</p>
+        <p>Use period-to-date coverage from {{ view().period.periodStart | date: "mediumDate" : "UTC" }} to the accounting cutoff, before {{ view().period.periodEnd | date: "mediumDate" : "UTC" }} UTC.</p>
+      }
+      <p>Use OCI evidence that establishes when accounting is complete through the cutoff. A response date or report end alone does not establish the cutoff. Enter both times as UTC timestamps such as 2026-11-28T14:00:00.000Z.</p>
+      <label>{{ size().inputLabel }}
+        <input #amount type="text" inputmode="numeric" pattern="0|[1-9][0-9]{0,15}" maxlength="16" required>
+      </label>
+      <label>Evidence source
+        <select #source required>
+          <option value="">Select OCI source</option>
+          <option value="oci-console">OCI Console</option>
+          <option value="oci-usage-report">OCI usage report</option>
+        </select>
+      </label>
+      <label>Observation time (UTC)
+        <input #observed type="text" maxlength="24" required>
+      </label>
+      <label>Accounting cutoff (UTC)
+        <input #cutoff type="text" maxlength="24" required>
+      </label>
+      <label><input #complete type="checkbox" required> I verified complete coverage through the accounting cutoff</label>
+      <label><input #zero type="checkbox"> OCI explicitly reported zero for the complete scope</label>
+      <button type="submit">Save reading</button>
+    </fieldset>
+  </form>
+}
+@if (view().saving) {
+  <p role="status">Saving owner evidence…</p>
+}
+@if (error(); as message) {
+  <p role="alert">{{ message }}</p>
+}

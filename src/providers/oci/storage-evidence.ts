@@ -5,21 +5,18 @@ import {
   SimpleAuthenticationDetailsProvider,
 } from "oci-common";
 import {
+  eligibilityExpiry,
+  isStorageTarget,
   type MonthlySubmission,
   missingMonthlyEvidence,
   type StorageCollector,
   type StorageEvidence,
+  type StorageTarget,
   storageAllowance,
   usagePeriod,
 } from "../../application/oci-storage/contract.ts";
 import { boundedJson, untilAborted } from "../../http/bounded-json.ts";
 import { monthlyUsageReport } from "./monthly-usage-report.ts";
-
-/** The OCI connection is bound to the same tenancy and home region as the plan evidence. */
-export interface StorageTarget {
-  tenancy: string;
-  region: string;
-}
 
 const hour = 3_600_000;
 const day = 24 * hour;
@@ -73,33 +70,6 @@ export function storageEvidenceSigner(
   );
 }
 
-/** The limits value cannot establish account type. Require fresh Console evidence tied to the target. */
-function eligibilityExpiry(
-  value: unknown,
-  target: StorageTarget,
-  now: number,
-): number {
-  if (
-    value === null ||
-    typeof value !== "object" ||
-    !("tenancy" in value) ||
-    value.tenancy !== target.tenancy ||
-    !("region" in value) ||
-    value.region !== target.region ||
-    !("plan" in value) ||
-    value.plan !== "always-free-only" ||
-    !("observedAt" in value) ||
-    typeof value.observedAt !== "string"
-  )
-    return 0;
-  const observed = Date.parse(value.observedAt);
-  return Number.isFinite(observed) &&
-    new Date(observed).toISOString() === value.observedAt &&
-    observed <= now
-    ? observed + 24 * hour
-    : 0;
-}
-
 /** Read the provider's current quota usage as integer bytes, including a qualified explicit zero. */
 function usedBytes(value: unknown): number | undefined {
   if (
@@ -143,11 +113,7 @@ export function ociStorageEvidence(
   send: typeof fetch = fetch,
   now: () => number = Date.now,
 ): StorageCollector {
-  if (
-    !/^ocid1\.tenancy\.oc1\.\.[A-Za-z0-9]{1,128}$/.test(target.tenancy) ||
-    !/^[a-z]{2}-[a-z]+-[1-9][0-9]?$/.test(target.region)
-  )
-    throw Error("Invalid storage connection scope");
+  if (!isStorageTarget(target)) throw Error("Invalid storage connection scope");
   const identity = `https://identity.${target.region}.oci.oraclecloud.com/20160918/tenancies/${target.tenancy}/regionSubscriptions`;
   const limits = new URL(
     `https://limits.${target.region}.oci.oraclecloud.com/20190729/services/object-storage/limits/storage-bytes/resourceAvailability`,

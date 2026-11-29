@@ -188,7 +188,12 @@ test("Pages routes only the two read APIs through Functions and catches nested I
     {
       ...routes,
       include: routes.include.filter(
-        (path) => !["/api/retry", "/api/retry/*"].includes(path),
+        (path) =>
+          ![
+            "/api/retry",
+            "/api/retry/*",
+            "/api/oci-allowance-evidence",
+          ].includes(path),
       ),
     },
     {

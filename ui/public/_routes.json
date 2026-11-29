@@ -6,7 +6,8 @@
     "/api/inventory",
     "/api/inventory/*",
     "/api/retry",
-    "/api/retry/*"
+    "/api/retry/*",
+    "/api/oci-allowance-evidence"
   ],
   "exclude": []
 }

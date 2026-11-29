@@ -1,7 +1,11 @@
-import { readProxy } from "./read-proxy.js";
+import {
+  type OwnerEvidenceBindings,
+  ownerEvidenceCredentials,
+  readProxy,
+} from "./read-proxy.js";
 
 /** Pages runtime bindings. Both tokens are secrets, supplied independently. */
-interface HistoryBindings {
+interface HistoryBindings extends OwnerEvidenceBindings {
   BERTH_HISTORY_SITE_ORIGIN?: string;
   BERTH_HISTORY_NEON_ORIGIN?: string;
   BERTH_HISTORY_ACCESS_TOKEN?: string;
@@ -26,6 +30,7 @@ export function historyProxy(
       siteOrigin: env.BERTH_HISTORY_SITE_ORIGIN,
       upstreamOrigin: env.BERTH_HISTORY_NEON_ORIGIN,
       browserToken: env.BERTH_HISTORY_ACCESS_TOKEN,
+      actionToken: ownerEvidenceCredentials(env)?.browser,
       upstreamToken: env.BERTH_HISTORY_UPSTREAM_TOKEN,
     },
     upstream,

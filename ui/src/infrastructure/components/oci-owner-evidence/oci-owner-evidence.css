@@ -1,0 +1,23 @@
+berth-oci-owner-evidence {
+  display: block;
+
+  fieldset {
+    border: 1px solid currentColor;
+    border-radius: 0.25rem;
+    margin-block: 1rem;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+    padding: 1rem;
+  }
+
+  label {
+    display: block;
+    margin-block: 0.75rem;
+  }
+
+  input:not([type="checkbox"]),
+  select {
+    display: block;
+    max-inline-size: 100%;
+  }
+}

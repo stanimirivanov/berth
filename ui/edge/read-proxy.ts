@@ -7,7 +7,12 @@ interface ReadBindings {
   upstreamOrigin: string | undefined;
   browserToken: string | undefined;
   upstreamToken: string | undefined;
-  project?: (value: unknown, query: URLSearchParams) => unknown;
+  actionToken?: string | undefined;
+  project?: (
+    value: unknown,
+    query: URLSearchParams,
+    ownerAction: boolean,
+  ) => unknown;
 }
 
 const token = /^[A-Za-z0-9_-]{32,128}$/;
@@ -15,6 +20,39 @@ const maxBytes = 128 * 1024;
 
 /** Browser allowlist keys for protected read-only capabilities. */
 type ReadKind = "history" | "inventory" | "oci-storage";
+
+/** Owner evidence credentials are distinct from all existing read credentials. */
+export interface OwnerEvidenceBindings {
+  BERTH_HISTORY_ACCESS_TOKEN?: string;
+  BERTH_HISTORY_UPSTREAM_TOKEN?: string;
+  BERTH_INVENTORY_UPSTREAM_TOKEN?: string;
+  BERTH_OCI_STORAGE_UPSTREAM_TOKEN?: string;
+  BERTH_OCI_EVIDENCE_ACCESS_TOKEN?: string;
+  BERTH_OCI_EVIDENCE_UPSTREAM_TOKEN?: string;
+}
+
+/** An action bearer can share the Owner sign-in only in an action-enabled configuration. */
+export function ownerEvidenceCredentials(env: OwnerEvidenceBindings) {
+  const browser = env.BERTH_OCI_EVIDENCE_ACCESS_TOKEN;
+  const upstream = env.BERTH_OCI_EVIDENCE_UPSTREAM_TOKEN;
+  const read = [
+    env.BERTH_HISTORY_ACCESS_TOKEN,
+    env.BERTH_HISTORY_UPSTREAM_TOKEN,
+    env.BERTH_INVENTORY_UPSTREAM_TOKEN,
+    env.BERTH_OCI_STORAGE_UPSTREAM_TOKEN,
+  ];
+  return browser &&
+    upstream &&
+    token.test(browser) &&
+    token.test(upstream) &&
+    token.test(env.BERTH_HISTORY_ACCESS_TOKEN ?? "") &&
+    token.test(env.BERTH_OCI_STORAGE_UPSTREAM_TOKEN ?? "") &&
+    browser !== upstream &&
+    !read.includes(browser) &&
+    !read.includes(upstream)
+    ? { browser, upstream }
+    : undefined;
+}
 
 /** Accept only a canonical HTTPS origin, optionally with a trailing slash. */
 export function origin(value: string | undefined): URL {
@@ -25,7 +63,7 @@ export function origin(value: string | undefined): URL {
 }
 
 /** Hash both inputs and compare every digest byte without an early exit. */
-async function matches(actual: string, expected: string) {
+export async function matches(actual: string, expected: string) {
   const hash = async (value: string) =>
     new Uint8Array(
       await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
@@ -151,8 +189,15 @@ export async function readProxy(
     )
       return reply({ error: "not-found" }, 404);
     const authorization = request.headers.get("authorization") ?? "";
+    if (authorization.length > 135)
+      return reply({ error: "unauthorized" }, 401);
+    const actionAccess = config.actionToken;
+    const actionAuthorized =
+      !!actionAccess &&
+      actionAccess !== service &&
+      (await matches(authorization, `Bearer ${actionAccess}`));
     if (
-      authorization.length > 135 ||
+      !actionAuthorized &&
       !(await matches(authorization, `Bearer ${access}`))
     )
       return reply({ error: "unauthorized" }, 401);
@@ -175,7 +220,9 @@ export async function readProxy(
       try {
         const value = await readJson(response);
         return reply(
-          config.project ? config.project(value, url.searchParams) : value,
+          config.project
+            ? config.project(value, url.searchParams, actionAuthorized)
+            : value,
         );
       } finally {
         if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
