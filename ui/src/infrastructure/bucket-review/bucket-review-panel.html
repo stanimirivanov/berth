@@ -53,7 +53,8 @@
               @if (result.approval; as approval) {
                 <div><dt>Namespace</dt><dd>{{ approval.namespace }}</dd></div>
                 <div><dt>Region</dt><dd>{{ approval.region }}</dd></div>
-                <div><dt>Execution deadline</dt><dd><time [attr.datetime]="result.validUntil">{{ result.validUntil | date: "medium" }}</time></dd></div>
+                <div><dt>Approval deadline</dt><dd><time [attr.datetime]="result.validUntil">{{ result.validUntil | date: "medium" }}</time></dd></div>
+                <div><dt>Execution deadline</dt><dd><time [attr.datetime]="approval.executionExpiresAt">{{ approval.executionExpiresAt | date: "medium" }}</time></dd></div>
               }
               <div><dt>Reviewed</dt><dd><time [attr.datetime]="result.reviewedAt">{{ result.reviewedAt | date: "medium" }}</time></dd></div>
             </dl>

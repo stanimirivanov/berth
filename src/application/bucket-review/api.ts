@@ -6,6 +6,7 @@ import {
 } from "../../../contracts/bucket-review.ts";
 import {
   bucketApprovalPath,
+  bucketCancellationPath,
   bucketReviewPath,
   readBucketReviewName,
 } from "../../../contracts/bucket-review-path.ts";
@@ -20,6 +21,7 @@ export function bucketReviewApi(
   token: string,
   review: (name: string) => Promise<BucketPlanReview>,
   approve?: (id: string) => Promise<BucketApproval | null>,
+  cancel?: (operation: string) => Promise<boolean>,
 ) {
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const expected = digest(`Bearer ${token}`);
@@ -38,7 +40,16 @@ export function bucketReviewApi(
     /** Reject a bad method, origin or owner bearer before reading any plan evidence. */
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
-      const action = url.pathname === bucketApprovalPath ? approve : undefined;
+      const action =
+        url.pathname === bucketApprovalPath && approve
+          ? { field: "plan", run: approve }
+          : url.pathname === bucketCancellationPath && cancel
+            ? {
+                field: "operation",
+                run: async (id: string) =>
+                  (await cancel(id)) ? { kind: "cancelled" } : null,
+              }
+            : undefined;
       if (url.pathname !== bucketReviewPath && !action)
         return reply({ error: "not-found" }, 404);
       const method = action ? "POST" : "GET";
@@ -61,7 +72,7 @@ export function bucketReviewApi(
       )
         return reply({ error: "unauthorized" }, 401);
       if (action) {
-        let plan: unknown;
+        let id: unknown;
         try {
           if (
             url.search ||
@@ -76,17 +87,17 @@ export function bucketReviewApi(
           if (
             !body ||
             typeof body !== "object" ||
-            !("plan" in body) ||
+            !(action.field in body) ||
             Object.keys(body).length !== 1
           )
             throw Error();
-          plan = body.plan;
-          if (!isOperationId(plan)) throw Error();
+          id = (body as Record<string, unknown>)[action.field];
+          if (!isOperationId(id)) throw Error();
         } catch {
           return reply({ kind: "rejected" }, 400);
         }
         try {
-          const result = await action(plan);
+          const result = await action.run(id);
           return result ? reply(result) : reply({ kind: "rejected" }, 409);
         } catch {
           return unavailable();

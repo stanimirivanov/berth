@@ -214,7 +214,44 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     );
     expect(bundle).not.toContain("/api/inventory/bucket-review");
     expect(bundle).not.toContain("/api/inventory/bucket-approval");
+    expect(bundle).not.toContain("/api/history/cancel-provisioning");
+    expect(bundle).not.toContain("Cancel provisioning");
   }
+});
+
+test("the staged browser shows a waiting operation without a cancellation control", async ({
+  page,
+}) => {
+  const waiting = {
+    ...item(first),
+    kind: "bucket-provisioning",
+    provisioning: { state: "waiting", changedAt: "2026-11-28T14:12:00.000Z" },
+    outcome: "active",
+    phase: null,
+    expiresAt: "2026-11-28T14:25:00.000Z",
+    budgets: {
+      normal: { used: 0, limit: 160 },
+      cleanup: { used: 0, limit: 40 },
+    },
+    unresolved: { requests: 0, mutations: 0 },
+  };
+  await page.clock.setFixedTime(new Date("2026-11-28T14:12:02.000Z"));
+  await page.route("**/api/history", (route) =>
+    route.fulfill({
+      json: { items: [waiting], next: null },
+    }),
+  );
+  await page.route(`**/api/history/${first}`, (route) =>
+    route.fulfill({ json: waiting }),
+  );
+  await page.goto(`/operations/${first}`);
+  await page.getByLabel("History access token").fill("h".repeat(40));
+  await page.getByRole("button", { name: "Load history" }).click();
+  const selected = page.getByRole("region", { name: "Selected operation" });
+  await expect(selected).toContainText("Waiting for verified OCI headroom");
+  await expect(
+    selected.getByRole("button", { name: "Cancel provisioning" }),
+  ).toHaveCount(0);
 });
 
 test("the staged browser hides owner submission even if the saved read advertises action access", async ({

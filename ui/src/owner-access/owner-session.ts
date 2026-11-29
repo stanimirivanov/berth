@@ -2,6 +2,7 @@ import { computed, InjectionToken, signal } from "@angular/core";
 import { isOperationId } from "../operation-id";
 import {
   bucketApprovalPath,
+  bucketCancellationPath,
   bucketReviewPath,
   readBucketReviewName,
 } from "./bucket-review-path";
@@ -201,6 +202,31 @@ export function createOwnerSession(
         );
   }
 
+  const canCancelBucket = computed(
+    () => bucketCancellationPath !== null && status() === "verified",
+  );
+
+  /** Withdraw the exact pending operation using the same verified owner credential. */
+  function cancelBucket<T>(
+    operation: string,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    if (
+      bucketCancellationPath === null ||
+      !canCancelBucket() ||
+      !isOperationId(operation)
+    ) {
+      return Promise.resolve({ kind: "unavailable" });
+    }
+    return protectedRequest(
+      bucketCancellationPath,
+      JSON.stringify({ operation }),
+      decode,
+      isCurrent,
+    );
+  }
+
   return {
     status,
     canRead,
@@ -210,6 +236,8 @@ export function createOwnerSession(
     read,
     submitAllowanceEvidence,
     approveBucket,
+    canCancelBucket,
+    cancelBucket,
   };
 }
 

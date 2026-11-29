@@ -96,7 +96,7 @@
                         [activated]="operation() === item.operation">
                         <span matListItemTitle class="operation-id">{{ item.operation }}</span>
                         <span matListItemLine class="operation-summary">
-                          <strong class="status">{{ item.outcome }}</strong>&ngsp;<time [attr.datetime]="item.startedAt">{{ item.startedAt | date: 'medium' : 'UTC' }} UTC</time>
+                          <strong class="status">{{ item.provisioning ? provisioningLabels[item.provisioning.state] : item.outcome }}</strong>&ngsp;<time [attr.datetime]="item.startedAt">{{ item.startedAt | date: 'medium' : 'UTC' }} UTC</time>
                         </span>
                         <span matListItemLine class="operation-summary">Phase: {{ item.phase ?? 'Not recorded' }} · Unresolved mutations: {{ item.unresolved.mutations }}</span>
                       </a>
@@ -177,6 +177,31 @@
                 <dd>{{ selected.objectRemoved ? 'Yes' : 'No' }}</dd>
                 }
               </dl>
+              @if (provisioningState(); as state) {
+                <p role="status">{{ provisioningLabels[state] }}.</p>
+                @if (state === "waiting") {
+                  <p>Berth will recheck saved evidence and resume this plan if headroom qualifies before the approval expires.</p>
+                }
+                @if (state === "expired" || state === "changed") {
+                  <p><a href="/" routerLink="/">Review the bucket in Infrastructure</a> and approve a new plan to proceed.</p>
+                }
+                @if (state === "cancelled" ? selected.provisioning : null; as cancelled) {
+                  <p>Cancelled at <time [attr.datetime]="cancelled.changedAt">{{ cancelled.changedAt | date: 'medium' : 'UTC' }} UTC</time>.</p>
+                }
+                @if (showCancellation()) {
+                  <berth-cancel-provisioning-button
+                    [disabled]="detailLoading() || store.cancellation() === 'pending' || store.cancellation() === 'cancelled'"
+                    (requested)="store.cancelProvisioning()"
+                  />
+                }
+              }
+              @if (provisioningState() !== "cancelled") {
+                @if (store.cancellation() === "rejected") {
+                  <p role="alert">Cancellation was rejected. Check the recorded status for the latest result.</p>
+                } @else if (store.cancellation() === "unavailable") {
+                  <p role="alert">Cancellation could not be confirmed. Check the recorded status for the latest result.</p>
+                }
+              }
               <h3>Execution window (UTC)</h3>
               <dl>
                 <dt>Started</dt>

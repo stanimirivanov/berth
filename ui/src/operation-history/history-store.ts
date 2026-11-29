@@ -1,5 +1,6 @@
 import { DestroyRef, inject } from "@angular/core";
 import { patchState, signalStore, withMethods, withState } from "@ngrx/signals";
+import { decodeBucketCancellation } from "../../contracts/bucket-review";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import {
   HISTORY_READER,
@@ -29,6 +30,7 @@ interface State {
   detailLoading: boolean;
   listFailure: { before: string | null } | null;
   detailFailure: "missing" | "unavailable" | null;
+  cancellation: "pending" | "cancelled" | "rejected" | "unavailable" | null;
 }
 
 /** The request identity and target shared by the queue and reply checks. */
@@ -45,6 +47,7 @@ const initial: State = {
   detailLoading: false,
   listFailure: null,
   detailFailure: null,
+  cancellation: null,
 };
 
 /** Own history snapshots and serialize reads for the single-reader service. */
@@ -54,6 +57,7 @@ export const HistoryStore = signalStore(
     const owner = inject(OWNER_SESSION);
     const reader = inject(HISTORY_READER);
     let active = false;
+    let cancellationRequest: symbol | null = null;
     let inboxPage: ListResult | null = null;
     const pending: Partial<Record<Read["pane"], Read>> = {};
     const latest: Partial<Record<Read["pane"], Read>> = {};
@@ -67,6 +71,7 @@ export const HistoryStore = signalStore(
     };
     const unsubscribe = owner.onClear(() => {
       inboxPage = null;
+      cancellationRequest = null;
       discardReads();
       patchState(store, initial);
     });
@@ -202,8 +207,10 @@ export const HistoryStore = signalStore(
       }
       delete pending.detail;
       delete latest.detail;
+      cancellationRequest = null;
       patchState(store, {
         operation,
+        cancellation: null,
         detail: null,
         detailFailure: null,
         detailLoading: false,
@@ -230,7 +237,9 @@ export const HistoryStore = signalStore(
       /** Preserve settled views while discarding work from the departed screen. */
       leave() {
         discardReads();
+        cancellationRequest = null;
         patchState(store, {
+          cancellation: null,
           listLoading: false,
           listReadSucceeded: false,
           detailLoading: false,
@@ -249,6 +258,43 @@ export const HistoryStore = signalStore(
         const failure = store.listFailure();
         if (failure) {
           enqueue({ pane: "list", before: failure.before });
+        }
+      },
+      /** Refresh both History views after the action, including ambiguous HTTP outcomes. */
+      async cancelProvisioning() {
+        const operation = store.operation();
+        const record = store.detail()?.record;
+        if (
+          !operation ||
+          !record ||
+          record.operation !== operation ||
+          (record.provisioning?.state !== "queued" &&
+            record.provisioning?.state !== "waiting") ||
+          Date.parse(record.expiresAt) <= Date.now() ||
+          cancellationRequest !== null
+        ) {
+          return;
+        }
+        const request = Symbol();
+        cancellationRequest = request;
+        patchState(store, { cancellation: "pending" });
+        const current = () => cancellationRequest === request;
+        const result = await owner.cancelBucket(
+          operation,
+          decodeBucketCancellation,
+          current,
+        );
+        if (!current()) {
+          return;
+        }
+        cancellationRequest = null;
+        patchState(store, {
+          cancellation:
+            result.kind === "success" ? result.value.kind : "unavailable",
+        });
+        enqueue({ pane: "detail", operation });
+        if (store.list()) {
+          enqueue({ pane: "list", before: store.list()?.before ?? null });
         }
       },
       /** Re-read the current selection without clearing its successful result. */

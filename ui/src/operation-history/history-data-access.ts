@@ -1,3 +1,4 @@
+import { bucketProvisioningStates } from "../../contracts/history-fields";
 import { validTimestamp } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import type { createOwnerSession } from "../owner-access/owner-session";
@@ -25,6 +26,23 @@ function record(value: unknown): Operation {
     )
   ) {
     throw Error();
+  }
+  if (item.provisioning !== undefined) {
+    if (
+      item.kind !== "bucket-provisioning" ||
+      !item.provisioning ||
+      !bucketProvisioningStates.includes(item.provisioning.state) ||
+      !validTimestamp(item.provisioning.changedAt)
+    ) {
+      throw Error();
+    }
+    const { state } = item.provisioning;
+    if (
+      item.outcome !==
+      (state === "queued" || state === "waiting" ? "active" : "failed")
+    ) {
+      throw Error();
+    }
   }
   for (const key of ["normal", "cleanup", "monitoring", "neon"] as const) {
     const meter = item.budgets?.[key];

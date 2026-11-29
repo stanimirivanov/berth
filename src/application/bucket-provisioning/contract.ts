@@ -33,7 +33,7 @@ export interface ScopedBucketReviewEvidence extends ReviewEvidence {
   nameTarget: BucketScope & { name: string };
 }
 
-/** Read name evidence with the scope required to authorize an exact provider request. */
+/** Read saved name and allowance evidence without issuing provider requests. */
 export interface ScopedBucketReviewReader {
   read(name: string, now: number): Promise<ScopedBucketReviewEvidence>;
 }
@@ -74,16 +74,22 @@ export interface SavedBucketPlan {
   scope: BucketScope;
   reviewedAt: string;
   expiresAt: string;
+  executionExpiresAt: string;
   evidence: ScopedBucketReviewEvidence;
   reviewedActivity: RequestActivity;
 }
 
-/** Return the earliest live evidence deadline before committing the write. */
+/** A current reading either permits a bounded commit, blocks it, or supersedes the exact plan. */
+export type CreationQualification =
+  | { kind: "qualified"; deadline: number }
+  | { kind: "waiting" | "changed" };
+
+/** Evaluate the currently saved evidence before committing the exact approved write. */
 export type QualifyCreation = (
   plan: SavedBucketPlan,
   now: number,
   activity: RequestActivity,
-) => Promise<number | null>;
+) => Promise<CreationQualification>;
 
 /** One atomic view of the configured tenancy plus its current reservations. */
 export interface ProvisioningAdmission {
@@ -130,6 +136,8 @@ export interface ProvisioningStore {
   admission<T>(
     project: (view: ProvisioningAdmission) => Promise<T>,
   ): Promise<T>;
+  /** Withdraw the selected queued approval only while no create may have been sent. */
+  cancel(operation: string): Promise<boolean>;
   claim(delivery: string): Promise<BucketClaim | null>;
   reserve(
     claim: BucketClaim,

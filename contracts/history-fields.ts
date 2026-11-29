@@ -22,3 +22,15 @@ export function validTimestamp(value: unknown): value is string {
   const date = value.slice(0, 10);
   return new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) === date;
 }
+
+/** Dated History states for provisioning before a possible create or after authority ends. */
+export const bucketProvisioningStates = [
+  "queued",
+  "waiting",
+  "expired",
+  "changed",
+  "cancelled",
+] as const;
+
+/** The History status of pending or concluded pre-create provisioning. */
+export type BucketProvisioningState = (typeof bucketProvisioningStates)[number];

@@ -1,10 +1,12 @@
 import { InjectionToken } from "@angular/core";
+import type { BucketProvisioningState } from "../../contracts/history-fields";
 import type { OwnerRead } from "../owner-access/owner-session";
 
 /** Browser-only allowlist; app counters are never provider allowances. */
 export interface Operation {
   operation: string;
   kind?: "bucket-provisioning";
+  provisioning?: { state: BucketProvisioningState; changedAt: string };
   startedAt: string;
   expiresAt: string;
   outcome: string;

@@ -27,15 +27,17 @@ import {
 } from "@angular/material/list";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { ActivatedRoute, RouterLink } from "@angular/router";
+import type { BucketProvisioningState } from "../../contracts/history-fields";
 import { timestampCeilingMillis } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import { activeExpiry, attentionReasons, ownerProcedures } from "./attention";
+import { CancelProvisioningButton } from "./components/cancel-provisioning-button";
 import type { Operation } from "./history-reader";
 import { HistoryStore } from "./history-store";
 import { RetryPanel } from "./retry/retry-panel";
 
-/** Read-only history screen. The shell holds accepted access in tab memory. */
+/** Present recorded History and pre-create provisioning controls when available. */
 @Component({
   selector: "berth-operation-history",
   imports: [
@@ -51,6 +53,7 @@ import { RetryPanel } from "./retry/retry-panel";
     MatNavList,
     MatProgressBarModule,
     RetryPanel,
+    CancelProvisioningButton,
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./operation-history.html",
@@ -175,6 +178,36 @@ export class OperationHistory {
   protected readonly reasons = computed(() => {
     const detail = this.detail();
     return detail ? attentionReasons(detail.record, this.now()) : [];
+  });
+
+  protected readonly provisioningLabels: Record<
+    BucketProvisioningState,
+    string
+  > = {
+    queued: "Provisioning queued",
+    waiting: "Waiting for verified OCI headroom",
+    cancelled: "Provisioning cancelled before create",
+    expired: "Provisioning approval expired",
+    changed: "The approved bucket plan changed",
+  };
+  protected readonly provisioningState = computed(() => {
+    const record = this.detail()?.record;
+    const state = record?.provisioning?.state;
+    if (
+      record &&
+      (state === "queued" || state === "waiting") &&
+      Date.parse(record.expiresAt) <= this.now()
+    ) {
+      return "expired";
+    }
+    return state;
+  });
+  protected readonly showCancellation = computed(() => {
+    const state = this.provisioningState();
+    return (
+      this.owner.canCancelBucket() &&
+      (state === "queued" || state === "waiting")
+    );
   });
 
   protected readonly retryAccessLabel = RetryPanel.accessLabel;
