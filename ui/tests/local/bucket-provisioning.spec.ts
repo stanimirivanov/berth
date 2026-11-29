@@ -8,6 +8,7 @@ import {
   bucketProviderFixture,
   bucketProvisioningFixture,
   bucketScheduleRequest,
+  fixtureRetryOwner,
 } from "../../../tests/fixtures/bucket-provisioning.ts";
 import { expectNoAxeViolations } from "../axe";
 
@@ -345,6 +346,88 @@ test("a confirmed cancellation stays visible while its History refresh fails", a
     expect(fake.calls).toEqual([]);
   } finally {
     allowFailure.resolve();
+    await fixture.close();
+  }
+});
+
+test("History Retry shows exact post-expiry work and restores its linked result after reload", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  let first = true;
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      if (first) {
+        first = false;
+        throw Error("Synthetic uncertain create");
+      }
+      return fake.provider.create(target, configuration, signal, dispatch);
+    },
+    async inspect(_target, dispatch) {
+      return { kind: "create-cannot-complete", dispatch };
+    },
+  });
+  try {
+    const { api, schedule } = fixture.restart();
+    await bindOwnerRoutes(page, api);
+    const history = await approveFromInfrastructure(
+      page,
+      "Fixture.BrowserRetry",
+    );
+    await schedule.fetch(bucketScheduleRequest());
+    fixture.advanceClock(16 * 60_000);
+    await history.click();
+    const selected = page.getByRole("region", { name: "Selected operation" });
+    await expect(selected).toContainText("needs-reconciliation");
+    const originalCutoff = await selected
+      .getByText("Expires", { exact: true })
+      .locator("xpath=following-sibling::dd[1]")
+      .locator("time")
+      .getAttribute("datetime");
+
+    await selected.getByRole("button", { name: "Retry provisioning" }).click();
+    const retry = selected.getByRole("region", { name: "Retry provisioning" });
+    await retry.getByLabel("Retry owner credential").fill(fixtureRetryOwner);
+    await retry.getByRole("button", { name: "Sign in to Retry" }).click();
+    await retry.getByRole("button", { name: "Check provider" }).click();
+    await expect(retry).toContainText("Waiting for approval");
+    await expect(retry).toContainText("Fixture.BrowserRetry");
+    await expect(retry).toContainText("Create the private Standard bucket");
+    await expect(retry).toContainText("Verify the exact bucket");
+    await expect(retry).toContainText("Protected cleanup reserve");
+    await expectNoAxeViolations(page);
+    await retry.getByRole("button", { name: "Approve proposal" }).click();
+    await expect(retry).toContainText("Continuing provisioning");
+    expect(fake.calls).toEqual([]);
+
+    const hosted = fixture.restart();
+    expect(
+      await (await hosted.schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "created" });
+    expect(
+      await (await hosted.schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "verified" });
+    await page.reload();
+    await page.getByLabel("History access token").fill(fixtureOwner);
+    await page.getByRole("button", { name: "Load history" }).click();
+    await selected.getByRole("button", { name: "Retry provisioning" }).click();
+    await retry.getByLabel("Retry owner credential").fill(fixtureRetryOwner);
+    await retry.getByRole("button", { name: "Sign in to Retry" }).click();
+    await expect(retry).toContainText("Completed");
+    await expect(retry).toContainText("Provider observed");
+    await expect(
+      retry.getByRole("button", { name: "Approve proposal" }),
+    ).toHaveCount(0);
+    await expect(selected).toContainText("needs-reconciliation");
+    await expect(
+      selected
+        .getByText("Expires", { exact: true })
+        .locator("xpath=following-sibling::dd[1]")
+        .locator("time"),
+    ).toHaveAttribute("datetime", originalCutoff ?? "");
+    await expectNoAxeViolations(page);
+  } finally {
     await fixture.close();
   }
 });

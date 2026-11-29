@@ -11,7 +11,9 @@ const runtimePackages = {
   "src/application/bucket-provisioning/contract.ts": [],
   "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
   "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],
+  "src/application/bucket-provisioning/retry.ts": [],
   "src/storage/postgres/bucket-provisioning.ts": [],
+  "src/storage/postgres/bucket-retry.ts": [],
   "src/application/bucket-review/api.ts": ["node:crypto"],
   "src/application/bucket-review/contract.ts": [],
   "src/application/bucket-review/review.ts": [],
@@ -89,9 +91,12 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   "src/application/bucket-provisioning/contract.ts": [
     "contracts/bucket-review.ts",
     "contracts/inventory.ts",
+    "contracts/oci-bucket-identity.ts",
     "src/application/bucket-review/contract.ts",
     "src/application/history/contract.ts",
     "src/application/inventory/contract.ts",
+    "src/application/retry/continuation.ts",
+    "src/application/retry/contract.ts",
   ],
   "src/application/bucket-provisioning/provisioning.ts": [
     "contracts/bucket-review.ts",
@@ -101,8 +106,12 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/oci-storage/contract.ts",
   ],
   "src/application/bucket-provisioning/scheduled.ts": [
-    "contracts/oci-bucket-identity.ts",
     "src/application/bucket-provisioning/contract.ts",
+    "src/http/bounded-json.ts",
+  ],
+  "src/application/bucket-provisioning/retry.ts": [
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/retry/contract.ts",
     "src/http/bounded-json.ts",
   ],
   "src/storage/postgres/bucket-provisioning.ts": [
@@ -112,6 +121,13 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/bucket-provisioning/contract.ts",
     "src/application/bucket-review/contract.ts",
     "src/application/history/contract.ts",
+    "src/storage/postgres/bucket-retry.ts",
+  ],
+  "src/storage/postgres/bucket-retry.ts": [
+    "contracts/bucket-review.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/retry/contract.ts",
+    "src/http/bounded-json.ts",
   ],
   "src/application/bucket-review/api.ts": [
     "contracts/bucket-review-path.ts",
@@ -166,6 +182,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/retry/contract.ts",
   ],
   "src/application/retry/continuation.ts": [
+    "contracts/bucket-review-path.ts",
     "contracts/retry-timing.ts",
     "src/application/retry/contract.ts",
   ],

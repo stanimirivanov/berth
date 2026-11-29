@@ -132,7 +132,9 @@
             }
             @if (detail(); as detail) {
               @let selected = detail.record;
-              @if (reasons().length || (retryAccessLabel && selected.kind !== "bucket-provisioning")) {
+              @let managedRetry = selected.kind === "bucket-provisioning";
+              @let showRetry = retryAccessLabel && (!managedRetry || selected.outcome === "needs-reconciliation" || selected.unresolved.mutations > 0 || (selected.outcome === "active" && selected.phase === "bucket" && retryOriginalExpired()));
+              @if (reasons().length || showRetry) {
                 <section [class.attention-reasons]="reasons().length > 0" [attr.aria-label]="reasons().length ? 'Attention reasons' : retryAccessLabel">
                   @if (reasons().length) {
                     <h3>Needs attention</h3>
@@ -149,10 +151,11 @@
                     </div>
                     }
                   }
-                  @if (retryAccessLabel && selected.kind !== "bucket-provisioning") {
+                  @if (showRetry) {
                     @for (record of [selected]; track record.operation) {
                       <berth-retry-panel
                         [operation]="record.operation"
+                        [managed]="managedRetry"
                         [originalExpired]="retryOriginalExpired()"
                         [originalCleanup]="record.cleanupRequested || record.phase === 'cleanup'"
                       />

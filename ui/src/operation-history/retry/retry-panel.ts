@@ -38,10 +38,16 @@ export class RetryPanel {
   static readonly accessLabel = "Retry access";
   protected readonly store = inject(RetryStore);
   readonly operation = input.required<string>();
+  readonly managed = input(false);
   readonly originalExpired = input.required<boolean>();
   readonly originalCleanup = input.required<boolean>();
   protected readonly checkAvailable = computed(() =>
-    canCheckProvider(this.store.snapshot(), this.originalExpired()),
+    canCheckProvider(
+      this.store.snapshot(),
+      this.originalExpired(),
+      this.managed(),
+      this.store.checked(),
+    ),
   );
   protected readonly blockedByCleanup = computed(() => {
     const current = this.store.snapshot();

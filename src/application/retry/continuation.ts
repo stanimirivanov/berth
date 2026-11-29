@@ -1,9 +1,15 @@
 import * as Schema from "effect/Schema";
+import { isBucketName } from "../../../contracts/bucket-review-path.ts";
 import {
   validApprovalChronology,
   validProposalChronology,
 } from "../../../contracts/retry-timing.ts";
-import { retryId, retryTargetFields, retryTimestamp } from "./contract.ts";
+import {
+  type RetrySession,
+  retryId,
+  retryTargetFields,
+  retryTimestamp,
+} from "./contract.ts";
 
 const ownerProcedure = Schema.Literal(
   "https://github.com/stanimirivanov/berth/blob/main/docs/trial/retry-continuation.md",
@@ -77,6 +83,34 @@ const proposal = Schema.Union([
     ]),
   }),
 ]).check(Schema.makeFilter(validProposalChronology));
+const bucketProposal = Schema.Struct({
+  operation: retryId,
+  kind: Schema.Literal("bucket-provisioning"),
+  stage: Schema.Literal("waiting-for-approval"),
+  proposal: retryId,
+  target: Schema.Struct({
+    ...retryTargetFields,
+    bucket: Schema.String.check(Schema.makeFilter(isBucketName)),
+    instance: retryId,
+  }),
+  evidence: Schema.Struct({
+    observedAt: retryTimestamp,
+    allowanceCheckedAt: retryTimestamp,
+    reference: retryId,
+  }),
+  startsAt: retryTimestamp,
+  creationCutoff: retryTimestamp,
+  expiresAt: retryTimestamp,
+  approveBy: retryTimestamp,
+  limits: Schema.Struct({
+    normal: Schema.Literal(2),
+    cleanup: Schema.Literal(40),
+  }),
+  steps: Schema.Tuple([
+    Schema.Literal("create-bucket"),
+    Schema.Literal("verify-bucket"),
+  ]),
+}).check(Schema.makeFilter(validProposalChronology));
 const approvalFields = {
   operation: retryId,
   scope: Schema.Literal("after-expiry"),
@@ -86,6 +120,7 @@ const approvalFields = {
   startsAt: retryTimestamp,
   expiresAt: retryTimestamp,
   ownerProcedure,
+  kind: Schema.optionalKey(Schema.Literal("bucket-provisioning")),
 };
 const approval = Schema.Union([
   Schema.Struct({
@@ -98,6 +133,7 @@ const approval = Schema.Union([
     ...approvalFields,
     stage: Schema.Literal("completed"),
     progress: Schema.Literal("completed"),
+    observedAt: Schema.optionalKey(retryTimestamp),
     reason: Schema.Null,
   }),
   Schema.Struct({
@@ -118,6 +154,7 @@ export const decodeContinuation = Schema.decodeUnknownSync(
   Schema.NullOr(
     Schema.Union([
       stop,
+      approval,
       Schema.Struct({
         operation: retryId,
         stage: Schema.Literals(["continuing-provisioning", "completed"]),
@@ -125,8 +162,15 @@ export const decodeContinuation = Schema.decodeUnknownSync(
         expiresAt: retryTimestamp,
         creationCutoff: retryTimestamp,
       }),
+      Schema.Struct({
+        operation: retryId,
+        kind: Schema.Literal("bucket-provisioning"),
+        stage: Schema.Literal("completed"),
+        scope: Schema.Literals(["original-window", "after-expiry"]),
+        observedAt: retryTimestamp,
+      }),
+      bucketProposal,
       proposal,
-      approval,
     ]),
   ),
 );
@@ -138,4 +182,5 @@ export const decodeApproval = Schema.decodeUnknownSync(Schema.NullOr(approval));
 export type RetryContinuation = (
   operation: string,
   proposal: string | null,
+  session?: RetrySession,
 ) => Promise<ReturnType<typeof decodeContinuation>>;

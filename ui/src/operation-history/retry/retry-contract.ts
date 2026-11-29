@@ -3,6 +3,7 @@ import {
   validProposalChronology,
   validRetryTimestamp,
 } from "../../../../contracts/retry-timing.js";
+import { isBucketName } from "../../../contracts/bucket-review-path";
 import { isOperationId } from "../../operation-id";
 
 /** Owner guidance for authorizing or recovering a linked continuation. */
@@ -85,6 +86,7 @@ export const stageLabels = {
 
 /** Display labels for the closed list of proposal steps. */
 export const stepLabels = {
+  "verify-bucket": "Verify the exact bucket",
   "create-bucket": "Create the private Standard bucket",
   "upload-fixture": "Upload the fixed fixture",
   "verify-and-clean-up": "Verify the fixture and clean up the new resources",
@@ -92,8 +94,8 @@ export const stepLabels = {
     "Verify and remove the fixture while preserving the original bucket",
 } as const;
 
-/** Public fields from the protected Retry service, with proposal fields required together. */
-export interface RetryProposal {
+/** Exact shared scope and timing fields for a Retry proposal. */
+interface ProposalFields {
   operation: string;
   stage: "waiting-for-approval";
   proposal: string;
@@ -105,25 +107,42 @@ export interface RetryProposal {
     instance: string | null;
   };
   steps: (keyof typeof stepLabels)[];
-  evidence: {
-    observedAt: string;
-    allowanceCheckedAt: string;
-    iamCheckedAt: string;
-    reference: string;
-  };
   startsAt: string;
   creationCutoff: string;
   expiresAt: string;
   approveBy: string;
-  limits: {
-    normal: number;
-    cleanup: number;
-    monitoring: number;
-    application: number;
-    applicationCleanup: number;
-    attemptsPerAction: number;
-  };
 }
+
+/** Managed bucket and retained trial proposals have distinct authorized steps and limits. */
+type RetryProposal = ProposalFields &
+  (
+    | {
+        kind: "bucket-provisioning";
+        evidence: {
+          observedAt: string;
+          allowanceCheckedAt: string;
+          reference: string;
+        };
+        limits: { normal: 2; cleanup: 40 };
+      }
+    | {
+        kind?: never;
+        evidence: {
+          observedAt: string;
+          allowanceCheckedAt: string;
+          iamCheckedAt: string;
+          reference: string;
+        };
+        limits: {
+          normal: number;
+          cleanup: number;
+          monitoring: number;
+          application: number;
+          applicationCleanup: number;
+          attemptsPerAction: number;
+        };
+      }
+  );
 
 /** Stage, linked authorization and original cutoff remain distinct. */
 export type RetryStatus =
@@ -134,16 +153,28 @@ export type RetryStatus =
       reason: Reason;
       ownerProcedure: string;
       checkedScope?: "original-window" | "after-expiry";
+      observedAt?: string;
+      checksUsed?: number;
     }
   | {
       operation: string;
       stage: "continuing-provisioning" | "completed";
+      kind?: never;
       scope: "original-window";
       expiresAt: string;
       creationCutoff: string;
     }
   | {
       operation: string;
+      kind: "bucket-provisioning";
+      stage: "completed";
+      scope: "original-window" | "after-expiry";
+      observedAt: string;
+    }
+  | {
+      operation: string;
+      kind?: "bucket-provisioning";
+      observedAt?: string;
       stage: "continuing-provisioning" | "completed" | "needs-attention";
       scope: "after-expiry";
       authorization: "approved";
@@ -190,11 +221,29 @@ export function retryStatus(
   ) {
     throw Error();
   }
+  const managed = value.kind === "bucket-provisioning";
+  if (
+    approved === undefined &&
+    managed &&
+    value.authorization === undefined &&
+    stage === "completed" &&
+    (value.scope === "original-window" || value.scope === "after-expiry") &&
+    validRetryTimestamp(value.observedAt)
+  ) {
+    return {
+      operation,
+      kind: "bucket-provisioning",
+      stage,
+      scope: value.scope,
+      observedAt: value.observedAt,
+    };
+  }
   if (approved === undefined && stage === "waiting-for-approval") {
     return decodeProposal(value, operation);
   }
   if (
     approved === undefined &&
+    !managed &&
     value.scope === "original-window" &&
     (stage === "completed" || stage === "continuing-provisioning")
   ) {
@@ -242,12 +291,24 @@ export function retryStatus(
       scope: "after-expiry",
       authorization: "approved",
       ownerProcedure: link,
+      ...(managed ? { kind: "bucket-provisioning" as const } : {}),
       approvedAt,
       startsAt,
       expiresAt,
     } as const;
     if (stage === "completed" && progress === "completed" && reason === null) {
-      return { ...approval, stage, progress, reason };
+      if (managed && !validRetryTimestamp(value.observedAt)) {
+        throw Error();
+      }
+      return {
+        ...approval,
+        stage,
+        progress,
+        reason,
+        ...(managed && validRetryTimestamp(value.observedAt)
+          ? { observedAt: value.observedAt }
+          : {}),
+      };
     }
     if (
       stage === "continuing-provisioning" &&
@@ -286,15 +347,21 @@ function decodeProposal(
   const { observedAt, iamCheckedAt, allowanceCheckedAt, reference } = evidence;
   const instance = target.instance;
   const steps = value.steps;
-  const expected =
-    instance === null
+  const managed = value.kind === "bucket-provisioning";
+  const expected = managed
+    ? (["create-bucket", "verify-bucket"] as const)
+    : instance === null
       ? (["create-bucket", "upload-fixture", "verify-and-clean-up"] as const)
       : (["upload-fixture", "verify-and-remove-fixture"] as const);
   const { startsAt, creationCutoff, expiresAt, approveBy } = value;
   if (
     typeof id !== "string" ||
     !isOperationId(id) ||
-    target.bucket !== `berth-${operation.replaceAll("-", "")}` ||
+    (managed
+      ? !isBucketName(target.bucket) ||
+        target.bucket === "." ||
+        target.bucket === ".."
+      : target.bucket !== `berth-${operation.replaceAll("-", "")}`) ||
     !matches(target.region, /^[a-z]{2}-[a-z]+-[1-9]$/) ||
     !matches(target.namespace, /^[A-Za-z0-9_-]{1,64}$/) ||
     !matches(
@@ -302,14 +369,13 @@ function decodeProposal(
       /^ocid1\.compartment\.oc1\.\.[A-Za-z0-9]{1,128}$/,
     ) ||
     !(
-      instance === null ||
+      (!managed && instance === null) ||
       (typeof instance === "string" && isOperationId(instance))
     ) ||
     !Array.isArray(steps) ||
     steps.length !== expected.length ||
     expected.some((step, index) => steps[index] !== step) ||
     !validRetryTimestamp(observedAt) ||
-    !validRetryTimestamp(iamCheckedAt) ||
     !validRetryTimestamp(allowanceCheckedAt) ||
     !matches(reference, /^[A-Za-z0-9_-]{1,80}$/) ||
     !validRetryTimestamp(startsAt) ||
@@ -322,16 +388,12 @@ function decodeProposal(
       expiresAt,
       approveBy,
     }) ||
-    limits.normal !== 160 ||
     limits.cleanup !== 40 ||
-    limits.monitoring !== 20 ||
-    limits.application !== 64 ||
-    limits.applicationCleanup !== 12 ||
-    limits.attemptsPerAction !== 3
+    typeof target.bucket !== "string"
   ) {
     throw Error();
   }
-  return {
+  const common: ProposalFields = {
     operation,
     stage: "waiting-for-approval",
     proposal: id,
@@ -343,11 +405,35 @@ function decodeProposal(
       instance,
     },
     steps: [...expected],
-    evidence: { observedAt, iamCheckedAt, allowanceCheckedAt, reference },
     startsAt,
     creationCutoff,
     expiresAt,
     approveBy,
+  };
+  if (managed) {
+    if (limits.normal !== 2 || !isOperationId(reference)) {
+      throw Error();
+    }
+    return {
+      ...common,
+      kind: "bucket-provisioning",
+      limits: { normal: limits.normal, cleanup: limits.cleanup },
+      evidence: { observedAt, allowanceCheckedAt, reference },
+    };
+  }
+  if (
+    !validRetryTimestamp(iamCheckedAt) ||
+    limits.normal !== 160 ||
+    limits.monitoring !== 20 ||
+    limits.application !== 64 ||
+    limits.applicationCleanup !== 12 ||
+    limits.attemptsPerAction !== 3
+  ) {
+    throw Error();
+  }
+  return {
+    ...common,
+    evidence: { observedAt, iamCheckedAt, allowanceCheckedAt, reference },
     limits: {
       normal: limits.normal,
       cleanup: limits.cleanup,
@@ -387,14 +473,42 @@ export function reconciliationStop(
   if (checked.stage !== "needs-attention" || "continuation" in checked) {
     throw Error();
   }
-  return { ...checked, checkedScope: scope };
+  const used =
+    typeof value.checks === "object" && value.checks !== null
+      ? object(value.checks).used
+      : undefined;
+  const checksUsed = used === 0 || used === 1 || used === 2 ? used : undefined;
+  return {
+    ...checked,
+    checkedScope: scope,
+    ...(validRetryTimestamp(value.observedAt)
+      ? { observedAt: value.observedAt }
+      : {}),
+    ...(checksUsed === undefined ? {} : { checksUsed }),
+  };
 }
 
 /** Permit a new check only when required or when the in-window check can be replaced after expiry. */
 export function canCheckProvider(
   snapshot: RetryStatus | null,
   originalExpired: boolean,
+  managed = false,
+  checked = false,
 ) {
+  if (managed && snapshot?.stage === "needs-attention") {
+    if (checked) {
+      return false;
+    }
+    if ("continuation" in snapshot) {
+      return snapshot.kind === "bucket-provisioning";
+    }
+    return (
+      (!("checksUsed" in snapshot) ||
+        snapshot.checksUsed !== 2 ||
+        (snapshot.checkedScope === "original-window" && originalExpired)) &&
+      snapshot.reason !== "operation-completed"
+    );
+  }
   return (
     snapshot?.stage === "needs-attention" &&
     !("continuation" in snapshot) &&

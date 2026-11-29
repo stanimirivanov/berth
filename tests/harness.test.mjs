@@ -140,11 +140,10 @@ test("managed bucket schedules use feature ports without importing trial or prov
   const file = "src/application/bucket-provisioning/scheduled.ts";
   const files = {
     [file]: [
-      'import { isBucketId } from "../../../contracts/oci-bucket-identity.ts";',
+      'import { matchesBucket } from "./contract.ts";',
       'import type { BucketProvider } from "./contract.ts";',
       'import { boundedJson } from "../../http/bounded-json.ts";',
     ].join("\n"),
-    "contracts/oci-bucket-identity.ts": "",
     "src/application/bucket-provisioning/contract.ts": "",
     "src/http/bounded-json.ts": "",
     "src/providers/oci/client.ts": "",

@@ -46,13 +46,16 @@ export function retryApi(
       /^Bearer brr1\.([0-9]{13})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/.exec(
         header,
       );
-    if (!parts?.[3]) return false;
-    const remaining = Number(parts[1]) - now();
-    return (
-      remaining > 0 &&
-      remaining <= lifetimeMs &&
-      equal(parts[3], signature(`${parts[1]}.${parts[2]}`))
-    );
+    if (!parts?.[2] || !parts[3]) return null;
+    const expiresAt = Number(parts[1]);
+    const remaining = expiresAt - now();
+    if (
+      remaining <= 0 ||
+      remaining > lifetimeMs ||
+      !equal(parts[3], signature(`${parts[1]}.${parts[2]}`))
+    )
+      return null;
+    return { id: parts[2], expiresAt, issuedAt: expiresAt - lifetimeMs };
   }
 
   /** Never cache session material or reflect provider and database diagnostics. */
@@ -104,13 +107,13 @@ export function retryApi(
           expiresAt: new Date(expires).toISOString(),
         });
       }
-      if (request.method === "POST" && !validSession(credential))
-        return reply({ error: "unauthorized" }, 401);
+      const session = validSession(credential);
+      if (!session) return reply({ error: "unauthorized" }, 401);
       if (!operation) return reply({ error: "not-found" }, 404);
       try {
         if (statusRead || proposal) {
           if (!continuation) return reply({ error: "retry-unavailable" }, 503);
-          const raw = await continuation(operation, proposal);
+          const raw = await continuation(operation, proposal, session);
           const result = proposal
             ? decodeApproval(raw)
             : decodeContinuation(raw);
@@ -127,7 +130,11 @@ export function retryApi(
           return reply(result);
         }
         const status = decodeRetryStatus(
-          await act(request.method === "POST" ? "start" : "status", operation),
+          await act(
+            request.method === "POST" ? "start" : "status",
+            operation,
+            session,
+          ),
         );
         if (status && status.operation !== operation)
           throw Error("Retry status mismatch");
