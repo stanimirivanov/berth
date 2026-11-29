@@ -75,6 +75,8 @@
     "build:oci-storage": "pnpm build && node dist/scripts/build-oci-storage.js",
     "lint:contracts": "biome check ui/contracts && eslint ui/contracts && pnpm run lint:oci-storage-contract",
     "lint:oci-storage-contract": "biome check contracts && eslint contracts",
+    "test:bucket-provisioning-db": "pnpm run build && node dist/tests/integration/bucket-provisioning.test.js",
+    "test:bucket-provisioning-browser": "pnpm run build && pnpm run build:ui && pnpm --dir ui exec playwright test --config playwright.bucket-provisioning.config.ts",
     "test:oci-storage-db": "pnpm run build && node --test dist/tests/integration/oci-storage.test.js"
   },
   "dependencies": {

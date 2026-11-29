@@ -275,6 +275,24 @@ partial staging is rejected rather than verified against different code. Ignored
 build/dependency output remains outside that guarantee. Hooks can be bypassed; CI
 and reviewed branch rules are the authority. The hook never stages or changes files.
 
+## Local bucket provisioning
+
+Set `BERTH_TEST_POSTGRES_PORT` to the disposable loopback PostgreSQL service
+and run `pnpm test:bucket-provisioning-db` and
+`pnpm test:bucket-provisioning-browser`. Only these suites install the managed
+bucket fixture ledger and compose owner approval with the synthetic provider.
+The browser suite closes the signed-in context, delivers the native schedule
+envelopes from the test process, then signs in again to read Infrastructure and
+History. The staged read-only release has no bucket approval route or controls.
+
+The approved local execution window starts at approval and ends at the displayed
+review evidence deadline. Before committing a create request the scheduled
+handler checks both the original review and current saved evidence. One delivery
+can commit one normal request. A possible create stays unresolved if its
+response or claim is lost. Successful buckets stay present past expiry, with 40
+requests protected for separately authorized cleanup until verified removal
+evidence is recorded.
+
 ## Enforcement limits
 
 - The TypeScript AST parser is developer tooling. Backend compilation uses its own

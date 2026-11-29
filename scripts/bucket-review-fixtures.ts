@@ -1,4 +1,11 @@
-import { bucketReviewPath } from "../contracts/bucket-review-path.ts";
+import type {
+  BucketApproval,
+  BucketPlanReview,
+} from "../contracts/bucket-review.ts";
+import {
+  bucketApprovalPath,
+  bucketReviewPath,
+} from "../contracts/bucket-review-path.ts";
 import type { InventoryInstance } from "../contracts/inventory.ts";
 import {
   type StorageSnapshot,
@@ -12,8 +19,12 @@ import type {
 } from "../src/application/bucket-review/contract.ts";
 import { reviewBucket } from "../src/application/bucket-review/review.ts";
 import { historyApi } from "../src/application/history/api.ts";
-import type { HistoryDetail } from "../src/application/history/contract.ts";
+import type {
+  HistoryDetail,
+  HistoryRead,
+} from "../src/application/history/contract.ts";
 import { inventoryApi } from "../src/application/inventory/api.ts";
+import type { InventoryReader } from "../src/application/inventory/contract.ts";
 
 /** Public, deliberately non-secret bearer accepted only by the loopback fixture adapter. */
 export const fixtureOwner = "berth-loopback-fixture-owner".repeat(2);
@@ -30,10 +41,11 @@ export const fixtureNames = {
   account: "Fixture.AccountUnknown",
 } as const;
 
-const target = {
+export const fixtureTarget = {
   tenancy: "ocid1.tenancy.oc1..bucketreviewfixture",
   region: "eu-frankfurt-1",
 };
+const target = fixtureTarget;
 const retainedAt = "2026-11-20T09:00:00Z";
 const managed: InventoryInstance = {
   instance: "10000000-0000-4000-8000-000000000021",
@@ -201,13 +213,27 @@ function record(row: InventoryInstance): HistoryDetail {
   };
 }
 
-/** Serve only fixture reads through the existing same-origin application interfaces. */
-export function bucketReviewFixtureApi(clock: () => number = Date.now) {
-  const review = bucketReviewApi(fixtureOwner, (name) =>
-    reviewBucket(name, bucketReviewFixtureReader, clock),
+/** A local fixture can opt in to owner approval while the review-only preview stays separate. */
+interface BucketWorkflow {
+  review(name: string): Promise<BucketPlanReview>;
+  approve(id: string): Promise<BucketApproval | null>;
+  history: HistoryRead;
+  inventory: InventoryReader;
+}
+
+/** Serve the same-origin application routes with synthetic evidence. */
+export function bucketReviewFixtureApi(
+  clock: () => number = Date.now,
+  workflow?: BucketWorkflow,
+) {
+  const review = bucketReviewApi(
+    fixtureOwner,
+    workflow?.review ??
+      ((name) => reviewBucket(name, bucketReviewFixtureReader, clock)),
+    workflow?.approve,
   );
   const records = [record(provisioning), record(managed)];
-  const history = historyApi(fixtureOwner, {
+  const historyRead: HistoryRead = {
     async list(before, limit) {
       const remaining = before
         ? records.filter(({ operation }) => operation < before)
@@ -224,8 +250,9 @@ export function bucketReviewFixtureApi(clock: () => number = Date.now) {
     async detail(operation) {
       return records.find((entry) => entry.operation === operation) ?? null;
     },
-  });
-  const inventory = inventoryApi(fixtureOwner, {
+  };
+  const history = historyApi(fixtureOwner, workflow?.history ?? historyRead);
+  const inventoryRead: InventoryReader = {
     async page(after, limit) {
       const remaining = [managed, provisioning].filter(
         (row) => after == null || after < row.instance,
@@ -241,12 +268,17 @@ export function bucketReviewFixtureApi(clock: () => number = Date.now) {
         offering: "oci-object-storage-bucket",
       };
     },
-  });
+  };
+  const inventory = inventoryApi(
+    fixtureOwner,
+    workflow?.inventory ?? inventoryRead,
+  );
   return {
-    /** Keep the preview confined to the same owner bearer and these fixed read routes. */
+    /** Dispatch only the existing owner routes and the opt-in local approval. */
     async fetch(request: Request): Promise<Response> {
       const path = new URL(request.url).pathname;
-      if (path === bucketReviewPath) return review.fetch(request);
+      if (path === bucketReviewPath || path === bucketApprovalPath)
+        return review.fetch(request);
       if (path === "/api/inventory") return inventory.fetch(request);
       if (path === "/api/history" || path.startsWith("/api/history/"))
         return history.fetch(request);

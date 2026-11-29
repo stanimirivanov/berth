@@ -19,6 +19,7 @@ const budget = Schema.Struct({
 }).check(Schema.makeFilter(({ used, limit }) => used <= limit));
 const record = Schema.Struct({
   operation: operationId,
+  kind: Schema.optionalKey(Schema.Literal("bucket-provisioning")),
   startedAt: timestamp,
   expiresAt: timestamp,
   outcome: Schema.Literals([
@@ -37,8 +38,8 @@ const record = Schema.Struct({
   budgets: Schema.Struct({
     normal: budget,
     cleanup: budget,
-    monitoring: budget,
-    neon: budget,
+    monitoring: Schema.optionalKey(budget),
+    neon: Schema.optionalKey(budget),
   }),
   unresolved: Schema.Struct({
     requests: count,
@@ -46,7 +47,13 @@ const record = Schema.Struct({
   }).check(
     Schema.makeFilter(({ requests, mutations }) => mutations <= requests),
   ),
-});
+}).check(
+  Schema.makeFilter(({ kind, budgets }) =>
+    kind === "bucket-provisioning"
+      ? budgets.monitoring === undefined && budgets.neon === undefined
+      : budgets.monitoring !== undefined && budgets.neon !== undefined,
+  ),
+);
 const page = Schema.Struct({
   items: Schema.Array(record).check(Schema.isMaxLength(historyPageLimit)),
   next: Schema.NullOr(operationId),

@@ -13,6 +13,7 @@ export type InventoryInstance = {
   operation: string;
   displayName: string;
   region: string;
+  namespace?: string;
   observedAt: string;
 } & (
   | {
@@ -49,6 +50,7 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
     operation,
     displayName,
     region,
+    namespace,
     presence,
     observedAt,
     lastVerifiedAt,
@@ -59,10 +61,24 @@ export function decodeInventoryInstance(value: unknown): InventoryInstance {
     !isOperationId(operation) ||
     typeof displayName !== "string" ||
     typeof region !== "string" ||
+    (namespace !== undefined &&
+      (typeof namespace !== "string" ||
+        !/^[A-Za-z0-9_-]{1,64}$/.test(namespace) ||
+        !/^[a-z]{2}-[a-z]+-[1-9][0-9]?$/.test(region) ||
+        !/^[A-Za-z0-9._-]{1,256}$/.test(displayName) ||
+        displayName === "." ||
+        displayName === "..")) ||
     !validTimestamp(observedAt)
   )
     throw Error("Invalid Inventory instance");
-  const identity = { instance, operation, displayName, region, observedAt };
+  const identity = {
+    instance,
+    operation,
+    displayName,
+    region,
+    observedAt,
+    ...(namespace === undefined ? {} : { namespace }),
+  };
   if (
     presence === "verified-present" &&
     validTimestamp(lastVerifiedAt) &&

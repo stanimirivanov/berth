@@ -1,0 +1,531 @@
+import { bucketRequestLimits } from "../../../contracts/bucket-review.ts";
+import type { InventoryInstance } from "../../../contracts/inventory.ts";
+import { usagePeriod } from "../../../contracts/oci-storage.ts";
+import type {
+  BucketClaim,
+  BucketScope,
+  ProvisioningAdmission,
+  ProvisioningStore,
+  SavedBucketPlan,
+} from "../../application/bucket-provisioning/contract.ts";
+import type { RequestActivity } from "../../application/bucket-review/contract.ts";
+import type { HistoryDetail } from "../../application/history/contract.ts";
+
+/** The entry point injects one connection per read or short write transaction. */
+export interface BucketDatabase {
+  query<Row extends object>(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Row[]; rowCount: number | null }>;
+}
+
+/** An operation joined to its immutable approval and aggregated request evidence. */
+interface OperationRow {
+  id: string;
+  instance: string;
+  name: string;
+  state:
+    | "queued"
+    | "creating"
+    | "created"
+    | "succeeded"
+    | "failed"
+    | "uncertain";
+  region: string;
+  namespace: string;
+  approved_at: Date;
+  expires_at: Date;
+  changed_at: Date;
+  verified_at: Date | null;
+  spent: number;
+  unresolved: number;
+  mutations: number;
+}
+
+const { operation: normalLimit, cleanup: cleanupLimit } = bucketRequestLimits;
+const operationProjection = `
+  SELECT o.*, p.region, p.namespace, p.expires_at,
+    r.spent, r.unresolved, r.mutations
+  FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
+  CROSS JOIN LATERAL (
+    SELECT count(*)::int AS spent,
+      count(*) FILTER (WHERE charged_at IS NULL)::int AS unresolved,
+      count(*) FILTER (WHERE charged_at IS NULL AND action = 'create')::int AS mutations
+    FROM berth_bucket.request WHERE operation = o.id
+  ) r
+`;
+const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
+  p.reviewed_at, p.expires_at`;
+/** Raw plan fields read only from the configured scope. PostgreSQL returns timestamps as Dates. */
+type SavedPlanRow = Omit<SavedBucketPlan, "reviewedAt" | "expiresAt"> & {
+  reviewed_at: Date;
+  expires_at: Date;
+};
+
+/** Convert PostgreSQL timestamps into the saved evidence vocabulary. */
+function savedPlan(row: SavedPlanRow): SavedBucketPlan {
+  return {
+    id: row.id,
+    name: row.name,
+    evidence: row.evidence,
+    reviewedActivity: row.reviewedActivity,
+    reviewedAt: row.reviewed_at.toISOString(),
+    expiresAt: row.expires_at.toISOString(),
+  };
+}
+
+const ongoing = "('queued', 'creating', 'created', 'uncertain')";
+
+/** Project current state through the pre-existing History contract. */
+function history(row: OperationRow): HistoryDetail {
+  return {
+    operation: row.id,
+    kind: "bucket-provisioning",
+    startedAt: row.approved_at.toISOString(),
+    expiresAt: row.expires_at.toISOString(),
+    outcome:
+      row.state === "succeeded" || row.state === "failed"
+        ? row.state
+        : row.state === "uncertain"
+          ? "needs-reconciliation"
+          : "active",
+    phase: row.spent ? "bucket" : null,
+    pendingUpload: false,
+    cleanupRequested: false,
+    objectRemoved: false,
+    verdict: "partial",
+    budgets: {
+      normal: { used: row.spent, limit: normalLimit },
+      cleanup: { used: 0, limit: cleanupLimit },
+    },
+    unresolved: { requests: row.unresolved, mutations: row.mutations },
+  };
+}
+
+/** Use dated exact bucket evidence and the existing Inventory identity. */
+function instance(row: OperationRow): InventoryInstance {
+  const identity = {
+    instance: row.instance,
+    operation: row.id,
+    displayName: row.name,
+    region: row.region,
+    namespace: row.namespace,
+    observedAt: (row.verified_at ?? row.changed_at).toISOString(),
+  };
+  return row.verified_at === null
+    ? {
+        ...identity,
+        presence: "uncertain",
+        lastVerifiedAt: null,
+        uncertainty: "create-unresolved",
+      }
+    : {
+        ...identity,
+        presence: "verified-present",
+        lastVerifiedAt: row.verified_at.toISOString(),
+        uncertainty: null,
+      };
+}
+
+/** Combine immutable request evidence with still-active normal limits and protected cleanup. */
+async function activity(
+  sql: BucketDatabase,
+  tenancy: string,
+  now: number,
+  exclude: string | null = null,
+): Promise<RequestActivity> {
+  const { periodStart } = usagePeriod(now);
+  const { rows: reserves } = await sql.query<{ id: string; state: string }>(
+    `SELECT id, state FROM berth_bucket.operation WHERE tenancy = $1
+      AND removed_at IS NULL AND state <> 'failed' AND id IS DISTINCT FROM $2::uuid LIMIT 100001`,
+    [tenancy, exclude],
+  );
+  const { rows } = await sql.query<{
+    id: string;
+    operation: string;
+    charged_at: Date | null;
+    dispatched_at: Date;
+  }>(
+    `SELECT r.* FROM berth_bucket.request r JOIN berth_bucket.operation o ON o.id = r.operation
+      WHERE o.tenancy = $1 AND (r.charged_at IS NULL OR r.charged_at >= $2
+        OR o.state IN ${ongoing}) LIMIT 100001`,
+    [tenancy, periodStart],
+  );
+  const activeReserves = reserves.flatMap(({ id, state }) => [
+    { id: `${id}-cleanup`, requests: cleanupLimit },
+    ...(state === "succeeded" ? [] : [{ id, requests: normalLimit }]),
+  ]);
+  return {
+    periodStart,
+    observedAt: new Date(now).toISOString(),
+    activeReserves,
+    dispatches: rows.map((row) => ({
+      id: row.id,
+      reserve: row.operation,
+      dispatchedAt: row.dispatched_at.toISOString(),
+      chargedAt: row.charged_at?.toISOString() ?? null,
+    })),
+  };
+}
+
+/** Wire the durable ledger without coupling it to either the hosted trial or a provider SDK. */
+export function postgresBucketProvisioning(
+  connected: <T>(work: (db: BucketDatabase) => Promise<T>) => Promise<T>,
+  scope: BucketScope,
+  leaseMs = 20_000,
+): ProvisioningStore {
+  const { tenancy, namespace, region, compartment } = scope;
+  if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 20_000)
+    throw Error("Invalid lease");
+
+  /** Serialize all admissions and request commitments for the same OCI tenancy. */
+  function transaction<T>(
+    work: (sql: BucketDatabase) => Promise<T>,
+  ): Promise<T> {
+    return connected(async (sql) => {
+      await sql.query("BEGIN");
+      try {
+        await sql.query(
+          "SELECT pg_advisory_xact_lock(hashtextextended($1, 175778))",
+          [tenancy],
+        );
+        const result = await work(sql);
+        await sql.query("COMMIT");
+        return result;
+      } catch (error) {
+        await sql.query("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  /** Public projections can only read this ledger, including under the disposable fixture login. */
+  function readOnly<T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T> {
+    return connected(async (sql) => {
+      await sql.query("BEGIN READ ONLY");
+      try {
+        return await work(sql);
+      } finally {
+        await sql.query("ROLLBACK");
+      }
+    });
+  }
+
+  /** Close expired authority while retaining possible writes and their tenancy slot. */
+  async function expire(sql: BucketDatabase): Promise<void> {
+    await sql.query(
+      `UPDATE berth_bucket.operation o SET
+          state = CASE WHEN state = 'queued' THEN 'failed' ELSE 'uncertain' END,
+          changed_at = clock_timestamp(), lease = NULL, lease_until = NULL
+        FROM berth_bucket.plan p WHERE p.id = o.plan AND o.tenancy = $1
+          AND (o.state IN ('queued', 'creating', 'created') AND p.expires_at <= clock_timestamp()
+            OR o.state IN ('creating', 'created') AND o.lease_until <= clock_timestamp()
+              AND EXISTS (SELECT FROM berth_bucket.request WHERE operation = o.id AND charged_at IS NULL))`,
+      [tenancy],
+    );
+  }
+
+  return {
+    /** Review and approve against one locked tenancy view, including unmetered request charges. */
+    admission<T>(project: (view: ProvisioningAdmission) => Promise<T>) {
+      return transaction(async (sql) => {
+        await expire(sql);
+        const time = await sql.query<{ now: Date }>(
+          "SELECT clock_timestamp() AS now",
+        );
+        const now = time.rows[0]?.now.getTime();
+        if (now === undefined) throw Error("Missing database timestamp");
+        return project({
+          now,
+          activity: await activity(sql, tenancy, now),
+          /** Preserve the link to an active operation or the most recent verified presence. */
+          async existing(name) {
+            const result = await sql.query<OperationRow>(
+              operationProjection +
+                "WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.state <> 'failed'",
+              [tenancy, name],
+            );
+            const row = result.rows[0];
+            return row
+              ? row.verified_at
+                ? { instance: instance(row) }
+                : { operation: row.id }
+              : null;
+          },
+          /** Save server-supplied evidence and target scope before returning the plan ID. */
+          async savePlan(plan) {
+            await sql.query(
+              `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, evidence, reviewed_activity)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              [
+                plan.id,
+                tenancy,
+                namespace,
+                region,
+                compartment,
+                plan.name,
+                plan.reviewedAt,
+                plan.expiresAt,
+                plan.evidence,
+                plan.reviewedActivity,
+              ],
+            );
+          },
+          /** Admit only plans written for the same server-owned connection scope. */
+          async plan(id) {
+            const result = await sql.query<SavedPlanRow>(
+              `SELECT ${savedPlanProjection} FROM berth_bucket.plan p
+                 WHERE id = $1 AND tenancy = $2 AND namespace = $3 AND region = $4 AND compartment = $5`,
+              [id, tenancy, namespace, region, compartment],
+            );
+            const row = result.rows[0];
+            return row ? savedPlan(row) : null;
+          },
+          /** Replay always returns the original operation, even after expiry or verified removal. */
+          async approved(id) {
+            const result = await sql.query<{ id: string }>(
+              "SELECT id FROM berth_bucket.operation WHERE plan = $1 AND tenancy = $2",
+              [id, tenancy],
+            );
+            const row = result.rows[0];
+            return row ? { kind: "approved", operation: row.id } : null;
+          },
+          /** A uniqueness conflict or expired proof cannot allocate a second authorization. */
+          async accept(plan, evidenceDeadline) {
+            const result = await sql.query<{ id: string }>(
+              `INSERT INTO berth_bucket.operation (plan, tenancy, name)
+                SELECT id, tenancy, name FROM berth_bucket.plan WHERE id = $1 AND tenancy = $2
+                  AND LEAST(expires_at, $3::timestamptz) > clock_timestamp()
+                ON CONFLICT DO NOTHING RETURNING id`,
+              [plan.id, tenancy, new Date(evidenceDeadline)],
+            );
+            const row = result.rows[0];
+            return row ? { kind: "approved", operation: row.id } : null;
+          },
+        });
+      });
+    },
+    /** Deduplicate the gateway delivery and allocate authority only for an eligible queued phase. */
+    claim(delivery) {
+      return transaction(async (sql) => {
+        await expire(sql);
+        const receipt = await sql.query(
+          "INSERT INTO berth_bucket.delivery (tenancy, id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+          [tenancy, delivery],
+        );
+        if (!receipt.rowCount) return null;
+        const result = await sql.query<BucketClaim>(
+          `UPDATE berth_bucket.operation o SET lease = gen_random_uuid(),
+              lease_until = LEAST(p.expires_at, clock_timestamp() + $5::integer * interval '1 millisecond')
+            FROM berth_bucket.plan p WHERE p.id = o.plan
+              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
+              AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
+              AND o.state IN ('queued', 'created') AND p.expires_at > clock_timestamp()
+            RETURNING o.id AS operation, o.lease`,
+          [tenancy, namespace, region, compartment, leaseMs],
+        );
+        return result.rows[0] ?? null;
+      });
+    },
+    /** Commit one normal request while the claim and required provisioning evidence are current. */
+    reserve(claim, qualifies) {
+      return transaction(async (sql) => {
+        const pending = await sql.query<SavedPlanRow & { now: Date }>(
+          `SELECT ${savedPlanProjection}, clock_timestamp() AS now
+            FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
+            WHERE o.id = $1 AND o.lease = $2 AND o.lease_until > clock_timestamp()
+              AND p.tenancy = $3 AND o.state = 'queued'`,
+          [claim.operation, claim.lease, tenancy],
+        );
+        const plan = pending.rows[0];
+        const evidenceDeadline = plan
+          ? await qualifies(
+              savedPlan(plan),
+              plan.now.getTime(),
+              await activity(sql, tenancy, plan.now.getTime(), claim.operation),
+            )
+          : null;
+        if (plan && evidenceDeadline === null) {
+          await sql.query(
+            `UPDATE berth_bucket.operation SET state = 'failed', changed_at = clock_timestamp(), lease = NULL, lease_until = NULL
+              WHERE id = $1 AND lease = $2 AND state = 'queued' AND lease_until > clock_timestamp()`,
+            [claim.operation, claim.lease],
+          );
+          return null;
+        }
+        const result = await sql.query<{
+          id: string;
+          action: "create" | "get";
+          name: string;
+          instance: string;
+          provider_id: string | null;
+          remaining_ms: number;
+        }>(
+          `WITH claimed AS (
+            UPDATE berth_bucket.operation o SET
+              state = CASE WHEN state = 'queued' THEN 'creating' ELSE state END,
+              changed_at = clock_timestamp(),
+              lease_until = LEAST(o.lease_until, $7::timestamptz)
+            FROM berth_bucket.plan p WHERE p.id = o.plan AND o.id = $1 AND o.lease = $2
+              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($3,$4,$5,$6)
+              AND o.state IN ('queued', 'created') AND o.lease_until > clock_timestamp()
+              AND LEAST(p.expires_at, $7::timestamptz) > clock_timestamp()
+              AND (SELECT count(*) FROM berth_bucket.request WHERE operation = o.id) < p.normal_limit
+              AND NOT EXISTS (SELECT FROM berth_bucket.request WHERE operation = o.id AND charged_at IS NULL)
+            RETURNING o.id, o.name, o.instance, o.provider_id, o.lease_until, o.state
+          ), reservation AS (
+            INSERT INTO berth_bucket.request (operation, lease, action)
+            SELECT id, $2, CASE WHEN state = 'creating' THEN 'create' ELSE 'get' END FROM claimed
+            RETURNING id, action, operation
+          )
+          SELECT reservation.id, reservation.action, claimed.name, claimed.instance, claimed.provider_id,
+            floor(extract(epoch FROM (claimed.lease_until - clock_timestamp())) * 1000)::int AS remaining_ms
+            FROM reservation JOIN claimed ON reservation.operation = claimed.id`,
+          [
+            claim.operation,
+            claim.lease,
+            tenancy,
+            namespace,
+            region,
+            compartment,
+            evidenceDeadline === null ? null : new Date(evidenceDeadline),
+          ],
+        );
+        const row = result.rows[0];
+        return row
+          ? {
+              id: row.id,
+              action: row.action,
+              expectedId: row.provider_id,
+              remainingMs: row.remaining_ms,
+              target: {
+                tenancy,
+                namespace,
+                region,
+                compartment,
+                name: row.name,
+                instance: row.instance,
+              },
+            }
+          : null;
+      });
+    },
+    /** Bind the dated observation to its request or preserve uncertainty under the same fence. */
+    settle(claim, request, observation) {
+      return transaction(async (sql) => {
+        const id = observation?.id ?? null;
+        const result = await sql.query(
+          `UPDATE berth_bucket.operation o SET
+              state = CASE WHEN $5::text IS NULL THEN 'uncertain'
+                WHEN r.action = 'create' THEN 'created' ELSE 'succeeded' END,
+              provider_id = COALESCE(o.provider_id, $5), changed_at = clock_timestamp(),
+              verified_at = CASE WHEN r.action = 'get' AND $5::text IS NOT NULL THEN clock_timestamp() END,
+              lease = NULL, lease_until = NULL
+            FROM berth_bucket.request r, berth_bucket.plan p
+            WHERE r.operation = o.id AND p.id = o.plan AND o.id = $1 AND o.lease = $2
+              AND p.tenancy = $6 AND o.lease_until > clock_timestamp() AND p.expires_at > clock_timestamp()
+              AND r.lease = $2 AND r.id = $3 AND r.action = $4 AND r.charged_at IS NULL
+              AND (r.action = 'create' AND o.state = 'creating' AND o.provider_id IS NULL
+                OR r.action = 'get' AND o.state = 'created' AND ($5::text IS NULL OR o.provider_id = $5))`,
+          [
+            claim.operation,
+            claim.lease,
+            request.id,
+            request.action,
+            id,
+            tenancy,
+          ],
+        );
+        if (!result.rowCount) return false;
+        if (id !== null)
+          await sql.query(
+            "UPDATE berth_bucket.request SET charged_at = clock_timestamp(), observation = $2 WHERE id = $1",
+            [request.id, observation],
+          );
+        return true;
+      });
+    },
+    /** Release the name and cleanup hold only on newer absence evidence for the original instance. */
+    recordVerifiedRemoval(evidence) {
+      return transaction(async (sql) => {
+        const { target, providerId, observedAt, presence } = evidence;
+        if (
+          presence !== "verified-absent" ||
+          target.tenancy !== tenancy ||
+          target.namespace !== namespace ||
+          target.region !== region ||
+          target.compartment !== compartment
+        )
+          return false;
+        const result = await sql.query(
+          `UPDATE berth_bucket.operation o SET removed_at = $6, removal = $7
+            FROM berth_bucket.plan p WHERE p.id = o.plan AND o.instance = $1
+              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
+              AND o.provider_id = $8 AND o.name = $9 AND o.state = 'succeeded'
+              AND o.removed_at IS NULL AND $6 > o.verified_at AND $6 <= clock_timestamp()`,
+          [
+            target.instance,
+            tenancy,
+            namespace,
+            region,
+            compartment,
+            observedAt,
+            evidence,
+            providerId,
+            target.name,
+          ],
+        );
+        return result.rowCount === 1;
+      });
+    },
+    history: {
+      /** Serve the stable History cursor under a read-only transaction. */
+      list(before = null, limit = 20) {
+        return readOnly(async (sql) => {
+          const { rows } = await sql.query<OperationRow>(
+            operationProjection +
+              "WHERE o.tenancy = $1 AND ($2::uuid IS NULL OR o.id < $2) ORDER BY o.id DESC LIMIT $3",
+            [tenancy, before, limit + 1],
+          );
+          const items = rows.slice(0, limit).map(history);
+          return {
+            items,
+            next:
+              rows.length > limit ? (items.at(-1)?.operation ?? null) : null,
+          };
+        });
+      },
+      /** Preserve dates and spent requests for past and expired approvals. */
+      detail(operation) {
+        return readOnly(async (sql) => {
+          const { rows } = await sql.query<OperationRow>(
+            `${operationProjection}WHERE o.tenancy = $1 AND o.id = $2`,
+            [tenancy, operation],
+          );
+          return rows[0] ? history(rows[0]) : null;
+        });
+      },
+    },
+    inventory: {
+      /** Keep verified buckets and unresolved writes visible until verified removal. */
+      page(after = null, limit = 20) {
+        return readOnly(async (sql) => {
+          const { rows } = await sql.query<OperationRow>(
+            operationProjection +
+              `WHERE o.tenancy = $1 AND ($2::uuid IS NULL OR o.instance > $2)
+              AND o.removed_at IS NULL AND o.state IN ('creating', 'created', 'uncertain', 'succeeded')
+              ORDER BY o.instance LIMIT $3`,
+            [tenancy, after, limit + 1],
+          );
+          const items = rows.slice(0, limit).map(instance);
+          return {
+            items,
+            next: rows.length > limit ? (items.at(-1)?.instance ?? null) : null,
+            coverage: "complete",
+            offering: "oci-object-storage-bucket",
+          };
+        });
+      },
+    },
+  };
+}

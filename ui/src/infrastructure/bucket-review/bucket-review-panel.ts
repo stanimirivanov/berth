@@ -39,7 +39,7 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
     "Insufficient monthly requests for the operation and protected cleanup reserve.",
 };
 
-/** Present the review-only owner workflow in Infrastructure. */
+/** Present the owner review and available approval action in Infrastructure. */
 @Component({
   selector: "berth-bucket-review-panel",
   imports: [

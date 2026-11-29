@@ -7,6 +7,9 @@
   </span>
 </div>
 <dl class="instance-evidence">
+  @if (row.namespace) {
+    <div><dt>Namespace</dt><dd>{{ row.namespace }}</dd></div>
+  }
   <div><dt>Region</dt><dd>{{ row.region }}</dd></div>
   <div>
     <dt>Observed</dt>
@@ -30,3 +33,6 @@
 }
 <span class="review-label">Review operation</span>
 </a>
+@if (consoleUrl(); as url) {
+  <p><a href="{{ url }}" rel="noreferrer">Open {{ row.displayName }} in OCI Console</a></p>
+}

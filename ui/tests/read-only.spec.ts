@@ -213,6 +213,7 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
       false,
     );
     expect(bundle).not.toContain("/api/inventory/bucket-review");
+    expect(bundle).not.toContain("/api/inventory/bucket-approval");
   }
 });
 

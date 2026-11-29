@@ -1,6 +1,10 @@
 import { computed, InjectionToken, signal } from "@angular/core";
 import { isOperationId } from "../operation-id";
-import { bucketReviewPath, readBucketReviewName } from "./bucket-review-path";
+import {
+  bucketApprovalPath,
+  bucketReviewPath,
+  readBucketReviewName,
+} from "./bucket-review-path";
 import { ownerEvidencePath } from "./owner-evidence-path";
 
 /** Browser access to retained records from a single owner session. */
@@ -179,6 +183,24 @@ export function createOwnerSession(
         );
   }
 
+  /** Approve exactly one server-authored review with the verified owner credential. */
+  function approveBucket<T>(
+    plan: string,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return bucketApprovalPath === null ||
+      status() !== "verified" ||
+      !isOperationId(plan)
+      ? Promise.resolve({ kind: "unavailable" })
+      : protectedRequest(
+          bucketApprovalPath,
+          JSON.stringify({ plan }),
+          decode,
+          isCurrent,
+        );
+  }
+
   return {
     status,
     canRead,
@@ -187,6 +209,7 @@ export function createOwnerSession(
     onClear,
     read,
     submitAllowanceEvidence,
+    approveBucket,
   };
 }
 

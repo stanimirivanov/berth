@@ -132,7 +132,7 @@
             }
             @if (detail(); as detail) {
               @let selected = detail.record;
-              @if (reasons().length || retryAccessLabel) {
+              @if (reasons().length || (retryAccessLabel && selected.kind !== "bucket-provisioning")) {
                 <section [class.attention-reasons]="reasons().length > 0" [attr.aria-label]="reasons().length ? 'Attention reasons' : retryAccessLabel">
                   @if (reasons().length) {
                     <h3>Needs attention</h3>
@@ -141,13 +141,15 @@
                         <li>{{ reason.message }}</li>
                       }
                     </ul>
+                    @if (selected.kind !== "bucket-provisioning") {
                     <div class="owner-procedures">
                       @for (link of recoveryLinks(); track link.url) {
                         <a href="{{ link.url }}" rel="noreferrer">{{ link.label }}</a>
                       }
                     </div>
+                    }
                   }
-                  @if (retryAccessLabel) {
+                  @if (retryAccessLabel && selected.kind !== "bucket-provisioning") {
                     @for (record of [selected]; track record.operation) {
                       <berth-retry-panel
                         [operation]="record.operation"
@@ -166,12 +168,14 @@
                 <dd>{{ selected.outcome }}</dd>
                 <dt>Phase</dt>
                 <dd>{{ selected.phase ?? 'Not recorded' }}</dd>
+                @if (selected.kind !== "bucket-provisioning") {
                 <dt>Cleanup requested</dt>
                 <dd>{{ selected.cleanupRequested ? 'Yes' : 'No' }}</dd>
                 <dt>Upload unresolved</dt>
                 <dd>{{ selected.pendingUpload ? 'Yes' : 'No' }}</dd>
                 <dt>Object removal recorded</dt>
                 <dd>{{ selected.objectRemoved ? 'Yes' : 'No' }}</dd>
+                }
               </dl>
               <h3>Execution window (UTC)</h3>
               <dl>
@@ -187,8 +191,10 @@
               <p>Spent / limit. These are not provider billing totals.</p>
               <dl>
                 @for (meter of meters; track meter.key) {
-                  <dt>{{ meter.label }}</dt>
-                  <dd>{{ selected.budgets[meter.key].used }} / {{ selected.budgets[meter.key].limit }}</dd>
+                  @if (selected.budgets[meter.key]; as budget) {
+                    <dt>{{ meter.label }}</dt>
+                    <dd>{{ budget.used }} / {{ budget.limit }}</dd>
+                  }
                 }
               </dl>
             }

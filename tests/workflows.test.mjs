@@ -55,6 +55,25 @@ test("CI reports compiled backend coverage with replayable seed 211", () => {
   );
 });
 
+test("CI requires the local PostgreSQL bucket workflow and real Chromium", () => {
+  const workflow = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
+  /** @type {{run?:string,if?:string,env?:Record<string,string>,"continue-on-error"?:boolean}[]} */
+  const steps = workflow.jobs.verify.steps;
+  for (const suite of [
+    "test:bucket-provisioning-db",
+    "test:bucket-provisioning-browser",
+  ]) {
+    const matches = steps.filter((step) => step.run === `pnpm run ${suite}`);
+    assert.equal(matches.length, 1);
+    assert.deepEqual(matches[0], {
+      run: `pnpm run ${suite}`,
+      env: {
+        BERTH_TEST_POSTGRES_PORT: `\${{ job.services.postgres.ports[5432] }}`,
+      },
+    });
+  }
+});
+
 test("CI checks dependency graphs after both frozen installations", () => {
   const workflow = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
   /** @type {{run?: string, if?: string, "continue-on-error"?: boolean}[]} */

@@ -6,12 +6,12 @@
       <mat-form-field appearance="outline" subscriptSizing="dynamic">
         <mat-label>Bucket name</mat-label>
         <input #bucketName matInput type="text" maxlength="256" autocomplete="off"
-          autocapitalize="none" spellcheck="false" required [value]="name()"
+          autocapitalize="none" spellcheck="false" required [disabled]="store.approving()" [value]="name()"
           [attr.aria-invalid]="invalidName() ? 'true' : null"
           [attr.aria-describedby]="invalidName() ? 'bucket-name-error' : null"
           (input)="update(bucketName.value)" />
       </mat-form-field>
-      <button mat-stroked-button type="submit" [disabled]="store.busy()">Review plan</button>
+      <button mat-stroked-button type="submit" [disabled]="store.busy() || store.approving()">Review plan</button>
     </form>
     @if (invalidName()) {
       <p id="bucket-name-error" role="alert">Use 1 to 256 letters, digits, periods, hyphens, or underscores.</p>
@@ -50,6 +50,11 @@
               <div><dt>Bucket name</dt><dd>{{ result.name }}</dd></div>
               <div><dt>Visibility</dt><dd>Private</dd></div>
               <div><dt>Storage tier</dt><dd>{{ result.tier }}</dd></div>
+              @if (result.approval; as approval) {
+                <div><dt>Namespace</dt><dd>{{ approval.namespace }}</dd></div>
+                <div><dt>Region</dt><dd>{{ approval.region }}</dd></div>
+                <div><dt>Execution deadline</dt><dd><time [attr.datetime]="result.validUntil">{{ result.validUntil | date: "medium" }}</time></dd></div>
+              }
               <div><dt>Reviewed</dt><dd><time [attr.datetime]="result.reviewedAt">{{ result.reviewedAt | date: "medium" }}</time></dd></div>
             </dl>
             <h4>Shared OCI headroom</h4>
@@ -105,6 +110,23 @@
                   <li>{{ blockerMessage[blocker] }}</li>
                 }
               </ul>
+            }
+            @if (store.operation(); as operation) {
+              <p role="status">Bucket provisioning approved.</p>
+              <p><a href="/operations" [routerLink]="['/operations', operation]">Open provisioning in Operation history</a></p>
+            } @else if (result.approval) {
+              @if (store.approving()) {
+                <p role="status">Recording approval…</p>
+              }
+              @if (store.approvalError() === "rejected") {
+                <p role="alert">Approval is unavailable for this plan. Review it again to check current evidence and operation status.</p>
+              } @else {
+                @if (store.approvalError() === "unavailable") {
+                  <p role="alert">Approval could not be confirmed. You can submit this plan again.</p>
+                }
+                <button mat-flat-button type="button" [disabled]="result.expired || store.approving()"
+                  (click)="store.approve()">Approve bucket plan</button>
+              }
             }
           </section>
         }
