@@ -262,6 +262,7 @@ test("Inventory Pages rejects a successful upstream reply with invalid History f
     { ...page, items: [] },
     { ...page, items: [row, row] },
     { ...page, next: after },
+    { ...page, next: "10000000-0000-0000-0000-000000000003" },
     { ...page, next: "00000000-0000-0000-0000-000000000000" },
   ]) {
     const response = await onRequest({ request, env }, async () =>

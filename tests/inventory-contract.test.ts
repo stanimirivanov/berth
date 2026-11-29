@@ -88,6 +88,10 @@ test("retained Inventory requires canonical History fields and a progressing bou
   await assert.rejects(read({ ...page, items: [row, row] }));
   await assert.rejects(read({ ...page, items: [] }));
   await assert.rejects(read({ ...page, next: older }));
+  await assert.rejects(
+    read({ ...page, next: "10000000-0000-0000-0000-000000000003" }),
+  );
+  await assert.rejects(read(page, row.instance));
   await assert.rejects(read(page, "10000000-0000-0000-0000-000000000003"));
   assert.deepEqual(await read({ ...page, items: [], next: null }), {
     ...page,

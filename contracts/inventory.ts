@@ -85,17 +85,21 @@ export function decodeInventoryPage(
   limit: number,
 ): InventoryPage {
   const { offering, coverage, items, next } = record(value);
-  // Canonical UUID text has the same ordering as the retained ascending UUID keyset.
   if (
     offering !== "oci-object-storage-bucket" ||
     (coverage !== "complete" && coverage !== "incomplete") ||
     !Array.isArray(items) ||
-    items.length > limit ||
-    (next !== null &&
-      (!isInventoryCursor(next) ||
-        items.length === 0 ||
-        (after !== null && next <= after)))
+    items.length > limit
   )
     throw Error("Invalid Inventory page");
-  return { offering, coverage, items: Array.from(items, decodeInstance), next };
+  const decodedItems = Array.from(items, decodeInstance);
+  // Canonical UUID text has the same ordering as the retained ascending UUID keyset.
+  if (
+    next !== null &&
+    (!isInventoryCursor(next) ||
+      next !== decodedItems.at(-1)?.instance ||
+      (after !== null && next <= after))
+  )
+    throw Error("Invalid Inventory page");
+  return { offering, coverage, items: decodedItems, next };
 }

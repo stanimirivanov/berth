@@ -1022,12 +1022,17 @@ test("Inventory adapters share the wire projection and its neutral History field
   const wire = "contracts/inventory.ts";
   const fields = "contracts/history-fields.ts";
   const bridge = "ui/contracts/inventory.ts";
+  const fieldsBridge = "ui/contracts/history-fields.ts";
   const application = "src/application/inventory/contract.ts";
   const files = {
     [wire]: 'import { isOperationId } from "./history-fields.js";',
     [fields]: "",
     [bridge]:
       'export { decodeInventoryPage } from "../../contracts/inventory.js";',
+    [fieldsBridge]:
+      'export { isOperationId } from "../../contracts/history-fields.js";',
+    "ui/edge/read-proxy.ts":
+      'import { isOperationId } from "../contracts/history-fields.js";',
     [application]:
       'export type { InventoryPage } from "../../../contracts/inventory.ts";',
     "src/application/history/contract.ts":
@@ -1039,6 +1044,7 @@ test("Inventory adapters share the wire projection and its neutral History field
     [fields]: 'import "./inventory.js";',
     [bridge]:
       'export type { InventoryPage } from "../../src/application/inventory/contract.js";',
+    [fieldsBridge]: 'export { decodeInventoryPage } from "./inventory.js";',
     [application]:
       'export type { InventoryPage } from "../../../ui/contracts/inventory.ts";',
   })) {

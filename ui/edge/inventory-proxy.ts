@@ -28,7 +28,12 @@ export function inventoryProxy(
       browserToken: env.BERTH_HISTORY_ACCESS_TOKEN,
       upstreamToken:
         token === env.BERTH_HISTORY_UPSTREAM_TOKEN ? undefined : token,
-      project: decodeInventoryPage,
+      project: (value, query) =>
+        decodeInventoryPage(
+          value,
+          query.get("after"),
+          Number(query.get("limit") ?? 20),
+        ),
     },
     upstream,
   );

@@ -183,6 +183,7 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
   "contracts/oci-storage.ts": [],
 });
 const wireReexports = /** @type {Record<string, string>} */ ({
+  "ui/contracts/history-fields.ts": "contracts/history-fields.js",
   "ui/contracts/inventory.ts": "contracts/inventory.js",
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
