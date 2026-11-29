@@ -3,6 +3,7 @@ import { join, relative, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import { first, item, second } from "./history-fixture";
 import { inventoryPage, verified } from "./inventory-fixture";
+import { reportedOutboundSnapshot } from "./oci-allowance-fixture";
 
 test("the read-only browser artifact opens retained reads without Retry provisioning", async ({
   page,
@@ -14,8 +15,10 @@ test("the read-only browser artifact opens retained reads without Retry provisio
   };
   const reads: string[] = [];
   const token = "h".repeat(40);
+  await page.clock.setFixedTime(new Date("2026-11-28T14:12:02.000Z"));
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
+    expect(route.request().method()).toBe("GET");
     expect(url.origin).toBe(new URL(page.url()).origin);
     expect(route.request().headers().authorization).toBe(`Bearer ${token}`);
     reads.push(url.pathname);
@@ -23,7 +26,17 @@ test("the read-only browser artifact opens retained reads without Retry provisio
       await route.fulfill({ json: inventoryPage([verified]) });
     } else if (url.pathname === "/api/inventory/oci-storage") {
       await route.fulfill({
-        json: { attemptedAt: null, gap: null, reading: null },
+        json: {
+          ...reportedOutboundSnapshot,
+          attemptedAt: "2026-11-28T14:12:00.000Z",
+          provenance: {
+            lastSettledAttemptAt: reportedOutboundSnapshot.attemptedAt,
+            pending: {
+              startedAt: "2026-11-28T14:12:00.000Z",
+              overdueAt: "2026-11-28T14:12:10.000Z",
+            },
+          },
+        },
       });
     } else if (url.pathname === "/api/history") {
       await route.fulfill({
@@ -42,6 +55,9 @@ test("the read-only browser artifact opens retained reads without Retry provisio
   await expect(
     page.getByRole("heading", { name: "Infrastructure" }),
   ).toBeVisible();
+  const outbound = page.getByRole("region", { name: "OCI outbound transfer" });
+  await expect(outbound).toHaveCount(0);
+  expect(reads).toEqual([]);
   await page.getByLabel("Owner access token").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(
@@ -57,6 +73,22 @@ test("the read-only browser artifact opens retained reads without Retry provisio
   await expect(
     page.getByRole("region", { name: "OCI Object Storage allowance" }),
   ).toContainText("Unknown");
+
+  await expect(outbound).toHaveAccessibleDescription("Collection pending.");
+  await expect(outbound).toContainText("Previous observation");
+  await expect(outbound).toContainText("10,000 GB");
+  await expect(
+    outbound.locator("dt", { hasText: "Remaining allowance" }).locator("+ dd"),
+  ).toHaveText("Unknown");
+  await expect(outbound).toContainText(
+    "Last settled result OCI reports usage without a verified accounting cutoff.",
+  );
+  await expect(
+    outbound.locator(
+      `time[datetime="${reportedOutboundSnapshot.attemptedAt}"]`,
+    ),
+  ).toBeVisible();
+  await expect(outbound).not.toContainText("threshold reached");
 
   const response = await page.goto(`/operations/${first}`);
   expect(response?.status()).toBe(200);

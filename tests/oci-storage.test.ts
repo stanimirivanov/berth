@@ -1,12 +1,60 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
+import type { MonthlyReading } from "../contracts/oci-storage.ts";
 import { ociStorageApi } from "../src/application/oci-storage/api.ts";
-import type { StorageSnapshot } from "../src/application/oci-storage/contract.ts";
+import type {
+  StorageEvidence,
+  StorageSnapshot,
+} from "../src/application/oci-storage/contract.ts";
 import {
   ociStorageEvidence,
   storageEvidenceSigner,
 } from "../src/providers/oci/storage-evidence.ts";
+
+type MonthlyWriter = NonNullable<StorageEvidence["monthly"]>;
+type QualifiedRequest = MonthlyReading & {
+  sku: "B91627";
+  coverage: "complete";
+  accountingCutoff: string;
+};
+type Rejected<Submission, Candidate> = Candidate extends Submission
+  ? false
+  : true;
+type AllRejected<Claims extends [true, true, true, true, true, true]> = Claims;
+
+/** The collector writer must reject shapes that can only represent retained evidence. */
+export type InvalidMonthlySubmissions = AllRejected<
+  [
+    Rejected<
+      MonthlyWriter["requests"],
+      {
+        gap: null;
+        reading: Omit<QualifiedRequest, "sku"> & { sku: "B88327" };
+      }
+    >,
+    Rejected<
+      MonthlyWriter["outbound"],
+      { gap: null; reading: QualifiedRequest }
+    >,
+    Rejected<
+      MonthlyWriter["requests"],
+      { gap: "oci-unavailable"; reading: QualifiedRequest }
+    >,
+    Rejected<
+      MonthlyWriter["requests"],
+      {
+        gap: "accounting-cutoff-unverified";
+        reading: Omit<QualifiedRequest, "coverage"> & { coverage: "partial" };
+      }
+    >,
+    Rejected<MonthlyWriter["requests"], { gap: null; reading: null }>,
+    Rejected<
+      MonthlyWriter["requests"],
+      { gap: "outbound-scope-unverified"; reading: null }
+    >,
+  ]
+>;
 
 const tenancy = "ocid1.tenancy.oc1..storagefixture";
 const region = "eu-frankfurt-1";

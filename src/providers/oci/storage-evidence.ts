@@ -5,7 +5,7 @@ import {
   SimpleAuthenticationDetailsProvider,
 } from "oci-common";
 import {
-  type MonthlyEvidence,
+  type MonthlySubmission,
   missingMonthlyEvidence,
   type StorageCollector,
   type StorageEvidence,
@@ -244,7 +244,7 @@ export function ociStorageEvidence(
     started: number,
     accountUntil: number,
     signal: AbortSignal,
-  ): Promise<MonthlyEvidence> {
+  ): Promise<MonthlySubmission> {
     const period = usagePeriod(started);
     const start = Date.parse(period.periodStart);
     const end = Date.parse(period.periodEnd);
