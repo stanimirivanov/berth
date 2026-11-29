@@ -4,6 +4,7 @@ import type { ResourceState } from "alchemy/State/ResourceState";
 import { isResourceState } from "alchemy/State/State";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
 
 /** Fixed synthetic phases; no caller-supplied resource identities or state values. */
 export type StatePhase = "create" | "read" | "update" | "stale" | "delete";
@@ -159,6 +160,10 @@ export async function runStatePhase(phase: StatePhase) {
       ]),
     });
   };
+  const transport = Layer.provideMerge(
+    FetchHttpClient.layer,
+    Layer.succeed(FetchHttpClient.Fetch, boundedFetch),
+  );
   const request = { stack: "berth-state-trial", stage: "probe", fqn: "probe" };
   return Effect.runPromise(
     Effect.gen(function* () {
@@ -203,11 +208,7 @@ export async function runStatePhase(phase: StatePhase) {
         requests,
         restrictedEnvironment: true,
       };
-    }).pipe(
-      Effect.provide(FetchHttpClient.layer),
-      Effect.provideService(FetchHttpClient.Fetch, boundedFetch),
-      Effect.timeout("15 seconds"),
-    ),
+    }).pipe(Effect.provide(transport), Effect.timeout("15 seconds")),
   );
 }
 

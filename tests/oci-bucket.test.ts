@@ -3,6 +3,7 @@ import test from "node:test";
 import { apply, inMemoryState, Plan, Stack, Stage } from "alchemy";
 import type { StackSpec } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import type { HttpRequest } from "oci-common";
 import { models, ObjectStorageClient, type requests } from "oci-objectstorage";
 import {
@@ -168,8 +169,12 @@ test("public Alchemy lifecycle plans without writes and destroys using only clea
         const plan = yield* Plan.make(stack);
         if (mode === "apply") yield* apply(plan);
       }).pipe(
-        Effect.provide(bucketProvider(intent, client, mode === "destroy")),
-        Effect.provide(inMemoryState(state)),
+        Effect.provide(
+          Layer.merge(
+            bucketProvider(intent, client, mode === "destroy"),
+            inMemoryState(state),
+          ),
+        ),
         Effect.provideService(Stack, stack),
         Effect.provideService(Stage, "test"),
         Effect.timeout("5 seconds"),

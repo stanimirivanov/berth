@@ -1,0 +1,35 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "diagnostics": true,
+        "diagnosticSeverity": {
+          "floatingEffect": "error"
+        },
+        "overrides": [
+          {
+            "include": ["src/trial/state-probe.ts"],
+            "options": {
+              "allowedUnstableApis": [
+                "effect/http/FetchHttpClient#Fetch",
+                "effect/http/FetchHttpClient#layer"
+              ]
+            }
+          },
+          {
+            "include": ["tests/integration/state-contract.test.ts"],
+            "options": {
+              "allowedUnstableApis": [
+                "@effect/sql-pg/PgClient#make",
+                "effect/reactivity/Reactivity#layer"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
