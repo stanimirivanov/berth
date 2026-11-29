@@ -650,7 +650,10 @@ test("live roots allow reviewed transports but reject synthetic and administrato
     "src/trial/live-hosted.ts":
       'import "./live-environment.js"; import "./scheduled.js";',
     "src/trial/live-runtime.ts":
-      'import "oci-common"; import "pg"; import "../providers/oci/client.js"; import "../storage/postgres/runtime-access.js"; import "./executor.js";',
+      'import "oci-common"; import "pg"; import "../providers/oci/client.js"; import "../storage/postgres/runtime-access.js"; import "./executor.js"; import "./preflight.js";',
+    "src/trial/executor-store.ts":
+      'import type { AllowanceException } from "./preflight.js";',
+    "src/trial/preflight.ts": "",
     "src/trial/executor-hosted.ts":
       'import "../storage/postgres/runtime-access.js";',
     "src/storage/postgres/runtime-access.ts":
@@ -669,11 +672,17 @@ test("live roots allow reviewed transports but reject synthetic and administrato
   const rejected = [
     ["src/trial/live-index.ts", 'import "../../scripts/oci-admin-setup.js";'],
     ["src/trial/live-hosted.ts", 'import "oci-common";'],
+    ["src/trial/live-hosted.ts", 'import "./preflight.js";'],
     ["src/trial/live-runtime.ts", 'import "./executor-synthetic.js";'],
+    ["src/trial/executor-store.ts", 'import "./preflight.js";'],
     ["src/storage/postgres/runtime-access.ts", 'import "node:fs";'],
   ];
   for (const [file, text] of rejected)
-    assert.ok(analyze({ [file]: text }).some((f) => f.rule === "architecture"));
+    assert.ok(
+      analyze({ "src/trial/preflight.ts": "", [file]: text }).some(
+        (f) => f.rule === "architecture",
+      ),
+    );
 });
 
 test("live admission owns metering and cannot import credentials from administrator scripts", () => {

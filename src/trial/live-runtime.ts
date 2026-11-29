@@ -9,7 +9,7 @@ import { readinessTransport } from "../providers/oci/readiness.ts";
 import { monitoringTransport } from "../providers/oci/usage.ts";
 import { assertRuntimePrivileges } from "../storage/postgres/runtime-access.ts";
 import { runExecutor } from "./executor.ts";
-import { executorStore } from "./executor-store.ts";
+import { type ExecutionSnapshot, executorStore } from "./executor-store.ts";
 import type { LedgerDatabase } from "./ledger.ts";
 import {
   admissionStatus,
@@ -18,6 +18,7 @@ import {
 } from "./live-admission.ts";
 import type { liveEnvironment } from "./live-environment.ts";
 import type { LiveAction } from "./live-hosted.ts";
+import { projectAllowanceException } from "./preflight.ts";
 import { usageStore } from "./warnings.ts";
 
 /** Invocation-local SQL connection; the runtime closes it after all executor work settles. */
@@ -103,21 +104,15 @@ export async function executeLive(
       return { operation: e.operation, status: "cleanup-requested" };
     const authorizationValid =
       status.authorizationVersion === 1 && status.evidenceBound === true;
-    const feasibility =
-      snapshot.feasibility ??
-      (!authorizationValid
-        ? {
-            verdict: "partial",
-            functionsAllowance: "unknown",
-            hardSpendingCap: false,
-            reason: "admission-authorization-unverified",
-          }
-        : undefined);
-    if (action === "usage") {
-      const usage = await usageStore(db).report(e.operation);
-      return feasibility ? { usage, feasibility } : usage;
-    }
-    if (action === "evidence")
+    if (action === "usage" || action === "evidence") {
+      const feasibility = liveFeasibility(
+        snapshot.feasibility,
+        authorizationValid,
+      );
+      if (action === "usage") {
+        const usage = await usageStore(db).report(e.operation);
+        return feasibility ? { usage, feasibility } : usage;
+      }
       return {
         operation: e.operation,
         phase: snapshot.phase,
@@ -128,6 +123,7 @@ export async function executeLive(
         startedAt: trial.started_at,
         expiresAt: trial.expires_at,
       };
+    }
     if (!delivery) throw Error("Missing delivery");
     if (!authorizationValid || !status.admitted) {
       if (authorizationValid && Date.now() < e.startedAt + 300000)
@@ -163,14 +159,32 @@ export async function executeLive(
   });
 }
 
+/** Apply the owner evidence projection only when returning a live HTTP report. */
+function liveFeasibility(
+  feasibility: ExecutionSnapshot["feasibility"],
+  authorizationValid: boolean,
+) {
+  if (feasibility?.allowanceException)
+    return {
+      ...feasibility,
+      allowanceException: projectAllowanceException(
+        feasibility.allowanceException,
+      ),
+    };
+  if (feasibility || authorizationValid) return feasibility;
+  return {
+    verdict: "partial",
+    functionsAllowance: "unknown",
+    hardSpendingCap: false,
+    reason: "admission-authorization-unverified",
+  };
+}
+
 /** One restricted connection and exact target/window check shared by admission and continuation. */
 async function withLiveDatabase<T>(
   e: ReturnType<typeof liveEnvironment>,
   ports: LivePorts,
-  work: (
-    db: LiveDatabase,
-    snapshot: import("./executor-store.ts").ExecutionSnapshot,
-  ) => Promise<T>,
+  work: (db: LiveDatabase, snapshot: ExecutionSnapshot) => Promise<T>,
 ): Promise<T> {
   const db = ports.database
     ? ports.database(e.connection)

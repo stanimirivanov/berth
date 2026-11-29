@@ -2,6 +2,7 @@ import type { PersistedState } from "alchemy/State/State";
 import type { BucketAttributes } from "../providers/oci/bucket.ts";
 import type { ProbeReceipt } from "../providers/oci/trial-object.ts";
 import type { LedgerClaim, LedgerDatabase, TrialRecord } from "./ledger.ts";
+import type { AllowanceException } from "./preflight.ts";
 /** Closed durable phase vocabulary; terminal status comes from the ledger, not a local cache. */
 export type Phase = "bucket" | "object" | "observe" | "cleanup";
 /** One fixed operation checkpoint, owned by the same fence as all ledger requests. */
@@ -26,16 +27,8 @@ export interface ExecutionSnapshot {
     functionsUsage?: "unknown";
     unknownAllowanceAccepted?: true;
     manualRecoveryReady?: true;
-    /** Immutable owner-reviewed exception evidence, projected verbatim by SQL. */
-    allowanceException?: {
-      version: "issue76-once-v1";
-      issue: 76;
-      approvalRef: string;
-      unknownActivityAccepted: true;
-      quotaFailureAccepted: true;
-      meters: Record<string, unknown>;
-      ociFree: Record<string, unknown>;
-    };
+    /** Immutable owner-reviewed evidence retained by SQL with private fields. */
+    allowanceException?: AllowanceException;
     verdict: "partial";
     functionsAllowance: "unknown";
     hardSpendingCap: false;
