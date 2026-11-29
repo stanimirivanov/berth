@@ -7,6 +7,10 @@ import {
   type BucketTarget,
   sameBucketScope,
 } from "../../application/bucket-provisioning/contract.ts";
+import {
+  isTeardownRequestId,
+  type TeardownProviderReceipt,
+} from "../../application/bucket-provisioning/owner-teardown-evidence.ts";
 import type {
   TeardownObservation,
   TeardownProvider,
@@ -14,6 +18,8 @@ import type {
 import {
   BucketFailure,
   type BucketIntent,
+  type boundedObjectSdk,
+  managedBucketPageLimit,
   noListedPrefixes,
   type ObjectSdk,
   objectClient,
@@ -74,19 +80,48 @@ async function identity(
   };
 }
 
-/** A precondition or conflict is definitive. All other responses preserve the possible mutation. */
+/** A fresh SDK contributes authenticated response metadata from its single request. */
+type TeardownSdk = ObjectSdk &
+  Pick<ReturnType<typeof boundedObjectSdk>, "teardownReceipt" | "close">;
+
+/** Require provider request identity and a valid provider HTTP timestamp after an acknowledged response. */
+function providerReceipt(
+  sdk: TeardownSdk,
+  status: 200 | 204,
+): TeardownProviderReceipt | null {
+  const receipt = sdk.teardownReceipt();
+  if (
+    receipt?.status !== status ||
+    !isTeardownRequestId(receipt.requestId) ||
+    !receipt.date
+  )
+    return null;
+  const date = new Date(receipt.date);
+  if (!Number.isFinite(date.getTime()) || date.toUTCString() !== receipt.date)
+    return null;
+  return {
+    status,
+    requestId: receipt.requestId,
+    observedAt: date.toISOString(),
+  };
+}
+
+/** Classify explicit provider rejections and retain uncertainty for unknown responses. */
 async function conditionalDelete(
   client: ReturnType<typeof objectClient>,
   intent: BucketIntent,
   revision: string,
+  sdk: TeardownSdk,
 ): Promise<TeardownObservation> {
   try {
     await client.bucket.remove(intent, revision);
-    return { kind: "deleted" };
+    const receipt = providerReceipt(sdk, 204);
+    return receipt ? { kind: "deleted", receipt } : { kind: "incomplete" };
   } catch (error) {
     if (error instanceof BucketFailure) {
       if (error.code === "precondition") return { kind: "changed" };
-      if (error.code === "collision") return { kind: "rejected" };
+      if (error.code === "collision" || error.code === "forbidden")
+        return { kind: "rejected" };
     }
     throw error;
   }
@@ -99,7 +134,7 @@ async function conditionalDelete(
  */
 export function managedBucketTeardown(
   scope: BucketScope,
-  open: (signal: AbortSignal) => ObjectSdk & { close(): void },
+  open: (signal: AbortSignal) => TeardownSdk,
 ): TeardownProvider {
   return async (step, target, providerId, revision, signal) => {
     if (
@@ -177,15 +212,15 @@ export function managedBucketTeardown(
         case "delete":
           if (!isTeardownRevision(revision))
             throw new BucketFailure("revision");
-          return await conditionalDelete(client, intent, revision);
+          return await conditionalDelete(client, intent, revision, sdk);
         case "absence": {
           if (!isTeardownRevision(revision))
             throw new BucketFailure("revision");
-          const page = await client.bucket.list(intent, true);
+          const page = await client.listManagedBuckets(intent);
           if (
             page.opcNextPage !== undefined ||
             !Array.isArray(page.items) ||
-            page.items.length > 2 ||
+            page.items.length > managedBucketPageLimit ||
             page.items.some(
               (item) =>
                 !item ||
@@ -197,7 +232,9 @@ export function managedBucketTeardown(
           ) {
             return { kind: "incomplete" };
           }
-          return { kind: "absent", target, providerId, revision };
+          const receipt = providerReceipt(sdk, 200);
+          if (!receipt) return { kind: "incomplete" };
+          return { kind: "absent", target, providerId, revision, receipt };
         }
       }
     } finally {

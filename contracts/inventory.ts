@@ -195,3 +195,18 @@ export function decodeBucketVerification(
     return { kind, reason, item: row };
   throw Error("Invalid bucket verification result");
 }
+
+/** Accept only a terminal complete projection for the one requested identity. */
+export function decodeInventoryFocus(
+  value: unknown,
+  instance: string,
+): InventoryPage {
+  const page = decodeInventoryPage(value, null, 1);
+  if (
+    page.coverage !== "complete" ||
+    page.next !== null ||
+    page.items.some((row) => row.instance !== instance)
+  )
+    throw Error("Invalid focused Inventory page");
+  return page;
+}

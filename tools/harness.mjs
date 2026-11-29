@@ -14,6 +14,7 @@ const runtimePackages = {
   "src/application/bucket-provisioning/retry.ts": [],
   "src/application/bucket-provisioning/verification.ts": [],
   "src/application/bucket-provisioning/teardown.ts": [],
+  "src/application/bucket-provisioning/owner-teardown-evidence.ts": [],
   "src/storage/postgres/bucket-provisioning.ts": [],
   "src/storage/postgres/bucket-retry.ts": [],
   "src/storage/postgres/bucket-verification.ts": [],
@@ -128,7 +129,16 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/bucket-provisioning/contract.ts",
     "src/http/bounded-json.ts",
   ],
+  "src/application/bucket-provisioning/owner-teardown-evidence.ts": [
+    "contracts/bucket-review-path.ts",
+    "contracts/bucket-teardown.ts",
+    "contracts/history-fields.ts",
+    "contracts/inventory.ts",
+    "contracts/oci-bucket-identity.ts",
+    "src/application/bucket-provisioning/contract.ts",
+  ],
   "src/application/bucket-provisioning/teardown.ts": [
+    "src/application/bucket-provisioning/owner-teardown-evidence.ts",
     "contracts/bucket-review.ts",
     "contracts/bucket-teardown.ts",
     "contracts/history-fields.ts",
@@ -145,6 +155,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/storage/postgres/bucket-retry.ts",
   ],
   "src/providers/oci/managed-teardown.ts": [
+    "src/application/bucket-provisioning/owner-teardown-evidence.ts",
     "contracts/bucket-review-path.ts",
     "contracts/bucket-teardown.ts",
     "contracts/history-fields.ts",
@@ -159,6 +170,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/storage/postgres/bucket-retry.ts",
   ],
   "src/storage/postgres/bucket-provisioning.ts": [
+    "src/application/bucket-provisioning/owner-teardown-evidence.ts",
     "contracts/bucket-review.ts",
     "contracts/bucket-teardown.ts",
     "contracts/history-fields.ts",

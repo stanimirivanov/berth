@@ -644,9 +644,21 @@ test("a blocked teardown explains the retained versions and keeps the owner clea
     await expect(
       selected.getByRole("link", { name: "Independent owner cleanup" }),
     ).toBeVisible();
+    const focusedRead = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return (
+        url.pathname === "/api/inventory" && url.searchParams.has("instance")
+      );
+    });
     await selected
       .getByRole("link", { name: "Review the bucket in Infrastructure" })
       .click();
+    const recoveryUrl = new URL(page.url());
+    const requestUrl = new URL((await focusedRead).url());
+    expect(recoveryUrl.searchParams.get("instance")).toMatch(/^[a-f0-9-]{36}$/);
+    expect(requestUrl.searchParams.get("instance")).toBe(
+      recoveryUrl.searchParams.get("instance"),
+    );
     await expect(
       page.getByRole("heading", { name, exact: true }),
     ).toBeVisible();

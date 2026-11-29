@@ -295,6 +295,22 @@ export function bucketReviewFixtureApi(
   };
   const history = historyApi(fixtureOwner, historyRead);
   const inventoryRead: InventoryReader = {
+    async focus(id) {
+      const row = [managed, provisioning].find((item) => item.instance === id);
+      return row
+        ? {
+            items: [row],
+            next: null,
+            coverage: "complete",
+            offering: "oci-object-storage-bucket",
+          }
+        : ((await workflow?.inventory.focus?.(id)) ?? {
+            items: [],
+            next: null,
+            coverage: "complete",
+            offering: "oci-object-storage-bucket",
+          });
+    },
     async page(after, limit = 20) {
       const retained = [managed, provisioning].filter(
         (row) => after == null || after < row.instance,

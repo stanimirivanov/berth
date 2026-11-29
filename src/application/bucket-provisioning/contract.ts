@@ -245,6 +245,10 @@ export interface ProvisioningStore {
     observation: BucketObservation | null,
   ): Promise<boolean>;
   recordVerifiedRemoval(evidence: VerifiedBucketRemoval): Promise<boolean>;
+  /** Admit a private provider receipt tied to one completed or unresolved teardown attempt. */
+  recordOwnerTeardownEvidence(
+    evidence: unknown,
+  ): Promise<"recorded" | "already-recorded" | "rejected">;
   retry: BucketRetryLedger;
   verification: BucketVerificationLedger;
   teardown: BucketTeardownLedger;

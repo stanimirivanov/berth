@@ -193,7 +193,7 @@
                   @if (teardownLimit > teardown.cleanupRemaining) {
                     <p>The protected cleanup reserve has {{ teardown.cleanupRemaining }} requests remaining. Hosted teardown requires {{ teardownLimit }}.</p>
                   }
-                  <p><a href="/" routerLink="/">Review the bucket in Infrastructure</a></p>
+                  <p><a href="/" routerLink="/" [queryParams]="{ instance: teardown.instance }">Review the bucket in Infrastructure</a></p>
                   <p><a href="https://github.com/stanimirivanov/berth/blob/main/docs/managed-bucket-teardown.md#independent-owner-cleanup" rel="noreferrer">Independent owner cleanup</a></p>
                 }
               }

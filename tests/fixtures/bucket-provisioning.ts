@@ -58,11 +58,28 @@ export function bucketProviderFixture() {
           if (!current || current.id !== providerId || latest !== revision)
             return { kind: "changed" };
           observations.delete(target.name);
-          return { kind: "deleted" };
+          return {
+            kind: "deleted",
+            receipt: {
+              status: 204,
+              requestId: `synthetic/delete/${target.instance}`,
+              observedAt: new Date().toISOString(),
+            },
+          };
         case "absence":
           return current || revision === null
             ? { kind: "incomplete" }
-            : { kind: "absent", target, providerId, revision };
+            : {
+                kind: "absent",
+                target,
+                providerId,
+                revision,
+                receipt: {
+                  status: 200,
+                  requestId: `synthetic/list/${target.instance}`,
+                  observedAt: new Date().toISOString(),
+                },
+              };
       }
     },
     async create(target, configuration) {
@@ -141,6 +158,10 @@ export async function bucketProvisioningFixture(
     ...options,
     user: "berth_bucket_fixture_removal",
   });
+  const settlement = new Pool({
+    ...options,
+    user: "berth_bucket_fixture_settlement",
+  });
   let clockOffset = 0;
   const now = () => Date.now() + clockOffset;
   try {
@@ -188,25 +209,31 @@ export async function bucketProvisioningFixture(
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_removal LOGIN NOINHERIT PASSWORD '${options.password}';
-      GRANT USAGE ON SCHEMA berth_bucket TO
-        berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      CREATE ROLE berth_bucket_fixture_settlement LOGIN NOINHERIT PASSWORD '${options.password}';
+      GRANT USAGE ON SCHEMA berth_bucket TO berth_bucket_fixture_reader, berth_bucket_fixture_writer,
+        berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
       GRANT SELECT ON berth_bucket.plan, berth_bucket.operation, berth_bucket.delivery,
         berth_bucket.request, berth_bucket.retry TO
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
-      GRANT SELECT ON berth_bucket.teardown, berth_bucket.teardown_request TO
-        berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT SELECT ON berth_bucket.teardown TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
+      GRANT SELECT ON berth_bucket.teardown_request TO berth_bucket_fixture_writer, berth_bucket_fixture_settlement;
+      GRANT SELECT (teardown, step, charged_at) ON berth_bucket.teardown_request TO berth_bucket_fixture_reader;
+      GRANT SELECT ON berth_bucket.teardown, berth_bucket.operation, berth_bucket.plan TO berth_bucket_fixture_settlement;
+      GRANT SELECT (id, provisioning, provider_id, approved_at, state, owner_removed_at)
+        ON berth_bucket.teardown TO berth_bucket_fixture_removal;
       GRANT INSERT (provisioning, provider_id, reviewed_at, approval_expires_at, execution_expires_at, changed_at)
         ON berth_bucket.teardown TO berth_bucket_fixture_writer;
       GRANT INSERT (teardown, step, dispatched_at) ON berth_bucket.teardown_request TO berth_bucket_fixture_writer;
       GRANT UPDATE (state, approved_at, changed_at, lease, lease_until, revision)
         ON berth_bucket.teardown TO berth_bucket_fixture_writer;
       GRANT UPDATE (state, changed_at, lease, lease_until, revision)
-        ON berth_bucket.teardown TO berth_bucket_fixture_removal;
+        ON berth_bucket.teardown TO berth_bucket_fixture_settlement;
       GRANT UPDATE (owner_removed_at) ON berth_bucket.teardown TO berth_bucket_fixture_removal;
-      GRANT UPDATE (charged_at, result) ON berth_bucket.teardown_request TO
-        berth_bucket_fixture_writer, berth_bucket_fixture_removal;
+      GRANT UPDATE (charged_at, result, provider_receipt) ON berth_bucket.teardown_request TO
+        berth_bucket_fixture_writer, berth_bucket_fixture_settlement;
       GRANT SELECT ON berth_bucket.verification TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
-      GRANT SELECT (operation, observed_at, provider_id) ON berth_bucket.verification TO berth_bucket_fixture_removal;
+      GRANT SELECT (operation, observed_at, provider_id) ON berth_bucket.verification TO
+        berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
       GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
         ON berth_bucket.plan TO berth_bucket_fixture_writer;
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
@@ -222,7 +249,8 @@ export async function bucketProvisioningFixture(
       GRANT INSERT (operation, started_at, deadline) ON berth_bucket.verification TO berth_bucket_fixture_writer;
       GRANT UPDATE (settled_at, observed_at, provider_id, result, resolved_uncertainty)
         ON berth_bucket.verification TO berth_bucket_fixture_writer;
-      GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO berth_bucket_fixture_removal;
+      GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO
+        berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
       COMMIT;`);
   } catch (error) {
     await Promise.all([
@@ -230,6 +258,7 @@ export async function bucketProvisioningFixture(
       writer.end(),
       reader.end(),
       removal.end(),
+      settlement.end(),
     ]);
     throw error;
   }
@@ -279,6 +308,7 @@ export async function bucketProvisioningFixture(
       {
         write: connect(writeAsReader ? reader : writer),
         read: connect(reader),
+        settlement: connect(settlement),
         removal: connect(removalAsWriter ? writer : removal),
       },
       storeScope,
@@ -336,7 +366,12 @@ export async function bucketProvisioningFixture(
       workflow.qualifies,
       provider.teardown,
     );
-    return { api, schedule, recordRemoval: store.recordVerifiedRemoval };
+    return {
+      api,
+      schedule,
+      recordRemoval: store.recordVerifiedRemoval,
+      recordOwnerTeardownEvidence: store.recordOwnerTeardownEvidence,
+    };
   }
 
   /** Retain expired synthetic approvals with known timestamps and identifiers for pagination. */
@@ -375,12 +410,30 @@ export async function bucketProvisioningFixture(
     advanceClock(milliseconds: number) {
       clockOffset += milliseconds;
     },
+    /** Inspect retained provider receipts through the disposable database administrator. */
+    async teardownReceipts(operation: string) {
+      const { rows } = await installer.query(
+        `SELECT step, provider_receipt FROM berth_bucket.teardown_request
+          WHERE teardown = $1 AND provider_receipt IS NOT NULL ORDER BY step`,
+        [operation],
+      );
+      return rows;
+    },
+    /** Exercise the independent login directly against attempted scheduled writes. */
+    tryIndependentWrite(text: string) {
+      return removal.query(text);
+    },
     async close() {
-      await Promise.all([writer.end(), reader.end(), removal.end()]);
+      await Promise.all([
+        writer.end(),
+        reader.end(),
+        removal.end(),
+        settlement.end(),
+      ]);
       try {
         await installer.query(`BEGIN;
           DROP SCHEMA berth_bucket CASCADE;
-          DROP ROLE berth_bucket_fixture_writer, berth_bucket_fixture_reader, berth_bucket_fixture_removal;
+          DROP ROLE berth_bucket_fixture_writer, berth_bucket_fixture_reader, berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
           COMMIT;`);
       } finally {
         await installer.end();

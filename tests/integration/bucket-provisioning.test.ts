@@ -7,6 +7,7 @@ import {
   fixtureOwner,
 } from "../../scripts/bucket-review-fixtures.ts";
 import type { BucketVerificationObservation } from "../../src/application/bucket-provisioning/contract.ts";
+import type { OwnerTeardownEvidence } from "../../src/application/bucket-provisioning/owner-teardown-evidence.ts";
 import {
   bucketProviderFixture,
   bucketProvisioningFixture,
@@ -2501,6 +2502,24 @@ test("a restarted schedule removes only the checked revision and retains exact d
     Date.parse(record.teardown.removedAt) >= Date.parse(record.startedAt),
   );
   assert.deepEqual(record.budgets.cleanup, { used: 7, limit: 7 });
+  const receipts = await fixture.teardownReceipts(operation);
+  assert.deepEqual(
+    receipts.map(({ step, provider_receipt }) => [
+      step,
+      provider_receipt.status,
+      provider_receipt.requestId,
+    ]),
+    [
+      [5, 204, `synthetic/delete/${row.instance}`],
+      [6, 200, `synthetic/list/${row.instance}`],
+    ],
+  );
+  assert.ok(
+    receipts.every(({ provider_receipt }) =>
+      Number.isFinite(Date.parse(provider_receipt.observedAt)),
+    ),
+  );
+  assert.equal(JSON.stringify(record).includes("synthetic/delete/"), false);
   const original = await detail(api, row.operation);
   assert.deepEqual(original.budgets.cleanup, { used: 7, limit: 40 });
   assert.equal(original.outcome, "succeeded");
@@ -2571,6 +2590,37 @@ test("a retained version blocks deletion and invalidates an offer reviewed befor
   );
 });
 
+/** Represent the two retained authenticated responses from the synthetic owner procedure. */
+function ownerTeardownReceipt(
+  operation: string,
+  target: OwnerTeardownEvidence["target"],
+  providerId: string,
+  revision: string,
+  acknowledgedAt: string,
+  observedAt: string,
+): OwnerTeardownEvidence {
+  return {
+    target,
+    providerId,
+    observedAt,
+    presence: "verified-absent",
+    teardown: operation,
+    deletion: {
+      kind: "conditional-delete",
+      revision,
+      status: 204,
+      requestId: "synthetic/delete/response",
+      acknowledgedAt,
+    },
+    absence: {
+      kind: "complete-authenticated-listing",
+      scope: target,
+      status: 200,
+      requestId: "synthetic/list/response",
+    },
+  };
+}
+
 test("a lost DELETE response holds the tenancy and exact Inventory row until trusted owner removal evidence", async (t) => {
   const fake = bucketProviderFixture();
   const fixture = await bucketProvisioningFixture(undefined, {
@@ -2583,7 +2633,8 @@ test("a lost DELETE response holds the tenancy and exact Inventory row until tru
   });
   t.after(() => fixture.close());
   const { row, operation } = await approveTeardown(fixture.restart());
-  const { api, schedule, recordRemoval } = fixture.restart();
+  const { api, schedule, recordRemoval, recordOwnerTeardownEvidence } =
+    fixture.restart();
   assert.deepEqual(
     await (await schedule.fetch(bucketScheduleRequest())).json(),
     { phase: "removal-unconfirmed" },
@@ -2642,14 +2693,55 @@ test("a lost DELETE response holds the tenancy and exact Inventory row until tru
     }),
     false,
   );
+  const unchecked = {
+    target,
+    providerId,
+    observedAt,
+    presence: "verified-absent",
+  } as const;
+  assert.equal(await recordRemoval(unchecked), false);
+  assert.equal(await recordOwnerTeardownEvidence(unchecked), "rejected");
+  assert.equal(await recordOwnerTeardownEvidence(null), "rejected");
+  const receipt = ownerTeardownReceipt(
+    operation,
+    target,
+    providerId,
+    "fixture-revision",
+    observedAt,
+    observedAt,
+  );
+  for (const invalid of [
+    { ...receipt, teardown: row.instance },
+    { ...receipt, deletion: { ...receipt.deletion, revision: "*" } },
+    { ...receipt, deletion: { ...receipt.deletion, status: 404 } },
+    { ...receipt, absence: { ...receipt.absence, kind: "incomplete-listing" } },
+    {
+      ...receipt,
+      absence: {
+        ...receipt.absence,
+        scope: { ...target, namespace: "different" },
+      },
+    },
+    { ...receipt, observedAt: "2026-11-28T00:00:00.000Z" },
+  ]) {
+    assert.equal(await recordOwnerTeardownEvidence(invalid), "rejected");
+  }
+  for (const sql of [
+    "UPDATE berth_bucket.teardown SET state = 'removed'",
+    "UPDATE berth_bucket.teardown SET lease = NULL, lease_until = NULL",
+    "UPDATE berth_bucket.teardown_request SET charged_at = clock_timestamp()",
+    "INSERT INTO berth_bucket.teardown_request (step) VALUES (5)",
+  ])
+    await assert.rejects(fixture.tryIndependentWrite(sql), { code: "42501" });
+  assert.deepEqual(await detail(api, operation), unresolved);
+  assert.equal(await recordOwnerTeardownEvidence(receipt), "recorded");
+  assert.equal(await recordOwnerTeardownEvidence(receipt), "already-recorded");
   assert.equal(
-    await recordRemoval({
-      target,
-      providerId,
-      observedAt,
-      presence: "verified-absent",
+    await recordOwnerTeardownEvidence({
+      ...receipt,
+      deletion: { ...receipt.deletion, revision: "conflicting-revision" },
     }),
-    true,
+    "rejected",
   );
   const retained = await detail(api, operation);
   assert.equal(retained.outcome, "needs-reconciliation");
@@ -2766,6 +2858,141 @@ test("post-check changes and incomplete absence cannot clear an unverified bucke
           changed === "revision" ||
             changed === "delete" ||
             changed === "precondition",
+        );
+      } finally {
+        await fixture.close();
+      }
+    });
+  }
+});
+
+test("a restarted schedule fences in-flight teardown responses after the short lease expires", async (t) => {
+  for (const step of ["delete", "absence"] as const) {
+    await t.test(step, async () => {
+      const leaseMs = 750;
+      const sent = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const fake = bucketProviderFixture();
+      const sends: string[] = [];
+      const fixture = await bucketProvisioningFixture(
+        undefined,
+        {
+          ...fake.provider,
+          async teardown(action, ...args) {
+            sends.push(action);
+            if (action === step) {
+              sent.resolve();
+              await release.promise;
+            }
+            return fake.provider.teardown(action, ...args);
+          },
+        },
+        leaseMs,
+      );
+      try {
+        const first = fixture.restart();
+        const { row, operation } = await approveTeardown(first);
+        const owned = fake.observations.get(bucketName);
+        assert.ok(owned);
+
+        let retained: Awaited<ReturnType<typeof detail>>;
+        const pending = first.schedule.fetch(bucketScheduleRequest());
+        try {
+          await Promise.race([
+            sent.promise,
+            pending.then(() =>
+              assert.fail("Expected a committed provider send"),
+            ),
+          ]);
+          const restarted = fixture.restart();
+          assert.equal(
+            (await detail(restarted.api, operation)).outcome,
+            "active",
+          );
+          fixture.advanceClock(leaseMs + 100);
+          assert.deepEqual(
+            await (
+              await restarted.schedule.fetch(bucketScheduleRequest())
+            ).json(),
+            { phase: "idle" },
+          );
+          retained = await detail(restarted.api, operation);
+          assert.equal(retained.outcome, "needs-reconciliation");
+          assert.equal(retained.teardown.state, "removal-unconfirmed");
+          assert.deepEqual(retained.budgets.cleanup, {
+            used: step === "delete" ? 6 : 7,
+            limit: 7,
+          });
+          assert.deepEqual(retained.unresolved, {
+            requests: 1,
+            mutations: step === "delete" ? 1 : 0,
+          });
+          assert.equal(
+            (await inventoryFor(restarted.api, row.operation))?.uncertainty,
+            "delete-unresolved",
+          );
+        } finally {
+          release.resolve();
+          assert.deepEqual(await (await pending).json(), {
+            phase: "removal-unconfirmed",
+          });
+        }
+
+        const restarted = fixture.restart();
+        assert.equal(fake.observations.has(bucketName), false);
+        assert.deepEqual(
+          await (
+            await restarted.schedule.fetch(bucketScheduleRequest())
+          ).json(),
+          { phase: "idle" },
+        );
+        assert.equal(sends.filter((action) => action === "delete").length, 1);
+        assert.equal(
+          sends.filter((action) => action === "absence").length,
+          step === "absence" ? 1 : 0,
+        );
+        assert.deepEqual(
+          (await fixture.teardownReceipts(operation)).map(({ step }) => step),
+          step === "delete" ? [] : [5],
+        );
+        assert.deepEqual(await detail(restarted.api, operation), retained);
+        assert.equal(
+          (await inventoryFor(restarted.api, row.operation))?.uncertainty,
+          "delete-unresolved",
+        );
+
+        const revision = `revision-${owned.instance}`;
+        const acknowledgment = new Date(fixture.now()).toISOString();
+        const proof = await fake.provider.teardown(
+          "absence",
+          owned,
+          owned.id,
+          revision,
+          AbortSignal.timeout(1000),
+        );
+        assert.equal(proof.kind, "absent");
+        const observedAt = new Date(fixture.now()).toISOString();
+        assert.equal(
+          await restarted.recordOwnerTeardownEvidence(
+            ownerTeardownReceipt(
+              operation,
+              owned,
+              owned.id,
+              revision,
+              acknowledgment,
+              observedAt,
+            ),
+          ),
+          "recorded",
+        );
+        const resolved = await detail(restarted.api, operation);
+        assert.equal(resolved.teardown.ownerRemovedAt, observedAt);
+        assert.equal(resolved.outcome, retained.outcome);
+        assert.deepEqual(resolved.budgets, retained.budgets);
+        assert.deepEqual(resolved.unresolved, retained.unresolved);
+        assert.equal(
+          await inventoryFor(restarted.api, row.operation),
+          undefined,
         );
       } finally {
         await fixture.close();
@@ -2932,16 +3159,14 @@ test("independent owner access can conditionally remove the same instance when h
     ),
     peek,
   );
-  assert.deepEqual(
-    await fake.provider.teardown(
-      "delete",
-      target,
-      saved.id,
-      peek.revision,
-      signal,
-    ),
-    { kind: "deleted" },
+  const deletion = await fake.provider.teardown(
+    "delete",
+    target,
+    saved.id,
+    peek.revision,
+    signal,
   );
+  assert.equal(deletion.kind, "deleted");
   const proof = await fake.provider.teardown(
     "absence",
     target,
@@ -2952,13 +3177,17 @@ test("independent owner access can conditionally remove the same instance when h
   assert.equal(proof.kind, "absent");
   const observedAt = new Date(fixture.now()).toISOString();
   assert.equal(
-    await workflow.recordRemoval({
-      target: proof.target,
-      providerId: proof.providerId,
-      observedAt,
-      presence: "verified-absent",
-    }),
-    true,
+    await workflow.recordOwnerTeardownEvidence(
+      ownerTeardownReceipt(
+        operation,
+        proof.target,
+        proof.providerId,
+        proof.revision,
+        observedAt,
+        observedAt,
+      ),
+    ),
+    "recorded",
   );
   const history = await detail(workflow.api, operation);
   assert.equal(history.outcome, "failed");

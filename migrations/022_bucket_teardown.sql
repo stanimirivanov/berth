@@ -29,6 +29,7 @@ CREATE TABLE berth_bucket.teardown_request (
   dispatched_at timestamptz NOT NULL,
   charged_at timestamptz CHECK (charged_at >= dispatched_at),
   result text,
+  provider_receipt jsonb CHECK (provider_receipt IS NULL OR (step IN (5, 6) AND charged_at IS NOT NULL)),
   PRIMARY KEY (teardown, step)
 );
 COMMIT;

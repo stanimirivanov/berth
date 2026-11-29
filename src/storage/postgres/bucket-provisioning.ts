@@ -16,6 +16,7 @@ import {
   sameBucketScope,
   type VerifiedBucketRemoval,
 } from "../../application/bucket-provisioning/contract.ts";
+import { decodeOwnerTeardownEvidence } from "../../application/bucket-provisioning/owner-teardown-evidence.ts";
 import type { RequestActivity } from "../../application/bucket-review/contract.ts";
 import type { HistoryDetail } from "../../application/history/contract.ts";
 
@@ -39,10 +40,11 @@ type BucketConnection = <T>(
   work: (db: BucketDatabase) => Promise<T>,
 ) => Promise<T>;
 
-/** Use independent connections for owner reads, execution, and trusted removal evidence. */
+/** Give hosted final settlement and independent evidence intake distinct database permissions. */
 interface BucketConnections {
   read: BucketConnection;
   write: BucketConnection;
+  settlement: BucketConnection;
   removal: BucketConnection;
 }
 
@@ -492,7 +494,7 @@ export function postgresBucketProvisioning(
         await expireBucketTeardown(sql, tenancy);
         return work(sql);
       }),
-    (work) => transaction(work, connections.removal),
+    (work) => transaction(work, connections.settlement),
     recordRemoval,
     leaseMs,
   );
@@ -807,28 +809,50 @@ export function postgresBucketProvisioning(
         return true;
       });
     },
-    /** Release the name and cleanup hold only on newer independent absence evidence. */
+    /** Preserve the trusted legacy intake for instances without a separate approved teardown. */
     recordVerifiedRemoval(evidence) {
       return transaction(async (sql) => {
-        const active = await sql.query(
+        const managed = await sql.query(
           `SELECT FROM berth_bucket.teardown t JOIN berth_bucket.operation o ON o.id = t.provisioning
-            WHERE o.instance = $1 AND t.state IN ('checking','deleting','verifying')
-              AND t.lease_until > clock_timestamp()`,
+            WHERE o.instance = $1 AND t.approved_at IS NOT NULL`,
           [evidence.target.instance],
         );
-        if (active.rowCount || !(await recordRemoval(sql, evidence)))
-          return false;
-        await sql.query(
-          `UPDATE berth_bucket.teardown t SET owner_removed_at = $2
-            WHERE t.id = (
-              SELECT recent.id FROM berth_bucket.teardown recent
-                JOIN berth_bucket.operation o ON o.id = recent.provisioning
-                WHERE o.instance = $1 AND recent.approved_at <= $2 AND recent.state <> 'removed'
-                ORDER BY recent.approved_at DESC, recent.id DESC LIMIT 1
-            )`,
-          [evidence.target.instance, evidence.observedAt],
+        return !managed.rowCount && (await recordRemoval(sql, evidence));
+      }, connections.removal);
+    },
+    /** Link dated provider proof without settling or rewriting the hosted operation or its requests. */
+    recordOwnerTeardownEvidence(input) {
+      const evidence = decodeOwnerTeardownEvidence(input, scope);
+      if (!evidence) return Promise.resolve("rejected");
+      return transaction(async (sql) => {
+        const { rows } = await sql.query<{
+          replay: boolean;
+          eligible: boolean;
+        }>(
+          `SELECT (t.owner_removed_at IS NOT NULL AND o.removal = $5::jsonb) AS replay,
+              (t.owner_removed_at IS NULL AND t.approved_at <= $4
+                AND t.state IN ('objects-present','versions-present','uploads-present','inspection-inconclusive',
+                  'identity-changed','provider-rejected','removal-unconfirmed','expired')
+                AND NOT EXISTS (SELECT FROM berth_bucket.teardown later WHERE later.provisioning = t.provisioning
+                  AND (later.approved_at, later.id) > (t.approved_at, t.id))) AS eligible
+            FROM berth_bucket.teardown t JOIN berth_bucket.operation o ON o.id = t.provisioning
+            WHERE t.id = $1 AND o.instance = $2 AND t.provider_id = $3`,
+          [
+            evidence.teardown,
+            evidence.target.instance,
+            evidence.providerId,
+            evidence.deletion.acknowledgedAt,
+            evidence,
+          ],
         );
-        return true;
+        if (rows[0]?.replay) return "already-recorded";
+        if (!rows[0]?.eligible || !(await recordRemoval(sql, evidence)))
+          return "rejected";
+        await sql.query(
+          "UPDATE berth_bucket.teardown SET owner_removed_at = $2 WHERE id = $1",
+          [evidence.teardown, evidence.observedAt],
+        );
+        return "recorded";
       }, connections.removal);
     },
     history: {
@@ -907,6 +931,24 @@ export function postgresBucketProvisioning(
       },
     },
     inventory: {
+      /** Read the exact managed identity even when it falls outside the cached page. */
+      focus(id) {
+        return readOnly(async (sql) => {
+          const { rows } = await sql.query<OperationRow>(
+            operationProjection +
+              `WHERE o.tenancy = $1 AND o.instance = $2
+                AND o.removed_at IS NULL AND o.retry_closed_at IS NULL
+                AND o.state IN ('creating', 'created', 'uncertain', 'succeeded')`,
+            [tenancy, id],
+          );
+          return {
+            items: rows.map((row) => instance(row, scope)),
+            next: null,
+            coverage: "complete",
+            offering: "oci-object-storage-bucket",
+          };
+        });
+      },
       /** Keep verified buckets and unresolved writes visible until verified removal. */
       page(after = null, limit = 20) {
         return readOnly(async (sql) => {

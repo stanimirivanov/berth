@@ -3,13 +3,21 @@ import {
   type BucketTeardownPlan,
   isTeardownRevision,
 } from "../../../contracts/bucket-teardown.ts";
-import type { BucketTeardownState } from "../../../contracts/history-fields.ts";
+import {
+  type BucketTeardownState,
+  validTimestamp,
+} from "../../../contracts/history-fields.ts";
 import { untilAborted } from "../../http/bounded-json.ts";
 import {
   type BucketObservation,
   type BucketTarget,
   matchesBucket,
 } from "./contract.ts";
+
+import {
+  isTeardownRequestId,
+  type TeardownProviderReceipt,
+} from "./owner-teardown-evidence.ts";
 
 /** Fixed order: check exact identity and three inventories before refreshing the conditional revision. */
 export const teardownSteps = [
@@ -29,12 +37,14 @@ export type TeardownStep = (typeof teardownSteps)[number];
 export type TeardownObservation =
   | { kind: "identified"; bucket: BucketObservation; revision: string }
   | { kind: "empty" | "nonempty" | "incomplete" }
-  | { kind: "deleted" | "rejected" | "changed" }
+  | { kind: "rejected" | "changed" }
+  | { kind: "deleted"; receipt: TeardownProviderReceipt }
   | {
       kind: "absent";
       target: BucketTarget;
       providerId: string;
       revision: string;
+      receipt: TeardownProviderReceipt;
     };
 
 /** Issue one provider call per reservation. An unknown outcome must reject the promise. */
@@ -59,6 +69,7 @@ export interface TeardownProof {
   state: BucketTeardownState;
   received: boolean;
   revision?: string;
+  receipt?: TeardownProviderReceipt;
 }
 
 /** Own exact review, one-shot dispatch reservations and the dated settlement boundary. */
@@ -80,12 +91,25 @@ const contentBlockers = {
   uploads: "uploads-present",
 } as const;
 
+/** Accept only a dated provider reference for the expected response status. */
+function hasReceipt(
+  receipt: TeardownProviderReceipt | undefined,
+  status: 200 | 204,
+) {
+  return (
+    receipt?.status === status &&
+    isTeardownRequestId(receipt.requestId) &&
+    validTimestamp(receipt.observedAt)
+  );
+}
+
 /** Release no write authority without exact identity and typed complete responses. */
 function evaluate(
   claim: TeardownClaim,
   step: TeardownStep,
   revision: string | null,
   observation: TeardownObservation | null,
+  deletion: TeardownProviderReceipt | undefined,
 ): TeardownProof {
   const received = observation !== null;
   if (step === "identity" || step === "revision") {
@@ -106,21 +130,29 @@ function evaluate(
   }
   if (step === "delete") {
     const kind = observation?.kind;
-    if (kind === "deleted") return { state: "verifying", received };
+    if (observation?.kind === "deleted" && hasReceipt(observation.receipt, 204))
+      return { state: "verifying", received, receipt: observation.receipt };
     if (kind === "changed") return { state: "identity-changed", received };
     if (kind === "rejected") return { state: "provider-rejected", received };
-    return { state: "removal-unconfirmed", received: false };
+    return { state: "removal-unconfirmed", received };
   }
   if (step === "absence") {
     const absent =
       observation?.kind === "absent" &&
       observation.providerId === claim.providerId &&
       observation.revision === revision &&
+      hasReceipt(observation.receipt, 200) &&
+      deletion !== undefined &&
+      deletion.requestId !== observation.receipt.requestId &&
+      Date.parse(deletion.observedAt) <=
+        Date.parse(observation.receipt.observedAt) &&
       Object.keys(claim.target).every((key) => {
         const field = key as keyof BucketTarget;
         return observation.target[field] === claim.target[field];
       });
-    return { state: absent ? "removed" : "removal-unconfirmed", received };
+    return absent
+      ? { state: "removed", received, receipt: observation.receipt }
+      : { state: "removal-unconfirmed", received };
   }
   return {
     state:
@@ -142,6 +174,7 @@ export async function runBucketTeardown(
   const claim = await ledger.claim(delivery);
   if (!claim) return null;
   let revision: string | null = null;
+  let deletion: TeardownProviderReceipt | undefined;
   for (const step of teardownSteps) {
     const started = performance.now();
     const reservedMs = await ledger.reserve(claim, step);
@@ -166,10 +199,11 @@ export async function runBucketTeardown(
         // A committed request stays charged even when the provider does not reply.
       }
     }
-    const proof = evaluate(claim, step, revision, observation);
+    const proof = evaluate(claim, step, revision, observation, deletion);
     if (!(await ledger.settle(claim, step, proof)))
       return "removal-unconfirmed";
     revision = proof.revision ?? revision;
+    if (proof.state === "verifying") deletion = proof.receipt;
     if (proof.state !== "checking" && proof.state !== "verifying")
       return proof.state;
   }

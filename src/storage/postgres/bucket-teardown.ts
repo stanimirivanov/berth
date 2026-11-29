@@ -245,13 +245,14 @@ export function postgresBucketTeardown(
         }
         const continues = state === "checking" || state === "verifying";
         await sql.query(
-          `UPDATE berth_bucket.teardown_request SET result = $3, charged_at = $4
+          `UPDATE berth_bucket.teardown_request SET result = $3, charged_at = $4, provider_receipt = $5
             WHERE teardown = $1 AND step = $2`,
           [
             claim.operation,
             teardownSteps.indexOf(step),
             state,
             proof.received ? now : null,
+            proof.receipt ?? null,
           ],
         );
         await sql.query(

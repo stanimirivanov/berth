@@ -1,11 +1,11 @@
-@if (!plan()) {
+@if (!store.plan()) {
   <button mat-stroked-button type="button" [attr.aria-label]="'Review teardown for ' + instance().displayName"
-    [disabled]="!!pending()" [disabledInteractive]="true" (click)="review()">Review teardown</button>
+    [disabled]="!!store.pending()" [disabledInteractive]="true" (click)="store.review(instance())">Review teardown</button>
 }
-<p role="status" [hidden]="!pending() && !notice()">
-  {{ pending() === "review" ? "Preparing teardown review…" : pending() === "approve" ? "Saving teardown approval…" : notice() }}
+<p role="status" [hidden]="!store.pending() && !store.notice()">
+  {{ store.pending() === "review" ? "Preparing teardown review…" : store.pending() === "approve" ? "Saving teardown approval…" : store.notice() }}
 </p>
-@if (plan(); as selected) {
+@if (store.plan(); as selected) {
   <section aria-label="Bucket teardown review">
     <h4>Bucket teardown review</h4>
     <p>Berth checks the saved bucket identity, current objects, retained versions and unfinished uploads before it requests deletion.</p>
@@ -19,11 +19,11 @@
       <dt>Teardown request limit</dt><dd>{{ selected.requestLimit }} requests</dd>
       <dt>Protected cleanup reserve</dt><dd>{{ selected.cleanupRemaining }} of {{ protectedCleanupLimit }} requests remaining</dd>
     </dl>
-    @if (operation(); as id) {
+    @if (store.operation(); as id) {
       <a href="/operations" [routerLink]="['/operations', id]">Open teardown in Operation history</a>
     } @else {
-      <button mat-flat-button type="button" [disabled]="!!pending()" [disabledInteractive]="true" (click)="approve(selected)">Approve bucket teardown</button>
-      <button mat-button type="button" [disabled]="!!pending()" (click)="close()">Close review</button>
+      <button mat-flat-button type="button" [disabled]="!!store.pending()" [disabledInteractive]="true" (click)="store.approve(selected)">Approve bucket teardown</button>
+      <button mat-button type="button" [disabled]="!!store.pending()" (click)="store.close()">Close review</button>
     }
   </section>
 }

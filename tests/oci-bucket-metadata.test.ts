@@ -5,6 +5,7 @@ import { models } from "oci-objectstorage";
 import { makeBucket } from "../src/providers/oci/bucket.ts";
 import {
   BucketFailure,
+  boundedObjectSdk,
   bucketClient,
   safeBucketSdk,
 } from "../src/providers/oci/client.ts";
@@ -127,32 +128,66 @@ test("managed teardown uses each pinned SDK listing and sends only a revision-bo
   };
   const id = "ocid1.bucket.oc1.eu-frankfurt-1.synthetic_managed_teardown";
   const revision = "fixture-managed-revision";
+  const observedAt = "2026-11-29T14:00:00.000Z";
+  const date = new Date(observedAt).toUTCString();
+  const deleteRef = "fixture/delete/response";
+  const absenceRef = "fixture/absence/response";
   const location = `/n/${target.namespace}/b/${target.name}`;
-  const seen: HttpRequest[] = [];
+  const seen: { url: URL; method: string | undefined }[] = [];
+  const signed: string[] = [];
   let contents:
     | "empty"
     | "version"
     | "upload"
     | "incomplete"
+    | "incomplete-versions"
+    | "incomplete-uploads"
+    | "incomplete-absence"
+    | "wrong-absence-scope"
+    | "same-name"
+    | "oversized-absence"
+    | "unproven-absence"
     | "denied-absence" = "empty";
   let deleteStatus = 204;
   let deleted = false;
-  const provider = managedBucketTeardown(target, () =>
-    safeBucketSdk({
-      async send(request) {
-        seen.push(request);
-        const url = new URL(request.uri);
+  const provider = managedBucketTeardown(target, (signal) =>
+    boundedObjectSdk(
+      {
+        async signHttpRequest(request) {
+          signed.push(request.uri);
+          request.headers.set("authorization", "synthetic-request-signature");
+          if (request.method === "DELETE")
+            assert.equal(request.headers.get("if-match"), revision);
+        },
+      },
+      signal,
+      async (input, options) => {
+        const url = new URL(String(input));
+        const headers = new Headers(options?.headers);
+        const method = options?.method;
+        assert.equal(
+          headers.get("authorization"),
+          "synthetic-request-signature",
+        );
+        assert.equal(options?.redirect, "error");
+        assert.ok(options?.signal && !options.signal.aborted);
+        seen.push({ url, method });
         assert.equal(
           url.hostname,
           `objectstorage.${target.region}.oraclecloud.com`,
         );
-        if (url.pathname === location && request.method === "DELETE") {
-          assert.equal(request.headers.get("if-match"), revision);
+        if (url.pathname === location && method === "DELETE") {
+          assert.equal(headers.get("if-match"), revision);
+          assert.equal(url.search, "");
           deleted = deleteStatus === 204;
-          return new Response(null, { status: deleteStatus });
+          return new Response(null, {
+            status: deleteStatus,
+            headers: { date, "opc-request-id": deleteRef },
+          });
         }
-        assert.equal(request.method, "GET");
+        assert.equal(method, "GET");
         if (url.pathname === location) {
+          assert.equal(url.search, "?fields=autoTiering");
           return Response.json(
             {
               id,
@@ -168,6 +203,7 @@ test("managed teardown uses each pinned SDK listing and sends only a revision-bo
           );
         }
         if (url.pathname === `${location}/o`) {
+          assert.equal(url.search, "?limit=2");
           return Response.json(
             contents === "incomplete"
               ? { objects: [], nextStartWith: "more" }
@@ -175,20 +211,27 @@ test("managed teardown uses each pinned SDK listing and sends only a revision-bo
           );
         }
         if (url.pathname === `${location}/objectversions`) {
-          return Response.json({
-            items:
-              contents === "version"
-                ? [
-                    {
-                      name: "old",
-                      versionId: "version-1",
-                      isDeleteMarker: true,
-                    },
-                  ]
-                : [],
-          });
+          assert.equal(url.search, "?limit=2");
+          return Response.json(
+            {
+              items:
+                contents === "version"
+                  ? [
+                      {
+                        name: "old",
+                        versionId: "version-1",
+                        isDeleteMarker: true,
+                      },
+                    ]
+                  : [],
+            },
+            contents === "incomplete-versions"
+              ? { headers: { "opc-next-page": "more" } }
+              : undefined,
+          );
         }
         if (url.pathname === `${location}/u`) {
+          assert.equal(url.search, "?limit=1");
           return Response.json(
             contents === "upload"
               ? [
@@ -201,16 +244,53 @@ test("managed teardown uses each pinned SDK listing and sends only a revision-bo
                   },
                 ]
               : [],
+            contents === "incomplete-uploads"
+              ? { headers: { "opc-next-page": "more" } }
+              : undefined,
           );
         }
         assert.equal(url.pathname, `/n/${target.namespace}/b`);
         assert.equal(url.searchParams.get("compartmentId"), target.compartment);
         assert.equal(deleted, true);
-        return contents === "denied-absence"
-          ? new Response(null, { status: 404 })
-          : Response.json([]);
+        assert.deepEqual(Object.fromEntries(url.searchParams), {
+          compartmentId: target.compartment,
+          limit: "1000",
+        });
+        if (contents === "denied-absence")
+          return new Response(null, { status: 404 });
+        if (contents === "oversized-absence")
+          return Response.json([
+            {
+              name: "Fixture.First",
+              namespace: target.namespace,
+              compartmentId: target.compartment,
+              padding: "x".repeat(1024 * 1024),
+            },
+          ]);
+        const buckets = [
+          "Fixture.First",
+          "Fixture.Second",
+          "Fixture.Third",
+        ].map((name) => ({
+          name,
+          namespace: target.namespace,
+          compartmentId: target.compartment,
+        }));
+        const third = buckets[2];
+        assert.ok(third);
+        if (contents === "wrong-absence-scope") third.namespace = "different";
+        if (contents === "same-name") third.name = target.name;
+        const responseHeaders = new Headers({
+          date,
+          "opc-request-id": absenceRef,
+        });
+        if (contents === "incomplete-absence")
+          responseHeaders.set("opc-next-page", "more");
+        if (contents === "unproven-absence")
+          responseHeaders.delete("opc-request-id");
+        return Response.json(buckets, { headers: responseHeaders });
       },
-    }),
+    ),
   );
   const signal = AbortSignal.timeout(1000);
   const observe = (step: Parameters<typeof provider>[0], etag = revision) =>
@@ -220,6 +300,7 @@ test("managed teardown uses each pinned SDK listing and sends only a revision-bo
     bucket: { ...target, id, access: "NoPublicAccess", tier: "Standard" },
     revision,
   });
+  assert.deepEqual(await observe("revision"), await observe("identity"));
   for (const step of ["objects", "versions", "uploads"] as const) {
     assert.deepEqual(await observe(step), { kind: "empty" });
   }
@@ -229,20 +310,59 @@ test("managed teardown uses each pinned SDK listing and sends only a revision-bo
   assert.deepEqual(await observe("uploads"), { kind: "nonempty" });
   contents = "incomplete";
   assert.deepEqual(await observe("objects"), { kind: "incomplete" });
-  deleteStatus = 409;
-  assert.deepEqual(await observe("delete"), { kind: "rejected" });
+  contents = "incomplete-versions";
+  assert.deepEqual(await observe("versions"), { kind: "incomplete" });
+  contents = "incomplete-uploads";
+  assert.deepEqual(await observe("uploads"), { kind: "incomplete" });
+  for (const status of [401, 403, 409]) {
+    deleteStatus = status;
+    assert.deepEqual(await observe("delete"), { kind: "rejected" });
+  }
+  deleteStatus = 500;
+  await assert.rejects(() => observe("delete"), { message: "unknown-outcome" });
   deleteStatus = 412;
   assert.deepEqual(await observe("delete"), { kind: "changed" });
   deleteStatus = 204;
-  assert.deepEqual(await observe("delete"), { kind: "deleted" });
+  assert.deepEqual(await observe("delete"), {
+    kind: "deleted",
+    receipt: { status: 204, requestId: deleteRef, observedAt },
+  });
   assert.deepEqual(await observe("absence"), {
     kind: "absent",
     target,
     providerId: id,
     revision,
+    receipt: { status: 200, requestId: absenceRef, observedAt },
   });
+  for (const partial of [
+    "incomplete-absence",
+    "wrong-absence-scope",
+    "same-name",
+    "unproven-absence",
+  ] as const) {
+    contents = partial;
+    assert.deepEqual(await observe("absence"), { kind: "incomplete" });
+  }
   contents = "denied-absence";
   await assert.rejects(() => observe("absence"), BucketFailure);
-  assert.equal(seen.filter((request) => request.method === "DELETE").length, 3);
-  assert.equal(seen.length, 12);
+  contents = "oversized-absence";
+  await assert.rejects(() => observe("absence"), BucketFailure);
+  await assert.rejects(
+    () =>
+      provider(
+        "identity",
+        { ...target, region: "eu-madrid-2" },
+        id,
+        null,
+        signal,
+      ),
+    { message: "invalid-intent" },
+  );
+  await assert.rejects(() => observe("delete", "*"), { message: "revision" });
+  assert.equal(seen.filter((request) => request.method === "DELETE").length, 6);
+  assert.equal(seen.length, 24);
+  assert.deepEqual(
+    signed,
+    seen.map(({ url }) => url.href),
+  );
 });

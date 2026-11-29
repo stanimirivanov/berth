@@ -6,6 +6,7 @@ export type {
 } from "../../contracts/inventory.js";
 export {
   decodeBucketVerification,
+  decodeInventoryFocus,
   decodeInventoryPage,
   isInventoryCursor,
 } from "../../contracts/inventory.js";
