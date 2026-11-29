@@ -1,15 +1,15 @@
-/** Fixed browser and upstream bindings for the selected read capability. */
+import { isOperationId } from "../contracts/history-fields.js";
+import { isInventoryCursor } from "../contracts/inventory.js";
+
+/** Fixed bindings and optional response projection against the validated query. */
 interface ReadBindings {
   siteOrigin: string | undefined;
   upstreamOrigin: string | undefined;
   browserToken: string | undefined;
   upstreamToken: string | undefined;
-  project?: (value: unknown, limit: number) => unknown;
+  project?: (value: unknown, query: URLSearchParams) => unknown;
 }
 
-const uuid =
-  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-const inventoryCursor = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const token = /^[A-Za-z0-9_-]{32,128}$/;
 const maxBytes = 128 * 1024;
 
@@ -41,13 +41,15 @@ async function matches(actual: string, expected: string) {
 function validQuery(url: URL, detail: boolean, kind: ReadKind): boolean {
   if (kind === "oci-storage") return !url.search;
   const cursor = kind === "history" ? "before" : "after";
-  const cursorShape = kind === "history" ? uuid : inventoryCursor;
   if (url.search.length > 256 || (detail && url.search)) return false;
   const seen = new Set<string>();
   for (const [key, value] of url.searchParams) {
     if (seen.has(key)) return false;
     if (key === cursor) {
-      if (!cursorShape.test(value)) return false;
+      if (
+        !(kind === "history" ? isOperationId(value) : isInventoryCursor(value))
+      )
+        return false;
     } else if (key === "limit") {
       if (!/^[1-9][0-9]?$/.test(value) || Number(value) > 50) return false;
     } else return false;
@@ -145,7 +147,7 @@ export async function readProxy(
       detail &&
       (kind !== "history" ||
         !url.pathname.startsWith(`${root}/`) ||
-        !uuid.test(url.pathname.slice(root.length + 1)))
+        !isOperationId(url.pathname.slice(root.length + 1)))
     )
       return reply({ error: "not-found" }, 404);
     const authorization = request.headers.get("authorization") ?? "";
@@ -173,9 +175,7 @@ export async function readProxy(
       try {
         const value = await readJson(response);
         return reply(
-          config.project
-            ? config.project(value, Number(url.searchParams.get("limit") ?? 20))
-            : value,
+          config.project ? config.project(value, url.searchParams) : value,
         );
       } finally {
         if (!response.bodyUsed) void response.body?.cancel().catch(() => {});

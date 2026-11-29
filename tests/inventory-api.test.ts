@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { inventoryApi } from "../src/application/inventory/api.ts";
-import type { InventoryPage } from "../src/application/inventory/contract.ts";
+import type {
+  InventoryPage,
+  InventoryReader,
+} from "../src/application/inventory/contract.ts";
 import { inventoryReader } from "../src/application/retained-trial-ledger/inventory.ts";
 
 const token = "i".repeat(40);
@@ -139,4 +142,44 @@ test("inventory reports database failure as unavailable with no database diagnos
   );
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { error: "inventory-unavailable" });
+});
+
+test("Inventory HTTP validates the continuation returned by its typed reader", async () => {
+  const at = "2024-02-29T10:00:00Z";
+  const page = {
+    ...empty,
+    items: [
+      {
+        instance: cursor,
+        operation: "20000000-0000-4000-8000-000000000001",
+        displayName: "fixture",
+        region: "eu-frankfurt-1",
+        presence: "verified-present",
+        observedAt: at,
+        lastVerifiedAt: at,
+        uncertainty: null,
+      },
+    ],
+    next: cursor,
+  } satisfies InventoryPage;
+  const read = (next: string) => {
+    const reader: InventoryReader = {
+      async page() {
+        return { ...page, next };
+      },
+    };
+    return inventoryApi(token, reader).fetch(
+      new Request("https://berth.invalid/api/inventory?limit=1", {
+        headers: { authorization: `Bearer ${token}` },
+      }),
+    );
+  };
+
+  const invalid = await read("fixture-invalid-cursor");
+  assert.equal(invalid.status, 503);
+  assert.equal(invalid.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await invalid.json(), { error: "inventory-unavailable" });
+  const valid = await read(cursor);
+  assert.equal(valid.status, 200);
+  assert.deepEqual(await valid.json(), page);
 });

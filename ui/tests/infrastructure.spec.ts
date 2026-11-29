@@ -1,4 +1,7 @@
 import { expect, test } from "@playwright/test";
+import { inventoryApi } from "../../src/application/inventory/api.ts";
+import { retainedInventoryLedger } from "../../src/application/retained-trial-ledger/inventory.ts";
+import { onRequest as inventoryRoute } from "../functions/api/inventory/index.ts";
 import { first, item } from "./history-fixture";
 import { inventoryPage, uncertain, verified } from "./inventory-fixture";
 
@@ -190,6 +193,97 @@ test("Infrastructure distinguishes loading, unavailable and incomplete empty inv
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.getByText("Inventory coverage incomplete")).toBeVisible();
   await expect(page.getByText("No known instances")).toHaveCount(0);
+});
+
+test("Infrastructure renders canonical continuations through HTTP and Pages and retains stale rows for bad replies", async ({
+  page,
+}) => {
+  const siteOrigin = "https://berth.example";
+  const ownerToken = "b".repeat(40);
+  const serviceToken = "i".repeat(40);
+  const firstPage = inventoryPage([verified], verified.instance);
+  const retained = [
+    firstPage,
+    inventoryPage([uncertain]),
+    { ...firstPage, next: "fixture-invalid-cursor" },
+    inventoryPage([]),
+  ];
+  const backend = inventoryApi(
+    serviceToken,
+    retainedInventoryLedger({
+      async query() {
+        return { rows: [{ result: retained.shift() }] };
+      },
+    }),
+  );
+  let firstContinuation = true;
+  const backendStatuses: number[] = [];
+  const pagesStatuses: number[] = [];
+  await page.route(/\/api\/inventory\?/, async (route) => {
+    const browser = route.request();
+    const url = new URL(browser.url());
+    if (url.searchParams.has("after") && firstContinuation) {
+      firstContinuation = false;
+      await route.fulfill({
+        json: inventoryPage(
+          [uncertain],
+          "00000000-0000-0000-0000-000000000000",
+        ),
+      });
+      return;
+    }
+    const response = await inventoryRoute(
+      {
+        request: new Request(siteOrigin + url.pathname + url.search, {
+          headers: browser.headers(),
+        }),
+        env: {
+          BERTH_HISTORY_SITE_ORIGIN: siteOrigin,
+          BERTH_HISTORY_ACCESS_TOKEN: ownerToken,
+          BERTH_INVENTORY_NEON_ORIGIN: "https://fixture.compute.aws.neon.tech",
+          BERTH_INVENTORY_UPSTREAM_TOKEN: serviceToken,
+        },
+      },
+      async (input, init) => {
+        const response = await backend.fetch(new Request(input, init));
+        backendStatuses.push(response.status);
+        return response;
+      },
+    );
+    pagesStatuses.push(response.status);
+    await route.fulfill({
+      status: response.status,
+      headers: Object.fromEntries(response.headers),
+      body: await response.text(),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Owner access token").fill(ownerToken);
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const existing = page.getByRole("heading", { name: verified.displayName });
+  const additional = page.getByRole("heading", { name: uncertain.displayName });
+  await expect(existing).toBeVisible();
+  await page.getByRole("button", { name: "Show more" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "More instances could not be loaded",
+  );
+  await expect(existing).toBeVisible();
+  await expect(additional).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(additional).toBeVisible();
+
+  await page.getByRole("button", { name: "Refresh inventory" }).click();
+  await expect(page.getByRole("alert")).toContainText("may be out of date");
+  await expect(existing).toBeVisible();
+  await expect(additional).toBeVisible();
+  await expect(page.getByText("No known instances")).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByText("No known instances")).toBeVisible();
+  await expect(existing).toHaveCount(0);
+  await expect(additional).toHaveCount(0);
+  expect(backendStatuses).toEqual([200, 200, 503, 200]);
+  expect(pagesStatuses).toEqual(backendStatuses);
 });
 
 for (const deniedStatus of [401, 403]) {

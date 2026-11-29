@@ -11,11 +11,7 @@ const routes = {
   },
   inventory: {
     handlers: ["index.ts", "[[rest]].ts", "oci-storage.ts"],
-    dependencies: [
-      "inventory-proxy.ts",
-      "inventory-page.ts",
-      "oci-storage-proxy.ts",
-    ],
+    dependencies: ["inventory-proxy.ts", "oci-storage-proxy.ts"],
   },
 };
 
@@ -31,7 +27,13 @@ function stage(relativePath, source = resolve(ui, relativePath)) {
 
 const include = [];
 stage("edge/read-proxy.ts");
-stage("contracts/oci-storage.ts", resolve(ui, "../contracts/oci-storage.ts"));
+for (const contract of [
+  "history-fields.ts",
+  "inventory.ts",
+  "oci-storage.ts",
+]) {
+  stage(`contracts/${contract}`, resolve(ui, `../contracts/${contract}`));
+}
 for (const [capability, { handlers, dependencies }] of Object.entries(routes)) {
   const route = `/api/${capability}`;
   include.push(route, `${route}/*`);
