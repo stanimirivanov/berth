@@ -105,6 +105,46 @@ conservative decimal 20 GB Always Free allowance and the warning band. The manag
   a newer gap. PostgreSQL validates each submission and applies it only to the
   latest matching claim.
 
+## Owner evidence for a missing required meter
+
+Infrastructure offers a form for storage or monthly requests when the owner
+has action access, no current reading qualifies for that meter, and no
+known active collection is pending. Outbound transfer remains advisory.
+Enter a conservative integer count in bytes for all eligible tiers across
+the configured tenancy, or in whole requests for B91627 across the
+configured tenancy for the current UTC billing month. Coverage includes usage
+outside Berth. Use a Console or OCI usage report observation that establishes
+complete accounting through a known cutoff. Report end or HTTP response
+time alone cannot establish the cutoff. Attest complete coverage and confirm
+any explicit zero. The original observation time and accounting cutoff must
+be UTC timestamps with milliseconds. Keep the underlying evidence private.
+
+The Function checks the configured tenancy, verified Always Free-only account,
+scope, units, dates and period before recording the evidence. Storage expires
+two hours after its accounting cutoff. Monthly requests expire 24 hours after
+observation or at the next UTC month boundary, whichever comes first. Both
+expire sooner if the plan proof expires. The database retains each meter
+independently of scheduled collection. Repeated identical submissions keep the
+first expiry. Different observations need a strictly newer cutoff and an
+observation time at least as recent as the saved one. A qualified automatic
+reading takes priority over the owner reading for that meter. A saved owner
+reading can still qualify across pending or failed automatic collection, until
+its own expiry. A dated reading that no longer qualifies gives Unknown headroom
+and no warning. The application exposes the typed result and its source via
+`qualifiedOciAllowances(snapshot, serverTime)`.
+
+The action-enabled artifact uses the same Owner access form. Bind a distinct
+`BERTH_OCI_EVIDENCE_ACCESS_TOKEN` browser credential for the owner and a separate
+`BERTH_OCI_EVIDENCE_UPSTREAM_TOKEN` in Pages. The latter matches
+`BERTH_OCI_EVIDENCE_TOKEN` in the OCI allowance Function. The History browser
+credential remains read-only. The action route accepts only same-origin
+`POST /api/oci-allowance-evidence` with the action credential. The staged
+read-only Pages root excludes this route and the browser hides the form.
+Migration 017 requires the dedicated `berth_oci_evidence_runtime` login with no
+granted roles. Bind its `BERTH_OCI_EVIDENCE_DATABASE_URL` in the allowance
+Function. It can execute only owner evidence settlement. Use the same allowance
+database as the read runtime. The action performs no OCI call.
+
 ## Collection provenance
 
 The saved response keeps the latest scheduled slot (`attemptedAt`), its
@@ -147,7 +187,7 @@ no reading or the observation predates the slot.
 Run `pnpm build:oci-storage` to build the dedicated Neon bundle locally.
 Run `pnpm test:oci-storage-db` with `BERTH_TEST_POSTGRES_PORT` set to a fresh
 disposable loopback PostgreSQL instance to verify migration and slot admission.
-Apply migrations 014, 015 and 016 in order. Migration 014 expects a dedicated
+Apply migrations 014 through 017 in order for the action-enabled release. Migration 014 expects a dedicated
 `berth_oci_storage_runtime` login with no granted roles and only grants the
 scheduled claim, settlement and snapshot functions. Migration 015 preserves
 those grants. Migration 016 adds the optional monthly observations and keeps

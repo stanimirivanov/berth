@@ -4,46 +4,49 @@
   <section aria-labelledby="oci-storage-title" [attr.aria-describedby]="collectionMessage() ? 'oci-collection-status' : null">
     <h3 id="oci-storage-title">OCI Object Storage allowance</h3>
     <p>Shared across eligible storage tiers in the tenancy, including buckets outside Berth.</p>
-    <p role="status">
-      @if (loading()) {
-        Loading saved storage evidence…
-      } @else {
-        <strong>{{ status() }}</strong>
-        @if (reason(); as message) { {{ message }} }
-      }
-    </p>
-    @if (reading(); as value) {
-      @if (pending()) {
-        <h4>Previous observation</h4>
-      }
-      <dl>
-        <dt>{{ status() === "Current" ? "Used storage" : "Last reported usage" }}</dt>
-        <dd>{{ value.usedBytes / gigabyte | number: "1.0-9" }} GB</dd>
-        <dt>Remaining allowance</dt>
-        <dd>
-          @if (remaining() !== null) {
-            {{ remaining() | number: "1.0-9" }} GB
-          } @else {
-            Unknown
-          }
-        </dd>
-        <dt>Source</dt>
-        <dd>{{ value.source }}</dd>
-        <dt>Observed</dt>
-        <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
-        <dt>OCI response time</dt>
-        <dd><time [attr.datetime]="value.respondedAt">{{ value.respondedAt | date: "medium" : "UTC" }} UTC</time></dd>
-        @if (value.accountingCutoff; as cutoff) {
-          <dt>Accounting cutoff</dt>
-          <dd><time [attr.datetime]="cutoff">{{ cutoff | date: "medium" : "UTC" }} UTC</time></dd>
+    @if (!storageOwner().reading) {
+      <p role="status">
+        @if (loading()) {
+          Loading saved storage evidence…
+        } @else {
+          <strong>{{ status() }}</strong>
+          @if (reason(); as message) { {{ message }} }
         }
-        <dt>Observation expiry</dt>
-        <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
-      </dl>
-      @if (warning(); as message) {
-        <p class="oci-storage-warning"><strong>{{ message }}</strong></p>
+      </p>
+      @if (reading(); as value) {
+        @if (pending()) {
+          <h4>Previous observation</h4>
+        }
+        <dl>
+          <dt>{{ status() === "Current" ? "Used storage" : "Last reported usage" }}</dt>
+          <dd>{{ value.usedBytes / gigabyte | number: "1.0-9" }} GB</dd>
+          <dt>Remaining allowance</dt>
+          <dd>
+            @if (remaining() !== null) {
+              {{ remaining() | number: "1.0-9" }} GB
+            } @else {
+              Unknown
+            }
+          </dd>
+          <dt>Source</dt>
+          <dd>{{ value.source }}</dd>
+          <dt>Observed</dt>
+          <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
+          <dt>OCI response time</dt>
+          <dd><time [attr.datetime]="value.respondedAt">{{ value.respondedAt | date: "medium" : "UTC" }} UTC</time></dd>
+          @if (value.accountingCutoff; as cutoff) {
+            <dt>Accounting cutoff</dt>
+            <dd><time [attr.datetime]="cutoff">{{ cutoff | date: "medium" : "UTC" }} UTC</time></dd>
+          }
+          <dt>Observation expiry</dt>
+          <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
+        </dl>
+        @if (warning(); as message) {
+          <p class="oci-storage-warning"><strong>{{ message }}</strong></p>
+        }
       }
     }
+    <berth-oci-owner-evidence meter="storage" [view]="storageOwner()" (save)="save.emit($event)" />
     @if (lastSettledAt(); as settledAt) {
       <p>Last settled collection slot <time [attr.datetime]="settledAt">{{ settledAt | date: "medium" : "UTC" }} UTC</time></p>
     }
@@ -81,72 +84,77 @@
       } @else {
         <p>Advisory. Each pricing zone covers applicable outbound transfer across OCI services.</p>
       }
-      <p role="status">
-        @if (loading()) {
-          Loading saved usage evidence…
-        } @else {
-          <strong>{{ meter.status }}</strong>
-          @if (meter.reason; as reason) { {{ reason }} }
+      @if (meter.meter !== "requests" || !requestOwner().reading) {
+        <p role="status">
+          @if (loading()) {
+            Loading saved usage evidence…
+          } @else {
+            <strong>{{ meter.status }}</strong>
+            @if (meter.reason; as reason) { {{ reason }} }
+          }
+        </p>
+        @if (meter.previousObservation) {
+          <h4>Previous observation</h4>
         }
-      </p>
-      @if (meter.previousObservation) {
-        <h4>Previous observation</h4>
-      }
-      @if (meter.reading || meter.meter === "outbound") {
-        <dl>
-          @if (meter.meter === "outbound") {
-            @if (meter.zone; as zone) {
-              <dt>{{ meter.applicableAllowance === null ? "Reported origin zone" : "Origin zone" }}</dt>
-              <dd>{{ zone }}</dd>
+        @if (meter.reading || meter.meter === "outbound") {
+          <dl>
+            @if (meter.meter === "outbound") {
+              @if (meter.zone; as zone) {
+                <dt>{{ meter.applicableAllowance === null ? "Reported origin zone" : "Origin zone" }}</dt>
+                <dd>{{ zone }}</dd>
+              }
+              <dt>Applicable outbound allowance</dt>
+              <dd>
+                @if (meter.applicableAllowance !== null) {
+                  {{ meter.applicableAllowance | number: "1.0-3" }} {{ meter.unit }}
+                } @else {
+                  Unknown
+                }
+              </dd>
             }
-            <dt>Applicable outbound allowance</dt>
+            @if (meter.reading; as value) {
+              <dt>{{ meter.status === "Current" ? "Used allowance" : "Last reported usage" }}</dt>
+              <dd>{{ value.used / meter.divisor | number: "1.0-3" }} {{ meter.unit }}</dd>
+            }
+            <dt>Remaining allowance</dt>
             <dd>
-              @if (meter.applicableAllowance !== null) {
-                {{ meter.applicableAllowance | number: "1.0-3" }} {{ meter.unit }}
+              @if (meter.remaining !== null) {
+                {{ meter.remaining | number: "1.0-3" }} {{ meter.unit }}
               } @else {
                 Unknown
               }
             </dd>
-          }
-          @if (meter.reading; as value) {
-            <dt>{{ meter.status === "Current" ? "Used allowance" : "Last reported usage" }}</dt>
-            <dd>{{ value.used / meter.divisor | number: "1.0-3" }} {{ meter.unit }}</dd>
-          }
-          <dt>Remaining allowance</dt>
-          <dd>
-            @if (meter.remaining !== null) {
-              {{ meter.remaining | number: "1.0-3" }} {{ meter.unit }}
-            } @else {
-              Unknown
+            @if (meter.reading; as value) {
+              <dt>Source</dt>
+              <dd>{{ value.source }}</dd>
+              <dt>UTC billing period</dt>
+              <dd>
+                <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
+                to
+                <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
+              </dd>
+              <dt>Observed</dt>
+              <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
+              <dt>OCI response time</dt>
+              <dd><time [attr.datetime]="value.respondedAt">{{ value.respondedAt | date: "medium" : "UTC" }} UTC</time></dd>
+              @if (value.accountingCutoff; as cutoff) {
+                <dt>Accounting cutoff</dt>
+                <dd><time [attr.datetime]="cutoff">{{ cutoff | date: "medium" : "UTC" }} UTC</time></dd>
+              } @else {
+                <dt>End of last reported interval</dt>
+                <dd><time [attr.datetime]="value.reportedThrough">{{ value.reportedThrough | date: "medium" : "UTC" }} UTC</time></dd>
+              }
+              <dt>Observation expiry</dt>
+              <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
             }
-          </dd>
-          @if (meter.reading; as value) {
-            <dt>Source</dt>
-            <dd>{{ value.source }}</dd>
-            <dt>UTC billing period</dt>
-            <dd>
-              <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
-              to
-              <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
-            </dd>
-            <dt>Observed</dt>
-            <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
-            <dt>OCI response time</dt>
-            <dd><time [attr.datetime]="value.respondedAt">{{ value.respondedAt | date: "medium" : "UTC" }} UTC</time></dd>
-            @if (value.accountingCutoff; as cutoff) {
-              <dt>Accounting cutoff</dt>
-              <dd><time [attr.datetime]="cutoff">{{ cutoff | date: "medium" : "UTC" }} UTC</time></dd>
-            } @else {
-              <dt>End of last reported interval</dt>
-              <dd><time [attr.datetime]="value.reportedThrough">{{ value.reportedThrough | date: "medium" : "UTC" }} UTC</time></dd>
-            }
-            <dt>Observation expiry</dt>
-            <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
+          </dl>
+          @if (meter.warning; as warning) {
+            <p class="oci-storage-warning"><strong>{{ warning }}</strong></p>
           }
-        </dl>
-        @if (meter.warning; as warning) {
-          <p class="oci-storage-warning"><strong>{{ warning }}</strong></p>
         }
+      }
+      @if (meter.meter === "requests") {
+        <berth-oci-owner-evidence meter="requests" [view]="requestOwner()" (save)="save.emit($event)" />
       }
       @if (meter.lastSettled; as result) {
         <p><strong>Last settled result</strong> {{ result.message }}</p>
@@ -154,5 +162,5 @@
       }
     </section>
   }
-  <button mat-stroked-button type="button" [disabled]="loading()" (click)="refresh.emit()">Refresh OCI allowances</button>
+  <button mat-stroked-button type="button" [disabled]="loading() || storageOwner().saving || requestOwner().saving" (click)="refresh.emit()">Refresh OCI allowances</button>
 </section>

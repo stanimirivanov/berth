@@ -200,3 +200,67 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     );
   }
 });
+
+test("the staged browser hides owner submission even if the saved read advertises action access", async ({
+  page,
+}) => {
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "GET") {
+      writes.push(request.url());
+    }
+  });
+  await page.clock.setFixedTime(new Date("2026-11-28T14:12:02.000Z"));
+  await page.route(/\/api\/inventory\?/, (route) =>
+    route.fulfill({ json: inventoryPage([verified]) }),
+  );
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({
+      json: {
+        attemptedAt: null,
+        gap: null,
+        reading: null,
+        ownerEvidenceTarget: "ocid1.tenancy.oc1..fixture",
+        ownerEvidence: {
+          requests: {
+            meter: "requests",
+            unit: "requests",
+            periodStart: "2026-11-01T00:00:00.000Z",
+            periodEnd: "2026-12-01T00:00:00.000Z",
+            amount: "47000",
+            zeroVerified: false,
+            source: "owner",
+            coverage: "complete",
+            evidenceSource: "oci-usage-report",
+            accountingCutoff: "2026-11-28T14:00:00.000Z",
+            observedAt: "2026-11-28T14:12:00.000Z",
+            expiresAt: "2026-11-29T14:12:00.000Z",
+          },
+        },
+      },
+    }),
+  );
+  await page.goto("/");
+  await page.getByLabel("Owner access token").fill("h".repeat(40));
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(
+    page.getByRole("region", { name: "OCI Object Storage allowance" }),
+  ).toContainText("Unknown");
+  const requests = page.getByRole("region", {
+    name: "OCI Object Storage API requests",
+  });
+  await expect(requests).toContainText("Owner evidence · OCI usage report");
+  await expect(requests).toContainText("3,000 requests");
+  await expect(page.getByRole("button", { name: "Save reading" })).toHaveCount(
+    0,
+  );
+  expect(writes).toEqual([]);
+  const root = resolve(import.meta.dirname, "../dist/read-only/browser");
+  for (const file of await readdir(root)) {
+    if (file.endsWith(".js")) {
+      expect(await readFile(join(root, file), "utf8")).not.toContain(
+        "/api/oci-allowance-evidence",
+      );
+    }
+  }
+});

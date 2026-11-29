@@ -46,6 +46,10 @@
               "outputPath": "dist/read-only",
               "fileReplacements": [
                 {
+                  "replace": "src/owner-access/owner-evidence-path.ts",
+                  "with": "src/owner-access/read-only/owner-evidence-path.ts"
+                },
+                {
                   "replace": "src/operation-history/retry/retry-panel.ts",
                   "with": "src/operation-history/read-only/retry-panel.ts"
                 }

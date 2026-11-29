@@ -1,5 +1,6 @@
 import { computed, InjectionToken, signal } from "@angular/core";
 import { isOperationId } from "../operation-id";
+import { ownerEvidencePath } from "./owner-evidence-path";
 
 /** Browser access to retained records from a single owner session. */
 type AccessStatus =
@@ -75,8 +76,9 @@ export function createOwnerSession(
    * Consumers invalidate their pending identities in onClear and recheck their
    * request identity before applying the returned result.
    */
-  async function read<T>(
+  async function protectedRequest<T>(
     path: string,
+    submission: string | undefined,
     decode: (body: unknown) => T,
     isCurrent: () => boolean,
   ): Promise<OwnerRead<T>> {
@@ -88,12 +90,15 @@ export function createOwnerSession(
     }
 
     try {
-      if (!protectedPath(path)) {
-        return { kind: "unavailable" };
-      }
       const response = await send(path, {
-        method: "GET",
-        headers: { authorization: `Bearer ${readToken}` },
+        method: submission === undefined ? "GET" : "POST",
+        headers: {
+          authorization: `Bearer ${readToken}`,
+          ...(submission === undefined
+            ? {}
+            : { "content-type": "application/json" }),
+        },
+        body: submission,
         cache: "no-store",
         redirect: "error",
         signal: AbortSignal.timeout(5000),
@@ -104,7 +109,9 @@ export function createOwnerSession(
       ) {
         clear(response.status === 401 ? "unauthorized" : "forbidden");
       }
-      if (!current() || !response.ok) {
+      const actionable =
+        submission !== undefined && [400, 409].includes(response.status);
+      if (!current() || (!response.ok && !actionable)) {
         void response.body?.cancel().catch(() => {});
         if (!current()) {
           return { kind: "discarded" };
@@ -141,7 +148,42 @@ export function createOwnerSession(
     }
   }
 
-  return { status, canRead, connect, disconnect, onClear, read };
+  /** Read a fixed same-origin path using the shared tab-memory credential. */
+  function read<T>(
+    path: string,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return protectedPath(path)
+      ? protectedRequest(path, undefined, decode, isCurrent)
+      : Promise.resolve({ kind: "unavailable" });
+  }
+
+  /** Submit one scoped evidence observation with the credential already used for this visit. */
+  function submitAllowanceEvidence<T>(
+    body: unknown,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return ownerEvidencePath === null
+      ? Promise.resolve({ kind: "unavailable" })
+      : protectedRequest(
+          ownerEvidencePath,
+          JSON.stringify(body),
+          decode,
+          isCurrent,
+        );
+  }
+
+  return {
+    status,
+    canRead,
+    connect,
+    disconnect,
+    onClear,
+    read,
+    submitAllowanceEvidence,
+  };
 }
 
 /** One owner session is provided by the shell for its routed features. */

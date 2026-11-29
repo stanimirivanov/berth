@@ -1081,3 +1081,140 @@ test("an advisory outbound limit requires one applicable zone independently of t
   );
   await expect(outbound).not.toContainText("threshold reached");
 });
+
+test("an owner supplies the missing meter once and an automatic reading can regain priority", async ({
+  page,
+}) => {
+  const tenancy = "ocid1.tenancy.oc1..allowancesfixture";
+  let ownerEvidence: unknown;
+  let automatic = false;
+  let uploads = 0;
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({
+      json: {
+        ...(automatic
+          ? storageReading()
+          : {
+              attemptedAt: observedAt,
+              gap: "accounting-cutoff-unverified",
+              reading: null,
+            }),
+        ownerEvidenceTarget: tenancy,
+        ...(ownerEvidence ? { ownerEvidence: { storage: ownerEvidence } } : {}),
+      },
+    }),
+  );
+  await page.route("**/api/oci-allowance-evidence", (route) => {
+    uploads++;
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().headers().authorization).toBe(`Bearer ${token}`);
+    const submission = route.request().postDataJSON();
+    expect(submission).toEqual({
+      meter: "storage",
+      tenancy,
+      unit: "bytes",
+      amount: "16500000000",
+      zeroVerified: false,
+      coverage: "complete",
+      evidenceSource: "oci-console",
+      observedAt,
+      accountingCutoff: cutoffAt,
+    });
+    const { tenancy: _tenancy, ...saved } = submission;
+    ownerEvidence = { ...saved, source: "owner", expiresAt };
+    return route.fulfill({ json: { saved: true } });
+  });
+  await openInfrastructure(page);
+  await connect(page);
+  const storage = storagePanel(page);
+  await expect(storage.getByText(tenancy, { exact: true })).toBeVisible();
+  await storage.getByLabel("Used bytes").fill("16500000000");
+  await storage.getByLabel("Evidence source").selectOption("oci-console");
+  await storage.getByLabel("Observation time (UTC)").fill(observedAt);
+  await storage.getByLabel("Accounting cutoff (UTC)").fill(cutoffAt);
+  await storage.getByLabel("I verified complete coverage").check();
+  await storage.getByRole("button", { name: "Save reading" }).click();
+  await expect(storage.getByText("Owner evidence · OCI Console")).toBeVisible();
+  await expect(storage.getByText("3.5 GB", { exact: true })).toBeVisible();
+  await expect(
+    storage.getByRole("button", { name: "Save reading" }),
+  ).toHaveCount(0);
+  await refreshAllowances(page).click();
+  await expect(storage.getByText("Owner evidence · OCI Console")).toBeVisible();
+  expect(uploads).toBe(1);
+  automatic = true;
+  await refreshAllowances(page).click();
+  await expect(storage.getByText("OCI", { exact: true })).toBeVisible();
+  await expect(storage.getByText("16 GB", { exact: true })).toBeVisible();
+});
+
+test("owner requests stay current during collection and become stale at the UTC billing rollover", async ({
+  page,
+}) => {
+  const beforeRollover = "2026-11-30T23:59:55.000Z";
+  const periodEnd = "2026-12-01T00:00:00.000Z";
+  await page.clock.install({ time: new Date(beforeRollover) });
+  await page.route(/\/api\/inventory\?/, (route) =>
+    route.fulfill({ json: inventoryPage([verified]) }),
+  );
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({
+      json: {
+        attemptedAt: beforeRollover,
+        gap: "oci-unavailable",
+        reading: null,
+        provenance: {
+          lastSettledAttemptAt: observedAt,
+          pending: {
+            startedAt: beforeRollover,
+            overdueAt: "2026-12-01T00:00:05.000Z",
+          },
+        },
+        ownerEvidenceTarget: "ocid1.tenancy.oc1..allowancesfixture",
+        ownerEvidence: {
+          requests: {
+            meter: "requests",
+            unit: "requests",
+            periodStart: "2026-11-01T00:00:00.000Z",
+            periodEnd,
+            coverage: "complete",
+            amount: "48000",
+            zeroVerified: false,
+            evidenceSource: "oci-usage-report",
+            source: "owner",
+            observedAt: "2026-11-30T23:55:00.000Z",
+            accountingCutoff: "2026-11-30T22:00:00.000Z",
+            expiresAt: periodEnd,
+          },
+        },
+      },
+    }),
+  );
+  await page.goto("/");
+  await connect(page);
+  const requestPanel = page.getByRole("region", {
+    name: "OCI Object Storage API requests",
+  });
+  await expect(requestPanel.getByRole("status")).toContainText("Current");
+  await expect(requestPanel).toContainText("2,000 requests");
+  await expect(requestPanel).toContainText("95% threshold reached");
+  await expect(
+    requestPanel.getByRole("button", { name: "Save reading" }),
+  ).toHaveCount(0);
+  await page.clock.fastForward(6_000);
+  await expect(requestPanel.getByRole("status")).toContainText(
+    "Previous billing period.",
+  );
+  await expect(requestPanel).toContainText("Owner evidence · OCI usage report");
+  await expect(requestPanel).toContainText("Unknown");
+  await expect(requestPanel).not.toContainText("threshold reached");
+  await expect(
+    requestPanel.getByRole("button", { name: "Save reading" }),
+  ).toHaveCount(0);
+  await page.clock.fastForward(5_000);
+  await expect(
+    requestPanel.getByText("Use period-to-date coverage from Dec 1, 2026", {
+      exact: false,
+    }),
+  ).toBeVisible();
+});
