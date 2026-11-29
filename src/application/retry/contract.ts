@@ -61,6 +61,7 @@ const status = Schema.Union([
       "read-scope-unavailable",
       "read-access-unavailable",
       "normal-budget-exhausted",
+      "retry-capacity-exhausted",
       "ownership-conflict",
       "evidence-unavailable",
       "newer-removal-recorded",
@@ -80,10 +81,18 @@ const status = Schema.Union([
 /** Public retry projection derived from the same codec used at the SQL and HTTP boundaries. */
 export type RetryStatus = typeof status.Type;
 
+/** The signed action session identifies one delivery and bounds any newly reserved read. */
+export interface RetrySession {
+  id: string;
+  issuedAt: number;
+  expiresAt: number;
+}
+
 /** Start may query the read-only provider during reconciliation. Status reads use the retained ledger only. */
 export type RetryAction = (
   action: "start" | "status",
   operation: string,
+  session?: RetrySession,
 ) => Promise<RetryStatus | null>;
 
 /** Decode and project the approved fields, stripping excess private values at every struct. */

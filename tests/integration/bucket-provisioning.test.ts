@@ -10,6 +10,8 @@ import {
   bucketProviderFixture,
   bucketProvisioningFixture,
   bucketScheduleRequest,
+  fixtureRetryOwner,
+  savedBucketReviewFixtureReader,
 } from "../fixtures/bucket-provisioning.ts";
 
 const origin = "http://127.0.0.1";
@@ -228,11 +230,12 @@ test("an expired committed claim holds the tenancy slot and rejects same-name an
     undefined,
     {
       ...fake.provider,
-      async create(target, configuration, signal) {
+      async create(target, configuration, signal, dispatch) {
         const response = await fake.provider.create(
           target,
           configuration,
           signal,
+          dispatch,
         );
         started.resolve();
         await reply.promise;
@@ -297,10 +300,10 @@ test("a committed create reservation wins against cancellation while the provide
   const release = Promise.withResolvers<void>();
   const fixture = await bucketProvisioningFixture(undefined, {
     ...fake.provider,
-    async create(target, configuration, signal) {
+    async create(target, configuration, signal, dispatch) {
       dispatched.resolve();
       await release.promise;
-      return fake.provider.create(target, configuration, signal);
+      return fake.provider.create(target, configuration, signal, dispatch);
     },
   });
   t.after(() => fixture.close());
@@ -1173,4 +1176,670 @@ test("qualification time is counted once against the committed request lease", a
     fake.calls.map(({ action }) => action),
     ["create"],
   );
+});
+
+/** Send the same bodyless Retry controls used by the operation detail. */
+function retryRequest(path: string, credential: string, method = "GET") {
+  return new Request(origin + path, {
+    method,
+    headers: { authorization: `Bearer ${credential}` },
+  });
+}
+
+/** Unlock a new short-lived owner action session. */
+async function retrySignIn(api: {
+  fetch(request: Request): Promise<Response>;
+}) {
+  const response = await api.fetch(
+    retryRequest("/api/retry/session", fixtureRetryOwner, "POST"),
+  );
+  assert.equal(response.status, 200);
+  return (await response.json()).session as string;
+}
+
+test("Retry recovers a late create on the original managed instance after expiry", async (t) => {
+  const fake = bucketProviderFixture();
+  const send = Promise.withResolvers<() => Promise<unknown>>();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      send.resolve(() =>
+        fake.provider.create(target, configuration, signal, dispatch),
+      );
+      throw Error("Synthetic response lost before the create completes");
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  assert.equal(
+    (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
+    "needs-reconciliation",
+  );
+  const original = await detail(api, operation);
+  const path = `/api/retry/operations/${operation}`;
+  assert.equal(
+    (await api.fetch(retryRequest(path, fixtureOwner, "POST"))).status,
+    401,
+  );
+  const session = await retrySignIn(api);
+  const stopped = await (
+    await api.fetch(retryRequest(path, session, "POST"))
+  ).json();
+  assert.equal(stopped.stage, "needs-attention");
+  assert.equal(stopped.reason, "unresolved-prior-write");
+  const restart = fixture.restart();
+  assert.deepEqual(
+    await (await restart.api.fetch(retryRequest(path, session, "POST"))).json(),
+    stopped,
+  );
+  assert.equal(fake.calls.length, 1);
+  const other = await offer(api, "Fixture.StillBlocked");
+  assert.equal(
+    (await api.fetch(ownerRequest(approvalPath, { plan: other.approval.id })))
+      .status,
+    409,
+  );
+  await (await send.promise)();
+  fixture.advanceClock(16 * 60_000);
+  assert.equal(
+    (await restart.api.fetch(retryRequest(path, session, "POST"))).status,
+    401,
+  );
+  const renewed = await retrySignIn(restart.api);
+  const verified = await (
+    await restart.api.fetch(retryRequest(path, renewed, "POST"))
+  ).json();
+  assert.equal(verified.stage, "completed");
+  assert.equal(verified.scope, "after-expiry");
+  assert.equal(verified.result, "owned-instance");
+  assert.ok(Date.parse(verified.observedAt) >= Date.parse(original.expiresAt));
+  const history = await detail(restart.api, operation);
+  assert.equal(history.expiresAt, original.expiresAt);
+  assert.equal(history.outcome, original.outcome);
+  assert.deepEqual(history.budgets.cleanup, { used: 0, limit: 40 });
+  const items = await (
+    await restart.api.fetch(ownerRequest("/api/inventory"))
+  ).json();
+  const instance = items.items.find(
+    (row: { operation: string }) => row.operation === operation,
+  );
+  assert.equal(instance.instance, fake.calls.at(-1)?.target.instance);
+  assert.equal(instance.presence, "verified-present");
+  assert.equal(instance.lastVerifiedAt, verified.observedAt);
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    ["get", "create", "get"],
+  );
+});
+
+test("Retry only schedules another create after exact terminal proof and fresh linked approval", async (t) => {
+  const fake = bucketProviderFixture();
+  const dispatched: string[] = [];
+  let proofIsExact = false;
+  const saved = savedBucketReviewFixtureReader();
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await saved.read(name, now);
+        const reading = evidence.allowances.monthly?.requests.reading;
+        if (proofIsExact && reading) reading.used = 49_925;
+        return evidence;
+      },
+    },
+    {
+      ...fake.provider,
+      async create(target, configuration, signal, dispatch) {
+        dispatched.push(dispatch);
+        if (dispatched.length === 1) throw Error("Synthetic uncertain create");
+        return fake.provider.create(target, configuration, signal, dispatch);
+      },
+      async inspect(_target, dispatch) {
+        assert.equal(dispatch, dispatched[0]);
+        return {
+          kind: "create-cannot-complete",
+          dispatch: proofIsExact ? dispatch : "unrelated",
+        };
+      },
+    },
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  const original = await detail(api, operation);
+  const path = `/api/retry/operations/${operation}`;
+  const session = await retrySignIn(api);
+  const stopped = await (
+    await api.fetch(retryRequest(path, session, "POST"))
+  ).json();
+  assert.equal(stopped.reason, "unresolved-prior-write");
+  proofIsExact = true;
+  fixture.advanceClock(16 * 60_000);
+  const renewed = await retrySignIn(api);
+  const noWrite = await (
+    await api.fetch(retryRequest(path, renewed, "POST"))
+  ).json();
+  assert.equal(noWrite.result, "safe-write-needed");
+  const proposal = await (
+    await api.fetch(retryRequest(`${path}/continuation`, renewed))
+  ).json();
+  assert.equal(proposal.stage, "waiting-for-approval");
+  assert.equal(proposal.target.bucket, bucketName);
+  assert.deepEqual(proposal.steps, ["create-bucket", "verify-bucket"]);
+  assert.deepEqual(proposal.limits, { normal: 2, cleanup: 40 });
+  const usage = async () =>
+    (
+      await api.fetch(ownerRequest(`${reviewPath}?name=Fixture.AfterRetry`))
+    ).json();
+  assert.equal((await usage()).requests.reserved, 47);
+  assert.equal(
+    (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
+    "idle",
+  );
+  assert.equal(dispatched.length, 1);
+  const retryApprovalPath = `${path}/proposals/${proposal.proposal}/approve`;
+  const approve = () =>
+    api.fetch(retryRequest(retryApprovalPath, renewed, "POST"));
+  const [first, duplicate] = await Promise.all([approve(), approve()]);
+  assert.equal(first.status, 200);
+  const approved = await first.json();
+  assert.deepEqual(await duplicate.json(), approved);
+  assert.equal(approved.continuation, proposal.proposal);
+  assert.equal((await usage()).requests.reserved, 49);
+
+  const restart = fixture.restart();
+  const delivery = bucketScheduleRequest();
+  const repeat = delivery.clone();
+  assert.equal(
+    (await (await restart.schedule.fetch(delivery)).json()).phase,
+    "created",
+  );
+  assert.equal(
+    (await (await restart.schedule.fetch(repeat)).json()).phase,
+    "idle",
+  );
+  assert.equal(
+    (await (await restart.schedule.fetch(bucketScheduleRequest())).json())
+      .phase,
+    "verified",
+  );
+  const completed = await (
+    await restart.api.fetch(retryRequest(`${path}/continuation`, renewed))
+  ).json();
+  assert.equal(completed.continuation, proposal.proposal);
+  assert.equal(completed.stage, "completed");
+  assert.equal(completed.progress, "completed");
+  assert.deepEqual(completed.requests, { spent: 2, unresolved: 0 });
+  assert.notEqual(dispatched[0], dispatched[1]);
+  assert.equal(dispatched.length, 2);
+  const history = await detail(api, operation);
+  assert.equal(history.outcome, original.outcome);
+  assert.equal(history.expiresAt, original.expiresAt);
+  assert.deepEqual(history.budgets.normal, { used: 2, limit: 160 });
+  assert.deepEqual(history.budgets.cleanup, original.budgets.cleanup);
+  assert.equal(history.unresolved.mutations, 0);
+  const allowance = await (
+    await api.fetch(ownerRequest(`${reviewPath}?name=Fixture.AfterRetry`))
+  ).json();
+  assert.equal(allowance.requests.uncertain, 2);
+  assert.equal(allowance.requests.unreported, 4);
+  assert.equal(allowance.requests.reserved, 47);
+  fixture.advanceClock(301_000);
+  const laterReading = await usage();
+  assert.equal(laterReading.requests.uncertain, 2);
+  assert.equal(laterReading.requests.unreported, 1);
+});
+
+test("a changed request accounting cutoff invalidates an otherwise identical Retry proposal", async (t) => {
+  const saved = savedBucketReviewFixtureReader();
+  let cutoffShift = 0;
+  let creates = 0;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await saved.read(name, now);
+        const reading = evidence.allowances.monthly?.requests.reading;
+        if (cutoffShift && reading?.accountingCutoff) {
+          const cutoff = new Date(
+            Date.parse(reading.accountingCutoff) + cutoffShift,
+          ).toISOString();
+          reading.accountingCutoff = cutoff;
+          reading.reportedThrough = cutoff;
+        }
+        return evidence;
+      },
+    },
+    {
+      ...bucketProviderFixture().provider,
+      async create() {
+        creates++;
+        throw Error("Synthetic create response lost");
+      },
+      async inspect(_target, dispatch) {
+        return { kind: "create-cannot-complete", dispatch };
+      },
+    },
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  fixture.advanceClock(16 * 60_000);
+  const path = `/api/retry/operations/${operation}`;
+  const session = await retrySignIn(api);
+  await api.fetch(retryRequest(path, session, "POST"));
+  const proposal = await (
+    await api.fetch(retryRequest(`${path}/continuation`, session))
+  ).json();
+  assert.equal(proposal.stage, "waiting-for-approval");
+  cutoffShift = 1;
+  const approved = await api.fetch(
+    retryRequest(
+      `${path}/proposals/${proposal.proposal}/approve`,
+      session,
+      "POST",
+    ),
+  );
+  assert.equal(approved.status, 409);
+  const renewed = await retrySignIn(api);
+  await api.fetch(retryRequest(path, renewed, "POST"));
+  const replacement = await (
+    await api.fetch(retryRequest(`${path}/continuation`, renewed))
+  ).json();
+  assert.equal(replacement.stage, "waiting-for-approval");
+  assert.equal(
+    (
+      await api.fetch(
+        retryRequest(
+          `${path}/proposals/${replacement.proposal}/approve`,
+          renewed,
+          "POST",
+        ),
+      )
+    ).status,
+    200,
+  );
+  cutoffShift = 2;
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  assert.equal(creates, 1);
+});
+
+test("an interrupted Retry preserves the latest unresolved write until exact proof closes exhausted work", async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const finishCreate = Promise.withResolvers<void>();
+  let creates = 0;
+  let wrongProof = false;
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...bucketProviderFixture().provider,
+    async create() {
+      if (++creates === 2) {
+        entered.resolve();
+        await finishCreate.promise;
+      }
+      throw Error("Synthetic create response lost");
+    },
+    async inspect(_target, dispatch) {
+      return {
+        kind: "create-cannot-complete",
+        dispatch: wrongProof ? "unrelated" : dispatch,
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  const path = `/api/retry/operations/${operation}`;
+  fixture.advanceClock(
+    Date.parse(approval.executionExpiresAt) - Date.now() - 1000,
+  );
+  const nearExpiry = await retrySignIn(api);
+  fixture.advanceClock(2000);
+  const oldAccess = await api.fetch(retryRequest(path, nearExpiry, "POST"));
+  assert.equal(oldAccess.status, 200);
+  assert.equal((await oldAccess.json()).observedAt, null);
+
+  const getContinuation = async (session: string) =>
+    (await api.fetch(retryRequest(`${path}/continuation`, session))).json();
+  const reconcile = async (session: string) =>
+    (await api.fetch(retryRequest(path, session, "POST"))).json();
+  const approveRetry = async (session: string) => {
+    const check = await reconcile(session);
+    assert.equal(check.result, "safe-write-needed");
+    const proposal = await getContinuation(session);
+    assert.equal(proposal.stage, "waiting-for-approval");
+    const response = await api.fetch(
+      retryRequest(
+        `${path}/proposals/${proposal.proposal}/approve`,
+        session,
+        "POST",
+      ),
+    );
+    assert.equal(response.status, 200);
+  };
+
+  const session = await retrySignIn(api);
+  await approveRetry(session);
+  const pending = schedule.fetch(bucketScheduleRequest());
+  try {
+    await Promise.race([
+      entered.promise,
+      pending.then(() => assert.fail("Retry did not commit create")),
+    ]);
+    fixture.advanceClock(21_000);
+    const stopped = await getContinuation(session);
+    assert.equal(stopped.stage, "needs-attention");
+    assert.equal(stopped.reason, "unresolved-prior-write");
+    assert.deepEqual(stopped.requests, { spent: 1, unresolved: 1 });
+    assert.deepEqual((await detail(api, operation)).unresolved, {
+      requests: 0,
+      mutations: 0,
+    });
+    const latest = await (await api.fetch(retryRequest(path, session))).json();
+    assert.equal(latest.reason, "unresolved-prior-write");
+  } finally {
+    finishCreate.resolve();
+    await pending;
+  }
+  wrongProof = true;
+  const check = await reconcile(await retrySignIn(api));
+  assert.equal(check.reason, "unresolved-prior-write");
+  const blocked = await offer(api, "Fixture.OtherBlockedByRetry");
+  assert.equal(
+    (await api.fetch(ownerRequest(approvalPath, { plan: blocked.approval.id })))
+      .status,
+    409,
+  );
+  wrongProof = false;
+  await approveRetry(await retrySignIn(api));
+  await schedule.fetch(bucketScheduleRequest());
+  const exhausted = await retrySignIn(api);
+  await reconcile(exhausted);
+  const retained = await detail(api, operation);
+  assert.equal(retained.outcome, "needs-reconciliation");
+  assert.equal(retained.expiresAt, approval.executionExpiresAt);
+  assert.deepEqual(retained.budgets.normal, { used: 1, limit: 160 });
+  const inventory = await (
+    await api.fetch(ownerRequest("/api/inventory"))
+  ).json();
+  assert.equal(
+    inventory.items.some(
+      (row: { operation: string }) => row.operation === operation,
+    ),
+    false,
+  );
+  const replacement = await offer(api);
+  const response = await api.fetch(
+    ownerRequest(approvalPath, { plan: replacement.approval.id }),
+  );
+  assert.equal(response.status, 200);
+  assert.notEqual((await response.json()).operation, operation);
+});
+
+test("stale Retry results and a different compartment cannot confirm a managed bucket", async (t) => {
+  const fake = bucketProviderFixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let observations = 0;
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      await fake.provider.create(target, configuration, signal, dispatch);
+      throw Error("Synthetic create response lost");
+    },
+    async inspect(target, dispatch, signal) {
+      observations++;
+      const proof = await fake.provider.inspect?.(target, dispatch, signal);
+      assert.equal(proof?.kind, "present");
+      if (observations === 1) {
+        entered.resolve();
+        await release.promise;
+        return proof;
+      }
+      return {
+        kind: "present",
+        observation: { ...proof.observation, instance: "different" },
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  const path = `/api/retry/operations/${operation}`;
+  const wrong = fixture.restart({
+    storeScope: {
+      ...fixtureBucketScope,
+      compartment: "ocid1.compartment.oc1..anotherfixture",
+    },
+  });
+  assert.equal(
+    (
+      await wrong.api.fetch(
+        retryRequest(path, await retrySignIn(wrong.api), "POST"),
+      )
+    ).status,
+    404,
+  );
+  assert.equal(observations, 0);
+  const first = await retrySignIn(api);
+  const pending = api.fetch(retryRequest(path, first, "POST"));
+  await Promise.race([
+    entered.promise,
+    pending.then(() => assert.fail("Retry did not observe provider")),
+  ]);
+  assert.equal(
+    (await (await api.fetch(retryRequest(path, first, "POST"))).json()).stage,
+    "checking-provider",
+  );
+  fixture.advanceClock(3_000);
+  const restarted = fixture.restart();
+  const renewed = await retrySignIn(restarted.api);
+  const disputed = await (
+    await restarted.api.fetch(retryRequest(path, renewed, "POST"))
+  ).json();
+  assert.equal(disputed.stage, "needs-attention");
+  assert.equal(disputed.reason, "ownership-conflict");
+  release.resolve();
+  assert.deepEqual(await (await pending).json(), disputed);
+  assert.equal((await detail(api, operation)).unresolved.mutations, 1);
+  const last = await retrySignIn(api);
+  assert.deepEqual(
+    await (await api.fetch(retryRequest(path, last, "POST"))).json(),
+    disputed,
+  );
+  assert.equal(observations, 2);
+  const headroom = await (
+    await api.fetch(
+      ownerRequest(`${reviewPath}?name=Fixture.MeterAfterLostRead`),
+    )
+  ).json();
+  assert.equal(headroom.requests.uncertain, 3);
+  const inventory = await (
+    await api.fetch(ownerRequest("/api/inventory"))
+  ).json();
+  assert.equal(
+    inventory.items.find(
+      (row: { operation: string }) => row.operation === operation,
+    ).presence,
+    "uncertain",
+  );
+});
+
+test("a changed or expired Retry proposal cannot claim the protected cleanup reserve", async (t) => {
+  let used = 47_501;
+  let creates = 0;
+  const fake = bucketProviderFixture();
+  const saved = savedBucketReviewFixtureReader();
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await saved.read(name, now);
+        const reading = evidence.allowances.monthly?.requests.reading;
+        if (reading) reading.used = used;
+        return evidence;
+      },
+    },
+    {
+      ...fake.provider,
+      async create() {
+        creates++;
+        throw Error("Synthetic create response lost");
+      },
+      async inspect(_target, dispatch) {
+        return { kind: "create-cannot-complete", dispatch };
+      },
+    },
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  fixture.advanceClock(16 * 60_000);
+  const path = `/api/retry/operations/${operation}`;
+  const session = await retrySignIn(api);
+  await api.fetch(retryRequest(path, session, "POST"));
+  const proposal = (
+    await (
+      await api.fetch(retryRequest(`${path}/continuation`, session))
+    ).json()
+  ).proposal;
+  assert.ok(proposal);
+  used = 49_990;
+  assert.equal(
+    (
+      await api.fetch(
+        retryRequest(`${path}/proposals/${proposal}/approve`, session, "POST"),
+      )
+    ).status,
+    409,
+  );
+  const blocked = await (
+    await api.fetch(retryRequest(`${path}/continuation`, session))
+  ).json();
+  assert.equal(blocked.reason, "preparation-changed");
+  used = 47_502;
+  const renewed = await retrySignIn(api);
+  await api.fetch(retryRequest(path, renewed, "POST"));
+  const replacement = (
+    await (
+      await api.fetch(retryRequest(`${path}/continuation`, renewed))
+    ).json()
+  ).proposal;
+  assert.ok(replacement);
+  assert.notEqual(replacement, proposal);
+  fixture.advanceClock(300_001);
+  const latest = await retrySignIn(api);
+  assert.equal(
+    (
+      await api.fetch(
+        retryRequest(
+          `${path}/proposals/${replacement}/approve`,
+          latest,
+          "POST",
+        ),
+      )
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
+    "idle",
+  );
+  assert.equal(creates, 1);
+  assert.deepEqual((await detail(api, operation)).budgets.cleanup, {
+    used: 0,
+    limit: 40,
+  });
+  const fresh = await offer(api);
+  const replacementApproval = await api.fetch(
+    ownerRequest(approvalPath, { plan: fresh.approval.id }),
+  );
+  assert.equal(replacementApproval.status, 200);
+});
+
+test("exact terminal proof resumes before the original cutoff without a fresh approval", async (t) => {
+  const fake = bucketProviderFixture();
+  let first = true;
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      if (first) {
+        first = false;
+        throw Error("Synthetic create response lost");
+      }
+      return fake.provider.create(target, configuration, signal, dispatch);
+    },
+    async inspect(_target, dispatch) {
+      return { kind: "create-cannot-complete", dispatch };
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  assert.equal(
+    (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
+    "needs-reconciliation",
+  );
+  const original = await detail(api, operation);
+  const path = `/api/retry/operations/${operation}`;
+  const session = await retrySignIn(api);
+  await api.fetch(retryRequest(path, session, "POST"));
+  const phase = await (
+    await api.fetch(retryRequest(`${path}/continuation`, session))
+  ).json();
+  assert.deepEqual(phase, {
+    operation,
+    stage: "continuing-provisioning",
+    scope: "original-window",
+    creationCutoff: original.expiresAt,
+    expiresAt: original.expiresAt,
+  });
+  const restarted = fixture.restart();
+  assert.equal(
+    (await (await restarted.schedule.fetch(bucketScheduleRequest())).json())
+      .phase,
+    "created",
+  );
+  assert.equal(
+    (await (await restarted.schedule.fetch(bucketScheduleRequest())).json())
+      .phase,
+    "verified",
+  );
+  const history = await detail(restarted.api, operation);
+  assert.equal(history.outcome, original.outcome);
+  assert.deepEqual(history.budgets.normal, { used: 4, limit: 160 });
+  assert.deepEqual(history.budgets.cleanup, original.budgets.cleanup);
+  fixture.advanceClock(16 * 60_000);
+  const renewed = await retrySignIn(restarted.api);
+  const retained = await (
+    await restarted.api.fetch(retryRequest(`${path}/continuation`, renewed))
+  ).json();
+  assert.equal(retained.stage, "completed");
+  assert.equal(retained.scope, "original-window");
 });

@@ -27,9 +27,15 @@
         <p>{{ blockedByCleanup() ? reasons["cleanup-started"] : reasons[snapshot.reason] }}</p>
       }
       @if (checkAvailable()) {
-        <button mat-flat-button type="button" (click)="store.check(operation(), originalExpired())">Check provider</button>
+        <button mat-flat-button type="button" (click)="store.check(operation(), originalExpired(), managed())">Check provider</button>
       }
-      @if ("scope" in snapshot && snapshot.scope === "original-window") {
+      @if (managed() && store.checked() && snapshot.stage === "needs-attention" && "checkedScope" in snapshot) {
+        <p>Sign in to Retry again for another bounded provider check if capacity remains.</p>
+      }
+      @if ("observedAt" in snapshot && snapshot.observedAt; as observedAt) {
+        <p>Provider observed <time [attr.datetime]="observedAt">{{ observedAt | date: "medium" : "UTC" }} UTC</time>.</p>
+      }
+      @if ("creationCutoff" in snapshot && "scope" in snapshot && snapshot.scope === "original-window") {
         <p>Original execution authority. No new approval is required while it remains eligible.</p>
         <dl>
           <dt>Creation cutoff</dt><dd>{{ snapshot.creationCutoff | date: "medium" : "UTC" }} UTC</dd>
@@ -38,6 +44,12 @@
       }
       @if ("continuation" in snapshot) {
         <p>Recorded continuation <span class="identifier">{{ snapshot.continuation }}</span></p>
+        @if (snapshot.kind === "bucket-provisioning") {
+          <dl>
+            <dt>Retry execution requests spent</dt><dd>{{ snapshot.requests.spent }} / 2</dd>
+            <dt>Unresolved Retry execution requests</dt><dd>{{ snapshot.requests.unresolved }}</dd>
+          </dl>
+        }
         @if (snapshot.progress === "awaiting-activation") {
           <p>Approval recorded. The separately authorized executor still needs activation.</p>
         }
@@ -63,17 +75,28 @@
           <dt>Approve by</dt><dd>{{ snapshot.approveBy | date: "medium" : "UTC" }}</dd>
           <dt>Provider observed</dt><dd>{{ snapshot.evidence.observedAt | date: "medium" : "UTC" }}</dd>
           <dt>Allowances checked</dt><dd>{{ snapshot.evidence.allowanceCheckedAt | date: "medium" : "UTC" }}</dd>
-          <dt>IAM checked</dt><dd>{{ snapshot.evidence.iamCheckedAt | date: "medium" : "UTC" }}</dd>
+          @if (snapshot.kind !== "bucket-provisioning") {
+            <dt>IAM checked</dt><dd>{{ snapshot.evidence.iamCheckedAt | date: "medium" : "UTC" }}</dd>
+          }
           <dt>Evidence reference</dt><dd class="identifier">{{ snapshot.evidence.reference }}</dd>
         </dl>
+        @if (snapshot.kind === "bucket-provisioning") {
+          <h5>Verified shared headroom</h5>
+          <dl>
+            <dt>Storage remaining</dt><dd>{{ snapshot.headroom.storageBytes | number }} bytes</dd>
+            <dt>Monthly Object Storage requests remaining</dt><dd>{{ snapshot.headroom.monthlyRequests | number }} requests</dd>
+          </dl>
+        }
         <h5>Request limits</h5>
         <dl>
           <dt>Normal Object Storage</dt><dd>{{ snapshot.limits.normal }}</dd>
+          @if (snapshot.kind !== "bucket-provisioning") {
           <dt>Monitoring</dt><dd>{{ snapshot.limits.monitoring }}</dd>
           <dt>Application units</dt><dd>{{ snapshot.limits.application }}</dd>
           <dt>Attempts per action</dt><dd>{{ snapshot.limits.attemptsPerAction }}</dd>
+          }
         </dl>
-        <p><strong>Protected cleanup reserve</strong> {{ snapshot.limits.cleanup }} Object Storage requests and {{ snapshot.limits.applicationCleanup }} of the application units.</p>
+        <p><strong>Protected cleanup reserve</strong> {{ snapshot.limits.cleanup }} Object Storage requests@if (snapshot.kind !== "bucket-provisioning") { and {{ snapshot.limits.applicationCleanup }} of the application units}.</p>
         <button mat-flat-button type="button" (click)="store.approve(operation())">Approve proposal</button>
       }
     }

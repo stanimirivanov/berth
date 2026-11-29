@@ -4,6 +4,7 @@ import { usagePeriod } from "../../../contracts/oci-storage.ts";
 import {
   type BucketClaim,
   type BucketScope,
+  bucketRetryWriteLimit,
   type ProvisioningAdmission,
   type ProvisioningStore,
   type SavedBucketPlan,
@@ -12,13 +13,9 @@ import {
 import type { RequestActivity } from "../../application/bucket-review/contract.ts";
 import type { HistoryDetail } from "../../application/history/contract.ts";
 
-/** The entry point injects one connection per read or short write transaction. */
-export interface BucketDatabase {
-  query<Row extends object>(
-    text: string,
-    values?: unknown[],
-  ): Promise<{ rows: Row[]; rowCount: number | null }>;
-}
+import { untilAborted } from "../../http/bounded-json.ts";
+
+import { type BucketDatabase, postgresBucketRetry } from "./bucket-retry.ts";
 
 /** Acquire a dedicated connection for one ledger read or transaction. */
 type BucketConnection = <T>(
@@ -54,6 +51,7 @@ interface OperationRow {
   expires_at: Date;
   changed_at: Date;
   verified_at: Date | null;
+  retry_verified_at: Date | null;
   spent: number;
   unresolved: number;
   mutations: number;
@@ -65,10 +63,13 @@ const operationProjection = `
     r.spent, r.unresolved, r.mutations
   FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
   CROSS JOIN LATERAL (
-    SELECT count(*)::int AS spent,
-      count(*) FILTER (WHERE charged_at IS NULL)::int AS unresolved,
-      count(*) FILTER (WHERE charged_at IS NULL AND action = 'create')::int AS mutations
-    FROM berth_bucket.request WHERE operation = o.id
+    SELECT (count(*) FILTER (WHERE a.scope IS DISTINCT FROM 'after-expiry')
+        + (SELECT count(*) FROM berth_bucket.retry WHERE operation = o.id AND scope = 'original-window'))::int AS spent,
+      count(*) FILTER (WHERE a.scope IS DISTINCT FROM 'after-expiry'
+        AND charged_at IS NULL AND resolved_at IS NULL)::int AS unresolved,
+      count(*) FILTER (WHERE a.scope IS DISTINCT FROM 'after-expiry'
+        AND charged_at IS NULL AND resolved_at IS NULL AND action = 'create')::int AS mutations
+    FROM berth_bucket.request q LEFT JOIN berth_bucket.retry a ON a.id = q.retry WHERE q.operation = o.id
   ) r
 `;
 const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
@@ -104,7 +105,6 @@ function savedPlan(row: SavedPlanRow): SavedBucketPlan {
 }
 
 const preDispatch = "('queued', 'waiting')";
-const ongoing = "('queued', 'waiting', 'creating', 'created', 'uncertain')";
 const retained =
   "('queued', 'waiting', 'creating', 'created', 'uncertain', 'succeeded')";
 const maxEvidenceChecks = 30;
@@ -148,15 +148,16 @@ function history(row: OperationRow): HistoryDetail {
 
 /** Use dated exact bucket evidence and the existing Inventory identity. */
 function instance(row: OperationRow): InventoryInstance {
+  const verifiedAt = row.retry_verified_at ?? row.verified_at;
   const identity = {
     instance: row.instance,
     operation: row.id,
     displayName: row.name,
     region: row.region,
     namespace: row.namespace,
-    observedAt: (row.verified_at ?? row.changed_at).toISOString(),
+    observedAt: (verifiedAt ?? row.changed_at).toISOString(),
   };
-  return row.verified_at === null
+  return verifiedAt === null
     ? {
         ...identity,
         presence: "uncertain",
@@ -166,7 +167,7 @@ function instance(row: OperationRow): InventoryInstance {
     : {
         ...identity,
         presence: "verified-present",
-        lastVerifiedAt: row.verified_at.toISOString(),
+        lastVerifiedAt: verifiedAt.toISOString(),
         uncertainty: null,
       };
 }
@@ -177,35 +178,64 @@ async function activity(
   tenancy: string,
   now: number,
   exclude: string | null = null,
+  retainOwnCleanup = false,
 ): Promise<RequestActivity> {
   const { periodStart } = usagePeriod(now);
-  const { rows: reserves } = await sql.query<{ id: string; state: string }>(
-    `SELECT id, state FROM berth_bucket.operation WHERE tenancy = $1
-      AND removed_at IS NULL AND state IN ${retained} AND id IS DISTINCT FROM $2::uuid LIMIT 100001`,
-    [tenancy, exclude],
+  const { rows: activeReserves } = await sql.query<{
+    id: string;
+    requests: number;
+  }>(
+    `WITH live AS (
+      SELECT o.id, o.state, o.retry_verified_at, p.execution_expires_at FROM berth_bucket.operation o
+      JOIN berth_bucket.plan p ON p.id = o.plan
+      WHERE o.tenancy = $1 AND o.removed_at IS NULL AND o.retry_closed_at IS NULL AND o.state IN ${retained}
+    )
+    SELECT id::text || '-cleanup' AS id, $5::int AS requests FROM live
+      WHERE $4::boolean OR id IS DISTINCT FROM $2::uuid
+    UNION ALL
+    SELECT id::text, $6::int FROM live WHERE id IS DISTINCT FROM $2::uuid
+      AND state <> 'succeeded' AND retry_verified_at IS NULL AND execution_expires_at > $3
+    UNION ALL
+    SELECT a.id::text, $7::int FROM berth_bucket.retry a JOIN live o ON o.id = a.operation
+      WHERE o.id IS DISTINCT FROM $2::uuid AND o.retry_verified_at IS NULL AND a.approved_at IS NOT NULL
+      AND a.phase IN ('queued','creating','created')
+      AND (CASE WHEN a.phase = 'queued' THEN a.creation_cutoff ELSE a.expires_at END) > $3
+    LIMIT 100001`,
+    [
+      tenancy,
+      exclude,
+      new Date(now),
+      retainOwnCleanup,
+      cleanupLimit,
+      normalLimit,
+      bucketRetryWriteLimit,
+    ],
   );
   const { rows } = await sql.query<{
     id: string;
-    operation: string;
+    reserve: string | null;
     charged_at: Date | null;
     dispatched_at: Date;
   }>(
-    `SELECT r.* FROM berth_bucket.request r JOIN berth_bucket.operation o ON o.id = r.operation
-      WHERE o.tenancy = $1 AND (r.charged_at IS NULL OR r.charged_at >= $2
-        OR o.state IN ${ongoing}) LIMIT 100001`,
-    [tenancy, periodStart],
+    `SELECT * FROM (
+      SELECT r.id, CASE WHEN a.scope = 'after-expiry' THEN a.id ELSE r.operation END AS reserve,
+        r.dispatched_at, r.charged_at
+        FROM berth_bucket.request r JOIN berth_bucket.operation o ON o.id = r.operation
+        LEFT JOIN berth_bucket.retry a ON a.id = r.retry WHERE o.tenancy = $1
+      UNION ALL
+      SELECT c.id, CASE WHEN c.scope = 'original-window' THEN c.operation END, c.started_at,
+        CASE WHEN c.proof->>'kind' <> 'inconclusive' THEN c.observed_at END
+        FROM berth_bucket.retry c JOIN berth_bucket.operation o ON o.id = c.operation WHERE o.tenancy = $1
+      ) charges WHERE charged_at IS NULL OR charged_at >= $2 OR reserve::text = ANY($3::text[]) LIMIT 100001`,
+    [tenancy, periodStart, activeReserves.map(({ id }) => id)],
   );
-  const activeReserves = reserves.flatMap(({ id, state }) => [
-    { id: `${id}-cleanup`, requests: cleanupLimit },
-    ...(state === "succeeded" ? [] : [{ id, requests: normalLimit }]),
-  ]);
   return {
     periodStart,
     observedAt: new Date(now).toISOString(),
     activeReserves,
     dispatches: rows.map((row) => ({
       id: row.id,
-      reserve: row.operation,
+      ...(row.reserve ? { reserve: row.reserve } : {}),
       dispatchedAt: row.dispatched_at.toISOString(),
       chargedAt: row.charged_at?.toISOString() ?? null,
     })),
@@ -289,12 +319,44 @@ export function postgresBucketProvisioning(
     );
   }
 
+  const retry = postgresBucketRetry(scope, {
+    transaction,
+    readOnly,
+    expire,
+    /** Read the current saved plan and shared meter activity within the tenancy lock. */
+    async qualify(sql, operation, now, qualifies, afterExpiry) {
+      await sql.query("SET LOCAL statement_timeout = '2500ms'");
+      const { rows } = await sql.query<SavedPlanRow>(
+        `SELECT ${savedPlanProjection} FROM berth_bucket.plan p
+          JOIN berth_bucket.operation o ON o.plan = p.id WHERE o.id = $1`,
+        [operation],
+      );
+      const plan = rows[0];
+      if (!plan) return { kind: "changed" };
+      const current = await activity(sql, tenancy, now, operation, afterExpiry);
+      try {
+        return await untilAborted(AbortSignal.timeout(2500), () =>
+          qualifies(
+            savedPlan(plan),
+            now,
+            current,
+            afterExpiry ? bucketRetryWriteLimit : undefined,
+          ),
+        );
+      } catch {
+        return { kind: "waiting" };
+      }
+    },
+  });
+
   return {
+    retry,
     scope: { tenancy, namespace, region, compartment },
     /** Review and approve against one locked tenancy view, including unmetered request charges. */
     admission<T>(project: (view: ProvisioningAdmission) => Promise<T>) {
       return transaction(async (sql) => {
         await expire(sql);
+        await retry.expire(sql);
         const time = await sql.query<{ now: Date }>(
           "SELECT clock_timestamp() AS now",
         );
@@ -307,13 +369,13 @@ export function postgresBucketProvisioning(
           async existing(name) {
             const result = await sql.query<OperationRow>(
               operationProjection +
-                `WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.state IN ${retained}
+                `WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.retry_closed_at IS NULL AND o.state IN ${retained}
                   AND (p.namespace, p.region, p.compartment) = ($3,$4,$5)`,
               [tenancy, name, namespace, region, compartment],
             );
             const row = result.rows[0];
             return row
-              ? row.verified_at
+              ? row.verified_at || row.retry_verified_at
                 ? { instance: instance(row) }
                 : { operation: row.id }
               : null;
@@ -433,11 +495,12 @@ export function postgresBucketProvisioning(
             RETURNING o.id AS operation, o.lease`,
           [tenancy, namespace, region, compartment, leaseMs, maxEvidenceChecks],
         );
-        return result.rows[0] ?? null;
+        return result.rows[0] ?? retry.claim(sql, leaseMs);
       });
     },
     /** Commit one normal request while the claim and required provisioning evidence are current. */
     reserve(claim, qualifies) {
+      if (claim.retry) return retry.reserve(claim, qualifies);
       return transaction(async (sql) => {
         const pending = await sql.query<SavedPlanRow & { now: Date }>(
           `SELECT ${savedPlanProjection}, clock_timestamp() AS now
@@ -533,6 +596,7 @@ export function postgresBucketProvisioning(
     },
     /** Bind the dated observation to its request or preserve uncertainty under the same fence. */
     settle(claim, request, observation) {
+      if (claim.retry) return retry.settle(claim, request, observation);
       return transaction(async (sql) => {
         const id = observation?.id ?? null;
         const result = await sql.query(
@@ -586,8 +650,8 @@ export function postgresBucketProvisioning(
           `UPDATE berth_bucket.operation o SET removed_at = $6, removal = $7
             FROM berth_bucket.plan p WHERE p.id = o.plan AND o.instance = $1
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
-              AND o.provider_id = $8 AND o.name = $9 AND o.state = 'succeeded'
-              AND o.removed_at IS NULL AND $6 > o.verified_at AND $6 <= clock_timestamp()`,
+              AND o.provider_id = $8 AND o.name = $9 AND (o.state = 'succeeded' OR o.retry_verified_at IS NOT NULL)
+              AND o.removed_at IS NULL AND $6 > COALESCE(o.retry_verified_at, o.verified_at) AND $6 <= clock_timestamp()`,
           [
             target.instance,
             tenancy,
@@ -649,7 +713,8 @@ export function postgresBucketProvisioning(
           const { rows } = await sql.query<OperationRow>(
             operationProjection +
               `WHERE o.tenancy = $1 AND ($2::uuid IS NULL OR o.instance > $2)
-              AND o.removed_at IS NULL AND o.state IN ('creating', 'created', 'uncertain', 'succeeded')
+              AND o.removed_at IS NULL AND o.retry_closed_at IS NULL
+              AND o.state IN ('creating', 'created', 'uncertain', 'succeeded')
               ORDER BY o.instance LIMIT $3`,
             [tenancy, after, limit + 1],
           );

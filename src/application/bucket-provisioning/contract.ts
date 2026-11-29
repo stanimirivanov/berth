@@ -1,11 +1,14 @@
 import type { BucketApproval } from "../../../contracts/bucket-review.ts";
 import type { InventoryInstance } from "../../../contracts/inventory.ts";
+import { isBucketId } from "../../../contracts/oci-bucket-identity.ts";
 import type {
   RequestActivity,
   ReviewEvidence,
 } from "../bucket-review/contract.ts";
 import type { HistoryRead } from "../history/contract.ts";
 import type { InventoryReader } from "../inventory/contract.ts";
+import type { RetryContinuation } from "../retry/continuation.ts";
+import type { RetrySession, RetryStatus } from "../retry/contract.ts";
 
 /** The server-owned Object Storage connection scope. */
 export interface BucketScope {
@@ -57,15 +60,47 @@ export const privateStandardBucket = {
   tier: "Standard",
 } as const;
 
-/** Operations issue only these two single-send requests. */
+/** Match provider evidence against exact retained ownership and the approved configuration. */
+export function matchesBucket(
+  observation: BucketObservation,
+  target: BucketTarget,
+  expectedId: string | null,
+): boolean {
+  return (
+    isBucketId(observation?.id) &&
+    (expectedId === null || observation.id === expectedId) &&
+    sameBucketScope(observation, target) &&
+    observation.name === target.name &&
+    observation.instance === target.instance &&
+    observation.access === privateStandardBucket.access &&
+    observation.tier === privateStandardBucket.tier
+  );
+}
+
+/** Only a trusted synthetic observer can affirm that a specific committed create is terminal. */
+export type BucketCheck =
+  | { kind: "present"; observation: BucketObservation }
+  | { kind: "not-found" | "inconclusive" }
+  | { kind: "create-cannot-complete"; dispatch: string };
+
+/** Operations issue single sends and may use an independently bounded reconciliation read. */
 export interface BucketProvider {
   create(
     target: BucketTarget,
     configuration: typeof privateStandardBucket,
     signal: AbortSignal,
+    dispatch: string,
   ): Promise<BucketObservation>;
   get(target: BucketTarget, signal: AbortSignal): Promise<BucketObservation>;
+  inspect?(
+    target: BucketTarget,
+    dispatch: string,
+    signal: AbortSignal,
+  ): Promise<BucketCheck>;
 }
+
+/** A fresh linked approval covers one create and its required verification read. */
+export const bucketRetryWriteLimit = 2;
 
 /** Original review bound to a unique operation at admission. */
 export interface SavedBucketPlan {
@@ -81,7 +116,12 @@ export interface SavedBucketPlan {
 
 /** A current reading either permits a bounded commit, blocks it, or supersedes the exact plan. */
 export type CreationQualification =
-  | { kind: "qualified"; deadline: number }
+  | {
+      kind: "qualified";
+      deadline: number;
+      evidenceKey: string;
+      headroom: { storageBytes: number; monthlyRequests: number };
+    }
   | { kind: "waiting" | "changed" };
 
 /** Evaluate the currently saved evidence before committing the exact approved write. */
@@ -89,6 +129,7 @@ export type QualifyCreation = (
   plan: SavedBucketPlan,
   now: number,
   activity: RequestActivity,
+  minimumRequests?: number,
 ) => Promise<CreationQualification>;
 
 /** One atomic view of the configured tenancy plus its current reservations. */
@@ -110,6 +151,7 @@ export interface ProvisioningAdmission {
 /** Temporary authority for this invocation to advance one operation. */
 export interface BucketClaim {
   lease: string;
+  retry?: string;
   operation: string;
 }
 
@@ -149,6 +191,43 @@ export interface ProvisioningStore {
     observation: BucketObservation | null,
   ): Promise<boolean>;
   recordVerifiedRemoval(evidence: VerifiedBucketRemoval): Promise<boolean>;
+  retry: BucketRetryLedger;
   history: HistoryRead;
   inventory: InventoryReader;
+}
+
+/** Outcome from the read boundary. Only admissible evidence may change presence or authorize replay. */
+export type BucketRetryProof =
+  | BucketCheck
+  | { kind: "ownership-conflict" }
+  | { kind: "source-mismatch" };
+
+/** A committed reservation used once, with elapsed time subtracted by the caller. */
+export interface BucketRetryRead {
+  id: string;
+  source: string;
+  expectedId: string | null;
+  target: BucketTarget;
+  remainingMs: number;
+}
+
+/** Durable managed Retry operations. The original trial uses its retained adapter. */
+export interface BucketRetryLedger {
+  status(operation: string): Promise<RetryStatus | null>;
+  continuation(
+    operation: string,
+    proposal: string | null,
+    session: RetrySession | undefined,
+    qualifies: QualifyCreation,
+  ): ReturnType<RetryContinuation>;
+  begin(
+    operation: string,
+    session: RetrySession,
+  ): Promise<BucketRetryRead | null>;
+  finish(
+    operation: string,
+    read: BucketRetryRead,
+    proof: BucketRetryProof,
+    qualifies: QualifyCreation,
+  ): Promise<RetryStatus | null>;
 }

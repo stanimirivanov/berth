@@ -17,6 +17,7 @@ export class RetryPanel {
   static readonly enabled = false;
   static readonly accessLabel = null;
   readonly operation = input.required<string>();
+  readonly managed = input(false);
   readonly originalExpired = input.required<boolean>();
   readonly originalCleanup = input.required<boolean>();
 }

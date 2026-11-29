@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { isBucketId } from "../../../contracts/oci-bucket-identity.ts";
 import {
   boundedJson,
   requestBodySignal,
@@ -8,31 +7,11 @@ import {
 import {
   type BucketObservation,
   type BucketProvider,
-  type BucketReservation,
+  matchesBucket,
   type ProvisioningStore,
   privateStandardBucket,
   type QualifyCreation,
 } from "./contract.ts";
-
-/** A response must identify our provisioned resource and independently verify its configuration. */
-function matches(
-  observation: BucketObservation,
-  request: BucketReservation,
-): boolean {
-  const { target, expectedId } = request;
-  return (
-    isBucketId(observation?.id) &&
-    (expectedId === null || observation.id === expectedId) &&
-    observation.tenancy === target.tenancy &&
-    observation.region === target.region &&
-    observation.compartment === target.compartment &&
-    observation.namespace === target.namespace &&
-    observation.name === target.name &&
-    observation.instance === target.instance &&
-    observation.access === privateStandardBucket.access &&
-    observation.tier === privateStandardBucket.tier
-  );
-}
 
 /** Verify one fixed gateway schedule. A deployment must attest the invocation header. */
 async function readDelivery(
@@ -81,10 +60,15 @@ export function bucketProvisioningSchedule(
   qualifies: QualifyCreation,
 ) {
   /** Release the commit lock before a stalled saved read can block owner cancellation. */
-  const checkEvidence: QualifyCreation = async (plan, now, activity) => {
+  const checkEvidence: QualifyCreation = async (
+    plan,
+    now,
+    activity,
+    minimumRequests,
+  ) => {
     try {
       return await untilAborted(AbortSignal.timeout(2_500), () =>
-        qualifies(plan, now, activity),
+        qualifies(plan, now, activity, minimumRequests),
       );
     } catch {
       return { kind: "waiting" };
@@ -131,10 +115,11 @@ export function bucketProvisioningSchedule(
                     reserved.target,
                     privateStandardBucket,
                     signal,
+                    reserved.id,
                   )
                 : provider.get(reserved.target, signal);
             });
-            if (matches(result, reserved))
+            if (matchesBucket(result, reserved.target, reserved.expectedId))
               observation = {
                 ...reserved.target,
                 ...privateStandardBucket,

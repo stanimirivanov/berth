@@ -24,6 +24,7 @@ type Notice =
   | "proposal-changed";
 const initial = {
   opened: false,
+  checked: false,
   authenticated: false,
   busy: null as "reading" | "checking" | "approving" | null,
   notice: null as Notice | null,
@@ -238,12 +239,20 @@ export const RetryStore = signalStore(
           await run("reading", (request) => read(request, operation, token));
         }
       },
-      async check(operation: string, originalExpired: boolean) {
+      async check(
+        operation: string,
+        originalExpired: boolean,
+        managed: boolean,
+      ) {
         const current = store.snapshot();
         const token = liveToken();
-        if (!token || !canCheckProvider(current, originalExpired)) {
+        if (
+          !token ||
+          !canCheckProvider(current, originalExpired, managed, store.checked())
+        ) {
           return;
         }
+        patchState(store, { checked: true });
         await run("checking", async (request) => {
           const response = await send(request, "start", operation, token);
           if (!response) {

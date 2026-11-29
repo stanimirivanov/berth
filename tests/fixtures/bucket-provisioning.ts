@@ -14,12 +14,14 @@ import type {
   ScopedBucketReviewReader,
 } from "../../src/application/bucket-provisioning/contract.ts";
 import { bucketProvisioning } from "../../src/application/bucket-provisioning/provisioning.ts";
+import { bucketRetryActions } from "../../src/application/bucket-provisioning/retry.ts";
 import { bucketProvisioningSchedule } from "../../src/application/bucket-provisioning/scheduled.ts";
-import {
-  type BucketDatabase,
-  postgresBucketProvisioning,
-} from "../../src/storage/postgres/bucket-provisioning.ts";
+import { retryApi } from "../../src/application/retry/api.ts";
+import { postgresBucketProvisioning } from "../../src/storage/postgres/bucket-provisioning.ts";
+import type { BucketDatabase } from "../../src/storage/postgres/bucket-retry.ts";
 
+/** This public fixture value only unlocks the local synthetic Retry routes. */
+export const fixtureRetryOwner = `berth-retry-owner-v1.${"bucket-fixture-owner-action".repeat(2)}`;
 const scope = fixtureBucketScope;
 const trigger = "fixture-bucket-provisioning";
 
@@ -39,6 +41,13 @@ export function bucketProviderFixture() {
       observations.set(target.name, result);
       return result;
     },
+    async inspect(target) {
+      calls.push({ action: "get", target });
+      const observation = observations.get(target.name);
+      return observation
+        ? { kind: "present", observation }
+        : { kind: "not-found" };
+    },
     async get(target) {
       calls.push({ action: "get", target });
       const result = observations.get(target.name);
@@ -49,9 +58,30 @@ export function bucketProviderFixture() {
   return { provider, calls, observations };
 }
 
+/** Retain one saved synthetic observation between collection runs. */
+export function savedBucketReviewFixtureReader() {
+  const observations = new Map<
+    string,
+    {
+      at: number;
+      evidence: Awaited<ReturnType<typeof bucketReviewFixtureReader.read>>;
+    }
+  >();
+  return {
+    async read(name: string, now: number) {
+      const saved = observations.get(name);
+      if (saved && now - saved.at < 120_000)
+        return structuredClone(saved.evidence);
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      observations.set(name, { at: now, evidence });
+      return structuredClone(evidence);
+    },
+  };
+}
+
 /** Install the local schema on the explicitly selected disposable loopback database. */
 export async function bucketProvisioningFixture(
-  evidence: ScopedBucketReviewReader = bucketReviewFixtureReader,
+  evidence: ScopedBucketReviewReader = savedBucketReviewFixtureReader(),
   provider: BucketProvider = bucketProviderFixture().provider,
   leaseMs = 20_000,
   legacyApproval?: { operation: string; name: string; expiresAt: string },
@@ -107,6 +137,9 @@ export async function bucketProvisioningFixture(
     await installer.query(
       await readFile(`${migrations}/019_bucket_waiting.sql`, "utf8"),
     );
+    await installer.query(
+      await readFile(`${migrations}/020_bucket_retry.sql`, "utf8"),
+    );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
@@ -119,10 +152,14 @@ export async function bucketProvisioningFixture(
         ON berth_bucket.plan TO berth_bucket_fixture_writer;
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;
-      GRANT INSERT (operation, lease, action) ON berth_bucket.request TO berth_bucket_fixture_writer;
-      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks)
+      GRANT INSERT (operation, lease, action, retry, dispatched_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
+      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at, retry_closed_at)
         ON berth_bucket.operation TO berth_bucket_fixture_writer;
-      GRANT UPDATE (charged_at, observation) ON berth_bucket.request TO berth_bucket_fixture_writer;
+      GRANT UPDATE (charged_at, observation, resolved_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
+      GRANT INSERT (operation, session, scope, source, started_at, deadline)
+        ON berth_bucket.retry TO berth_bucket_fixture_writer;
+      GRANT UPDATE (proof, observed_at, proposal_at, approve_by, creation_cutoff, expires_at, approved_at, phase, evidence_key, headroom)
+        ON berth_bucket.retry TO berth_bucket_fixture_writer;
       GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO berth_bucket_fixture_removal;
       COMMIT;`);
   } catch (error) {
@@ -184,12 +221,31 @@ export async function bucketProvisioningFixture(
       leaseMs,
     );
     const workflow = bucketProvisioning(applicationScope, evidence, store);
-    const api = bucketReviewFixtureApi(Date.now, {
+    const reviewApi = bucketReviewFixtureApi(Date.now, {
       ...workflow,
       cancel: store.cancel,
       history: store.history,
       inventory: store.inventory,
     });
+    const retry = retryApi(
+      fixtureRetryOwner,
+      bucketRetryActions(store.retry, provider, workflow.qualifies),
+      () => Date.now() + clockOffset,
+      (operation, proposal, session) =>
+        store.retry.continuation(
+          operation,
+          proposal,
+          session,
+          workflow.qualifies,
+        ),
+    );
+    const api = {
+      fetch(request: Request) {
+        return new URL(request.url).pathname.startsWith("/api/retry/")
+          ? retry.fetch(request)
+          : reviewApi.fetch(request);
+      },
+    };
     const schedule = bucketProvisioningSchedule(
       trigger,
       {

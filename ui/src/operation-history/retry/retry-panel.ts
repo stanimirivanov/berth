@@ -1,4 +1,4 @@
-import { DatePipe } from "@angular/common";
+import { DatePipe, DecimalPipe } from "@angular/common";
 import {
   afterRenderEffect,
   ChangeDetectionStrategy,
@@ -26,7 +26,13 @@ import { RetryStore } from "./retry-store";
 /** Owner-only Retry controls scoped to one History detail. */
 @Component({
   selector: "berth-retry-panel",
-  imports: [DatePipe, MatButtonModule, MatFormFieldModule, MatInputModule],
+  imports: [
+    DatePipe,
+    DecimalPipe,
+    MatButtonModule,
+    MatFormFieldModule,
+    MatInputModule,
+  ],
   providers: [RetryStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./retry-panel.html",
@@ -38,10 +44,16 @@ export class RetryPanel {
   static readonly accessLabel = "Retry access";
   protected readonly store = inject(RetryStore);
   readonly operation = input.required<string>();
+  readonly managed = input(false);
   readonly originalExpired = input.required<boolean>();
   readonly originalCleanup = input.required<boolean>();
   protected readonly checkAvailable = computed(() =>
-    canCheckProvider(this.store.snapshot(), this.originalExpired()),
+    canCheckProvider(
+      this.store.snapshot(),
+      this.originalExpired(),
+      this.managed(),
+      this.store.checked(),
+    ),
   );
   protected readonly blockedByCleanup = computed(() => {
     const current = this.store.snapshot();

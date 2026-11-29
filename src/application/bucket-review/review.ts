@@ -165,6 +165,7 @@ export async function reviewBucket(
   name: string,
   reader: BucketReviewReader,
   clock: () => number = Date.now,
+  minimumRequests = bucketRequestLimits.operation + bucketRequestLimits.cleanup,
 ): Promise<BucketPlanReview> {
   if (!isBucketName(name)) throw Error("Invalid bucket name");
   const evidence = await reader.read(name, clock());
@@ -249,10 +250,7 @@ export async function reviewBucket(
         ? "request-accounting-unverified"
         : "requests-unverified",
     );
-  else if (
-    requests.remaining <
-    bucketRequestLimits.operation + bucketRequestLimits.cleanup
-  )
+  else if (requests.remaining < minimumRequests)
     blockers.push("requests-insufficient");
   const validUntil =
     blockers.length === 0 &&
