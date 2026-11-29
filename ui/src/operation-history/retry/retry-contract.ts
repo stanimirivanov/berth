@@ -1,4 +1,8 @@
-import { validTimestamp } from "../../observation-time";
+import {
+  validApprovalChronology,
+  validProposalChronology,
+  validRetryTimestamp,
+} from "../../../../contracts/retry-timing.js";
 import { isOperationId } from "../../operation-id";
 
 /** Owner guidance for authorizing or recovering a linked continuation. */
@@ -195,8 +199,8 @@ export function retryStatus(
     (stage === "completed" || stage === "continuing-provisioning")
   ) {
     if (
-      !validTimestamp(value.expiresAt) ||
-      !validTimestamp(value.creationCutoff)
+      !validRetryTimestamp(value.expiresAt) ||
+      !validRetryTimestamp(value.creationCutoff)
     ) {
       throw Error();
     }
@@ -225,9 +229,10 @@ export function retryStatus(
       value.scope !== "after-expiry" ||
       typeof id !== "string" ||
       !isOperationId(id) ||
-      !validTimestamp(approvedAt) ||
-      !validTimestamp(startsAt) ||
-      !validTimestamp(expiresAt)
+      !validRetryTimestamp(approvedAt) ||
+      !validRetryTimestamp(startsAt) ||
+      !validRetryTimestamp(expiresAt) ||
+      !validApprovalChronology({ startsAt, expiresAt, approvedAt })
     ) {
       throw Error();
     }
@@ -303,17 +308,20 @@ function decodeProposal(
     !Array.isArray(steps) ||
     steps.length !== expected.length ||
     expected.some((step, index) => steps[index] !== step) ||
-    !validTimestamp(observedAt) ||
-    !validTimestamp(iamCheckedAt) ||
-    !validTimestamp(allowanceCheckedAt) ||
+    !validRetryTimestamp(observedAt) ||
+    !validRetryTimestamp(iamCheckedAt) ||
+    !validRetryTimestamp(allowanceCheckedAt) ||
     !matches(reference, /^[A-Za-z0-9_-]{1,80}$/) ||
-    !validTimestamp(startsAt) ||
-    !validTimestamp(creationCutoff) ||
-    !validTimestamp(expiresAt) ||
-    !validTimestamp(approveBy) ||
-    Date.parse(startsAt) >= Date.parse(creationCutoff) ||
-    Date.parse(creationCutoff) >= Date.parse(expiresAt) ||
-    Date.parse(approveBy) > Date.parse(creationCutoff) ||
+    !validRetryTimestamp(startsAt) ||
+    !validRetryTimestamp(creationCutoff) ||
+    !validRetryTimestamp(expiresAt) ||
+    !validRetryTimestamp(approveBy) ||
+    !validProposalChronology({
+      startsAt,
+      creationCutoff,
+      expiresAt,
+      approveBy,
+    }) ||
     limits.normal !== 160 ||
     limits.cleanup !== 40 ||
     limits.monitoring !== 20 ||

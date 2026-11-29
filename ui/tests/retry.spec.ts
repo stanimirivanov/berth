@@ -140,6 +140,10 @@ test("saved operation signs in separately, checks once and recovers a lost appro
   expect(document?.headers()["content-security-policy"]).toContain(
     "connect-src 'self'",
   );
+  await expect(page.getByRole("banner")).toContainText("Owner Retry available");
+  await expect(page.getByRole("contentinfo")).toContainText(
+    "Authorized owners can check the provider and approve Retry proposals from Operation history.",
+  );
   await openDetail(page);
   await expect(page.getByLabel("Retry owner credential")).toBeFocused();
   await signIn(page);
@@ -317,6 +321,112 @@ test("Retry shows original authority and owner guidance for blocked states witho
     page.getByRole("heading", { name: "Needs attention" }),
   ).toHaveCount(0);
 });
+
+for (const [precision, expiresAt] of [
+  ["millisecond", "2028-03-01T00:00:01.000Z"],
+  ["microsecond", "2028-03-01T00:00:01.000001Z"],
+] as const) {
+  test(`a stopped original-window check becomes eligible at the ${precision} expiry of the selected operation`, async ({
+    page,
+  }) => {
+    const before = Date.parse("2028-03-01T00:00:00Z");
+    const deadline = Date.parse("2028-03-01T00:00:01Z");
+    const record = {
+      ...item(first),
+      startedAt: "2028-02-29T20:00:01Z",
+      expiresAt,
+      phase: "bucket",
+      cleanupRequested: false,
+    };
+    const stopped = {
+      operation: first,
+      stage: "needs-attention",
+      reason: "provider-check-inconclusive",
+      scope: "original-window",
+      startedAt: record.startedAt,
+      observedAt: record.startedAt,
+      result: null,
+      checks: { used: 2, limit: 2 },
+      ownerProcedure:
+        "https://github.com/stanimirivanov/berth/blob/main/docs/trial/owner-recovery.md#4-stop-conditions-and-leftovers",
+    };
+    const historyReads: string[] = [];
+    const retryRequests: string[] = [];
+    await page.clock.install({ time: before - 60_000 });
+    await page.route("**/api/history**", (route) => {
+      expect(route.request().method()).toBe("GET");
+      const path = new URL(route.request().url()).pathname;
+      historyReads.push(path);
+      return route.fulfill({
+        json: path.endsWith(first) ? record : { items: [record], next: null },
+      });
+    });
+    await page.route("**/api/retry/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      retryRequests.push(`${route.request().method()} ${path}`);
+      if (path === "/api/retry/session") {
+        return sessionResponse(route);
+      }
+      return route.fulfill({
+        json: path.endsWith("/continuation")
+          ? {
+              ...stopped,
+              reason: "reconciliation-stopped",
+              ownerProcedure: procedure,
+            }
+          : stopped,
+      });
+    });
+
+    await page.goto(`/operations/${first}`);
+    await openDetail(page);
+    await signIn(page);
+    await expect(
+      page.getByText("The bounded provider check was inconclusive."),
+    ).toBeVisible();
+    const check = page.getByRole("button", { name: "Check provider" });
+    const status = page.getByRole("button", { name: "Check retry status" });
+    await expect(status).toBeVisible();
+    const originalReads = ["/api/history", `/api/history/${first}`];
+    const statusReads = [`GET ${root}/continuation`, `GET ${root}`];
+    const signInRequests = ["POST /api/retry/session", ...statusReads];
+    expect(historyReads.toSorted()).toEqual(originalReads);
+    expect(retryRequests).toEqual(signInRequests);
+
+    await page.clock.pauseAt(deadline - 1);
+    await expect(check).toHaveCount(0);
+    // Fixed wall time lets the expiry callback and Angular render at the same tested instant.
+    await page.clock.setFixedTime(deadline);
+    await page.clock.runFor(20);
+    if (precision === "millisecond") {
+      await expect(check).toBeVisible();
+    } else {
+      await expect(check).toHaveCount(0);
+    }
+    await page.clock.setFixedTime(deadline + 1);
+    await page.clock.runFor(20);
+    await expect(check).toBeVisible();
+    expect(historyReads.toSorted()).toEqual(originalReads);
+    expect(retryRequests).toEqual(signInRequests);
+
+    await page.clock.resume();
+    await status.click();
+    await expect
+      .poll(() => retryRequests)
+      .toEqual([...signInRequests, ...statusReads]);
+    await expect(status).toBeVisible();
+    await expect(check).toBeVisible();
+    await page.getByRole("button", { name: "Refresh detail" }).click();
+    await expect
+      .poll(() => historyReads.toSorted())
+      .toEqual([...originalReads, `/api/history/${first}`]);
+    await expect(
+      page.getByRole("region", { name: "Selected operation" }),
+    ).toHaveAttribute("aria-busy", "false");
+    await expect(check).toBeVisible();
+    expect(retryRequests).toEqual([...signInRequests, ...statusReads]);
+  });
+}
 
 test("a stale approval refreshes by read and Retry denial discards the proposal and session", async ({
   page,

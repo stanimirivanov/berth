@@ -110,9 +110,13 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/retry/contract.ts",
   ],
   "src/application/retry/continuation.ts": [
+    "contracts/retry-timing.ts",
     "src/application/retry/contract.ts",
   ],
-  "src/application/retry/contract.ts": ["src/application/retry/observation.ts"],
+  "src/application/retry/contract.ts": [
+    "contracts/retry-timing.ts",
+    "src/application/retry/observation.ts",
+  ],
   "src/providers/oci/retry-observation.ts": [
     "src/application/retry/observation.ts",
   ],
@@ -182,6 +186,7 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
   "contracts/history-fields.ts": [],
   "contracts/inventory.ts": ["contracts/history-fields.js"],
   "contracts/oci-storage.ts": [],
+  "contracts/retry-timing.ts": ["contracts/history-fields.js"],
 });
 const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/history-fields.ts": "contracts/history-fields.js",
@@ -189,7 +194,7 @@ const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:history-fields|inventory|oci-storage)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:history-fields|inventory|oci-storage|retry-timing)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;
