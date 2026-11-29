@@ -96,15 +96,10 @@ export function bucketProvisioning(
     );
   }
 
-  /** Only current saved evidence can grant a dispatch within the unchanged plan. */
+  /** Only current saved evidence can grant a dispatch. Scheduled delivery handles read and validation failures. */
   const qualifies: QualifyCreation = async (plan, now, activity) => {
     if (!sameBucketScope(plan.scope, scope)) return { kind: "changed" };
-    let current: ScopedBucketReviewEvidence;
-    try {
-      current = await evidenceReader.read(plan.name, now);
-    } catch {
-      return { kind: "waiting" };
-    }
+    const current = await evidenceReader.read(plan.name, now);
     if (!matchesEvidence(plan.name, current)) return { kind: "changed" };
     const review = await evaluate(plan.name, current, activity, now);
     if (review.kind !== "plan") return { kind: "changed" };

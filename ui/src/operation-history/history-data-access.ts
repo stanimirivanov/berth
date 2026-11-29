@@ -1,7 +1,9 @@
+import { decodeBucketCancellation } from "../../contracts/bucket-review";
 import { bucketProvisioningStates } from "../../contracts/history-fields";
 import { validTimestamp } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import type { createOwnerSession } from "../owner-access/owner-session";
+import type { HistoryActions } from "./history-actions";
 import type { HistoryPage, HistoryReader, Operation } from "./history-reader";
 
 /** Deny malformed responses before render; Angular still escapes all text. */
@@ -115,6 +117,17 @@ export function createHistoryReader(
         },
         isCurrent,
       );
+    },
+  };
+}
+
+/** Decode cancellation acknowledgements on the owner session's fixed action path. */
+export function createHistoryActions(
+  owner: Pick<ReturnType<typeof createOwnerSession>, "cancelBucket">,
+): HistoryActions {
+  return {
+    cancelProvisioning(operation, isCurrent) {
+      return owner.cancelBucket(operation, decodeBucketCancellation, isCurrent);
     },
   };
 }

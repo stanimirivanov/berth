@@ -147,11 +147,20 @@ export class OperationHistory {
     const result = this.store.detail();
     return result?.record.operation === this.operation() ? result : null;
   });
+  protected readonly confirmedCancellation = computed(() => {
+    const operation = this.operation();
+    return (
+      operation !== null && this.store.confirmedCancellations().has(operation)
+    );
+  });
   protected readonly detailLoadingMessage = "Loading operation details…";
   private readonly detailLoadingReadyFor = signal<string | null>(null);
   protected readonly detailStatus = computed(() => {
     if (!this.showDetail() || !this.owner.canRead()) {
       return "";
+    }
+    if (this.confirmedCancellation()) {
+      return `${this.provisioningLabels.cancelled}.`;
     }
     if (this.detailLoading()) {
       return this.detailLoadingReadyFor() === this.operation()
@@ -190,20 +199,15 @@ export class OperationHistory {
     expired: "Provisioning approval expired",
     changed: "The approved bucket plan changed",
   };
-  protected readonly provisioningState = computed(() => {
-    const record = this.detail()?.record;
-    const state = record?.provisioning?.state;
-    if (
-      record &&
-      (state === "queued" || state === "waiting") &&
-      Date.parse(record.expiresAt) <= this.now()
-    ) {
-      return "expired";
+  protected readonly selectedProvisioningState = computed(() => {
+    if (this.confirmedCancellation()) {
+      return "cancelled";
     }
-    return state;
+    const record = this.detail()?.record;
+    return record ? this.provisioningState(record) : undefined;
   });
   protected readonly showCancellation = computed(() => {
-    const state = this.provisioningState();
+    const state = this.selectedProvisioningState();
     return (
       this.owner.canCancelBucket() &&
       (state === "queued" || state === "waiting")
@@ -306,6 +310,29 @@ export class OperationHistory {
       }, 100);
       onCleanup(() => clearTimeout(timer));
     });
+  }
+
+  /** Derive the current status from owner confirmation, authority expiry and the recorded state. */
+  private provisioningState(
+    record: Operation,
+  ): BucketProvisioningState | undefined {
+    if (this.store.confirmedCancellations().has(record.operation)) {
+      return "cancelled";
+    }
+    const state = record.provisioning?.state;
+    if (
+      (state === "queued" || state === "waiting") &&
+      Date.parse(record.expiresAt) <= this.now()
+    ) {
+      return "expired";
+    }
+    return state;
+  }
+
+  /** Use the same provisioning status as the selected detail. */
+  protected inboxStatus(record: Operation): string {
+    const state = this.provisioningState(record);
+    return state ? this.provisioningLabels[state] : record.outcome;
   }
 
   /** Restore focus after route and pane state agree, including a regrouped row. */

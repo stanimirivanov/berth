@@ -80,6 +80,17 @@ export function bucketProvisioningSchedule(
   provider: BucketProvider,
   qualifies: QualifyCreation,
 ) {
+  /** Release the commit lock before a stalled saved read can block owner cancellation. */
+  const checkEvidence: QualifyCreation = async (plan, now, activity) => {
+    try {
+      return await untilAborted(AbortSignal.timeout(2_500), () =>
+        qualifies(plan, now, activity),
+      );
+    } catch {
+      return { kind: "waiting" };
+    }
+  };
+
   return {
     /** Admit a gateway-attested schedule and return only its bounded progress classification. */
     async fetch(request: Request): Promise<Response> {
@@ -103,7 +114,7 @@ export function bucketProvisioningSchedule(
         const claim = await store.claim(delivery);
         if (claim === null) return Response.json({ phase: "idle" });
         const started = performance.now();
-        const reserved = await store.reserve(claim, qualifies);
+        const reserved = await store.reserve(claim, checkEvidence);
         if (reserved === null) return Response.json({ phase: "idle" });
         const remaining = Math.floor(
           reserved.remainingMs - (performance.now() - started),

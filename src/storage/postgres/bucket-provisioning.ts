@@ -270,6 +270,25 @@ export function postgresBucketProvisioning(
     );
   }
 
+  /** Stop or defer this exact undispatched claim after rechecking the execution deadline under the lock. */
+  async function deferCreation(
+    sql: BucketDatabase,
+    claim: BucketClaim,
+    state: "waiting" | "changed",
+  ): Promise<void> {
+    await sql.query(
+      `WITH checked AS (SELECT clock_timestamp() AS now)
+        UPDATE berth_bucket.operation o SET
+          state = CASE WHEN p.execution_expires_at <= checked.now THEN 'expired' ELSE $3 END,
+          changed_at = checked.now, lease = NULL, lease_until = NULL,
+          next_check_at = CASE WHEN $3 = 'waiting' AND p.execution_expires_at > checked.now
+            THEN LEAST(p.execution_expires_at, checked.now + $4::integer * interval '1 millisecond') END
+        FROM berth_bucket.plan p, checked
+        WHERE p.id = o.plan AND o.id = $1 AND o.lease = $2 AND o.state IN ${preDispatch}`,
+      [claim.operation, claim.lease, state, evidenceIntervalMs],
+    );
+  }
+
   return {
     scope: { tenancy, namespace, region, compartment },
     /** Review and approve against one locked tenancy view, including unmetered request charges. */
@@ -400,15 +419,6 @@ export function postgresBucketProvisioning(
           [tenancy, delivery],
         );
         if (!receipt.rowCount) return null;
-        await sql.query(
-          `UPDATE berth_bucket.operation o SET
-              state = 'changed', changed_at = clock_timestamp(),
-              lease = NULL, lease_until = NULL, next_check_at = NULL
-            FROM berth_bucket.plan p WHERE p.id = o.plan
-              AND p.tenancy = $1 AND (p.namespace, p.region, p.compartment) <> ($2,$3,$4)
-              AND o.state IN ${preDispatch}`,
-          [tenancy, namespace, region, compartment],
-        );
         const result = await sql.query<BucketClaim>(
           `UPDATE berth_bucket.operation o SET lease = gen_random_uuid(),
               lease_until = LEAST(p.execution_expires_at, clock_timestamp() + $5::integer * interval '1 millisecond'),
@@ -452,22 +462,6 @@ export function postgresBucketProvisioning(
               await activity(sql, tenancy, plan.now.getTime(), claim.operation),
             )
           : null;
-        if (qualification && qualification.kind !== "qualified") {
-          await sql.query(
-            `UPDATE berth_bucket.operation SET state = $3, changed_at = clock_timestamp(),
-                lease = NULL, lease_until = NULL,
-                next_check_at = CASE WHEN $3 = 'waiting'
-                  THEN clock_timestamp() + $4::integer * interval '1 millisecond' END
-              WHERE id = $1 AND lease = $2 AND state IN ${preDispatch} AND lease_until > clock_timestamp()`,
-            [
-              claim.operation,
-              claim.lease,
-              qualification.kind,
-              evidenceIntervalMs,
-            ],
-          );
-          return null;
-        }
         // The scheduler subtracts monotonic elapsed time from before the reservation transaction.
         const result = await sql.query<{
           id: string;
@@ -506,10 +500,19 @@ export function postgresBucketProvisioning(
             namespace,
             region,
             compartment,
-            qualification ? new Date(qualification.deadline) : null,
+            qualification?.kind === "qualified"
+              ? new Date(qualification.deadline)
+              : null,
           ],
         );
         const row = result.rows[0];
+        if (!row && qualification) {
+          await deferCreation(
+            sql,
+            claim,
+            qualification.kind === "changed" ? "changed" : "waiting",
+          );
+        }
         return row
           ? {
               id: row.id,

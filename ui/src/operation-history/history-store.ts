@@ -1,7 +1,7 @@
 import { DestroyRef, inject } from "@angular/core";
 import { patchState, signalStore, withMethods, withState } from "@ngrx/signals";
-import { decodeBucketCancellation } from "../../contracts/bucket-review";
 import { OWNER_SESSION } from "../owner-access/owner-session";
+import { HISTORY_ACTIONS } from "./history-actions";
 import {
   HISTORY_READER,
   type HistoryPage,
@@ -30,7 +30,8 @@ interface State {
   detailLoading: boolean;
   listFailure: { before: string | null } | null;
   detailFailure: "missing" | "unavailable" | null;
-  cancellation: "pending" | "cancelled" | "rejected" | "unavailable" | null;
+  cancellation: "pending" | "rejected" | "unavailable" | null;
+  confirmedCancellations: ReadonlySet<string>;
 }
 
 /** The request identity and target shared by the queue and reply checks. */
@@ -48,6 +49,7 @@ const initial: State = {
   listFailure: null,
   detailFailure: null,
   cancellation: null,
+  confirmedCancellations: new Set(),
 };
 
 /** Own history snapshots and serialize reads for the single-reader service. */
@@ -56,6 +58,7 @@ export const HistoryStore = signalStore(
   withMethods((store) => {
     const owner = inject(OWNER_SESSION);
     const reader = inject(HISTORY_READER);
+    const actions = inject(HISTORY_ACTIONS);
     let active = false;
     let cancellationRequest: symbol | null = null;
     let inboxPage: ListResult | null = null;
@@ -271,6 +274,7 @@ export const HistoryStore = signalStore(
           (record.provisioning?.state !== "queued" &&
             record.provisioning?.state !== "waiting") ||
           Date.parse(record.expiresAt) <= Date.now() ||
+          store.confirmedCancellations().has(operation) ||
           cancellationRequest !== null
         ) {
           return;
@@ -279,19 +283,25 @@ export const HistoryStore = signalStore(
         cancellationRequest = request;
         patchState(store, { cancellation: "pending" });
         const current = () => cancellationRequest === request;
-        const result = await owner.cancelBucket(
-          operation,
-          decodeBucketCancellation,
-          current,
-        );
+        const result = await actions.cancelProvisioning(operation, current);
         if (!current()) {
           return;
         }
         cancellationRequest = null;
-        patchState(store, {
-          cancellation:
-            result.kind === "success" ? result.value.kind : "unavailable",
-        });
+        if (result.kind === "success" && result.value.kind === "cancelled") {
+          patchState(store, {
+            cancellation: null,
+            confirmedCancellations: new Set([
+              ...store.confirmedCancellations(),
+              operation,
+            ]),
+          });
+        } else {
+          patchState(store, {
+            cancellation:
+              result.kind === "success" ? "rejected" : "unavailable",
+          });
+        }
         enqueue({ pane: "detail", operation });
         if (store.list()) {
           enqueue({ pane: "list", before: store.list()?.before ?? null });

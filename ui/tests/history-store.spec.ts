@@ -1,6 +1,7 @@
 import "@angular/compiler";
 import { Injector } from "@angular/core";
 import { expect, test } from "@playwright/test";
+import { HISTORY_ACTIONS } from "../src/operation-history/history-actions";
 import {
   HISTORY_READER,
   type HistoryReader,
@@ -21,6 +22,10 @@ function historyStore(reader: HistoryReader) {
       HistoryStore,
       { provide: OWNER_SESSION, useValue: owner },
       { provide: HISTORY_READER, useValue: reader },
+      {
+        provide: HISTORY_ACTIONS,
+        useValue: { cancelProvisioning: async () => ({ kind: "unavailable" }) },
+      },
     ],
   });
   return { injector, owner, store: injector.get(HistoryStore) };

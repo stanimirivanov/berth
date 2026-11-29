@@ -48,7 +48,7 @@ test("the owner reviews fixed settings, effective free allowances and separate r
   page,
 }) => {
   const panel = await connect(page);
-  expect(await panel.getByRole("textbox").count()).toBe(1);
+  await expect(panel.getByRole("textbox")).toHaveCount(1);
   await review(page, fixtureNames.accepted);
   const result = panel.getByRole("region", { name: "Bucket plan review" });
   await expect(result).toContainText(fixtureNames.accepted);
