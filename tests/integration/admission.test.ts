@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Client } from "pg";
@@ -1867,7 +1867,7 @@ test("bounded allowance exception accepts only listed unknowns and rejects known
   );
 });
 
-test("issue76 singleton binds exact owner preparation while malformed evidence leaves protected cleanup and historical qualification intact", async () => {
+test("issue76 singleton binds exact owner preparation while malformed evidence leaves protected cleanup and historical qualification intact", async (t) => {
   await reviewedAdmission(async (owner, db, prior, original) => {
     await owner.query(
       "UPDATE berth_ledger.trials SET outcome='failed' WHERE operation=$1",
@@ -1891,7 +1891,14 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
     );
     const operation = randomUUID(),
       startedAt = Date.now() - 1000;
-    const binding = { ...original, neonLimit: 64 };
+    const key = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const fingerprint = createHash("md5")
+      .update(key.publicKey.export({ type: "spki", format: "der" }))
+      .digest("hex")
+      .match(/../g)
+      ?.join(":");
+    assert.ok(fingerprint);
+    const binding = { ...original, fingerprint, neonLimit: 64 };
     const evidence = boundedAllowanceFixture(
       operation,
       startedAt,
@@ -1906,6 +1913,114 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
     await assert.rejects(
       db.query("SELECT berth_executor.prepare($1,$2,$3,$4)", args),
     );
+    const { preflight } = await import("../../src/trial/preflight.ts");
+    const configuration = {
+      compartment: String(original.compartment),
+      namespace: String(original.namespace),
+      region: String(original.region),
+      monitoringLimit: 20,
+      neonLimit: 64,
+    };
+    const prepared = { operation, startedAt, expiresAt: startedAt + 14400000 };
+    const cases: Array<[string, boolean, Record<string, object>]> = [
+      ["retained units and unavailable observations", true, {}],
+      [
+        "alternate supported units with explicit zero and unknown remaining",
+        true,
+        {
+          ociObjectRequests: { observed: 0, unit: "requests" },
+          ociOutboundTransfer: { observed: 0, unit: "GB" },
+          ociMonitoringIngestion: {
+            observed: 0,
+            unit: "datapoints",
+            coverage: "partial",
+          },
+          ociMonitoringRetrieval: { observed: 0, unit: "datapoints" },
+        },
+      ],
+      [
+        "transfer bytes and million ingestion datapoints",
+        true,
+        {
+          ociOutboundTransfer: { unit: "bytes" },
+          ociMonitoringIngestion: {
+            observed: 0.1,
+            unit: "Million Datapoints",
+            coverage: "partial",
+          },
+        },
+      ],
+      [
+        "single-element unit array",
+        false,
+        { ociObjectRequests: { unit: ["10K Requests"] } },
+      ],
+      [
+        "inherited toString key",
+        false,
+        { ociObjectRequests: { unit: "toString" } },
+      ],
+      [
+        "inherited proto key",
+        false,
+        { ociObjectRequests: { unit: "__proto__" } },
+      ],
+      [
+        "unit belonging to another meter",
+        false,
+        { ociObjectRequests: { unit: "bytes" } },
+      ],
+      [
+        "explicit zero remaining",
+        false,
+        { ociObjectRequests: { remaining: 0 } },
+      ],
+      [
+        "unrecognized Unknown sentinel",
+        false,
+        { ociObjectRequests: { remaining: "Unknown" } },
+      ],
+    ];
+    for (const [name, observed, valid] of [
+      ["below the rounding boundary", 4.9799999999999995, true],
+      ["on the rounding boundary", 4.98, true],
+      ["above the rounding boundary", 4.980000000000001, false],
+    ] as const) {
+      cases.push([
+        name,
+        valid,
+        {
+          ociObjectRequests: {
+            observed,
+            remaining: 200,
+            coverage: "complete",
+            normalizationRef: "reviewed-request-conversion",
+          },
+        },
+      ]);
+    }
+    for (const [name, valid, patches] of cases)
+      await t.test(name, async () => {
+        const candidate = structuredClone(evidence);
+        for (const [meter, patch] of Object.entries(patches))
+          Object.assign(candidate.allowanceException.meters[meter], patch);
+        // Roll back even valid preparations so each case has an unused singleton.
+        await owner.query("BEGIN");
+        try {
+          const prepare = owner.query(
+            "SELECT berth_executor.prepare($1,$2,$3,$4)",
+            [...args.slice(0, 3), JSON.stringify(candidate)],
+          );
+          if (valid) await prepare;
+          else await assert.rejects(prepare, /Reviewed Free policy required/);
+        } finally {
+          await owner.query("ROLLBACK");
+        }
+        assert.deepEqual(
+          preflight(configuration, candidate, Date.now(), prepared),
+          valid ? [] : ["bounded-allowance-invalid"],
+        );
+      });
     for (const key of Object.keys(evidence.allowanceException.meters)) {
       for (const patch of [
         { remaining: 0 },
@@ -1959,7 +2074,42 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
           JSON.stringify(invalid),
         ]),
       );
-    await owner.query("SELECT berth_executor.prepare($1,$2,$3,$4)", args);
+    const exception = evidence.allowanceException;
+    Object.assign(exception.meters.neonSharedTransfer, {
+      normalizationRef: "offline-reviewed-transfer",
+    });
+    Object.assign(exception.meters.ociObjectRequests, {
+      remaining: 49900,
+      coverage: "complete",
+      normalizationRef: "offline-reviewed-requests",
+    });
+    const expectedFeasibility = {
+      mode: "free-plan-unknown-v1",
+      verdict: "partial",
+      policyVersion: "free-plan-v1",
+      functionsUsage: "unknown",
+      functionsAllowance: "unknown",
+      unknownAllowanceAccepted: true,
+      manualRecoveryReady: true,
+      hardSpendingCap: false,
+      scenario: "64x60-plus36x60-v1",
+      scenarioCapacitySeconds: 6000,
+      scenarioInvocations: 100,
+      shutdownBy: prepared.expiresAt + 900000,
+      allowanceException: structuredClone(exception),
+    };
+    const unused = { details: "offline-unused-artifact" };
+    Object.assign(exception, { unused });
+    Object.assign(exception.ociFree, { unused });
+    Object.assign(exception.meters.ociObjectRequests, { unused });
+    Object.assign(exception.meters.ociMonitoringIngestion, {
+      normalizationRef: unused,
+    });
+    const retainedEvidence = JSON.stringify(evidence);
+    await owner.query("SELECT berth_executor.prepare($1,$2,$3,$4)", [
+      ...args.slice(0, 3),
+      retainedEvidence,
+    ]);
     await owner.query(
       "UPDATE berth_executor.admission SET verified_at=clock_timestamp() WHERE operation=$1",
       [operation],
@@ -1968,17 +2118,11 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
       "../../src/trial/live-admission.ts"
     );
     const env = {
-      compartment: String(original.compartment),
-      namespace: String(original.namespace),
-      region: String(original.region),
+      ...configuration,
+      ...prepared,
       tenancy: String(original.tenancy),
       user: String(original.user),
-      fingerprint: String(original.fingerprint),
-      monitoringLimit: 20,
-      neonLimit: 64,
-      operation,
-      startedAt,
-      expiresAt: startedAt + 14400000,
+      fingerprint,
       token: "a".repeat(40),
       previewKey: "b".repeat(40),
       connection: "unused",
@@ -2002,6 +2146,9 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
     const preview = await call("preview", {});
     assert.equal(preview.status, 200);
     const proposal = await preview.json();
+    await t.test("preview exposes only approved allowance evidence", () => {
+      assert.deepEqual(proposal.feasibility, expectedFeasibility);
+    });
     for (const invalid of [
       null,
       [],
@@ -2035,11 +2182,18 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
     }
     await owner.query(
       "UPDATE berth_executor.admission SET evidence=$2 WHERE operation=$1",
-      [operation, args[3]],
+      [operation, retainedEvidence],
     );
-    assert.equal(
-      (await call("submit", { preview: proposal.preview })).status,
-      202,
+    const accepted = await call("submit", { preview: proposal.preview });
+    assert.equal(accepted.status, 202);
+    await t.test(
+      "submit exposes only approved allowance evidence",
+      async () => {
+        assert.deepEqual(
+          (await accepted.json()).feasibility,
+          expectedFeasibility,
+        );
+      },
     );
     assert.equal(
       (await call("submit", { preview: proposal.preview })).status,
@@ -2083,6 +2237,63 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
         .rows[0].value.feasibility.verdict,
       "partial",
     );
+    const { executeLive } = await import("../../src/trial/live-runtime.ts");
+    const { makeLiveHandler } = await import("../../src/trial/live-hosted.ts");
+    const localPort = {
+      fetch: async () => {
+        throw Error("Evidence reads must not contact a provider");
+      },
+      database: () => ({
+        connect: async () => {},
+        end: async () => {},
+        query: (sql: string, values?: readonly unknown[]) =>
+          db.query(sql, values ? [...values] : []),
+      }),
+    };
+    const fixtureUrl =
+      "postgresql://berth_runtime:fixture@ep-fixture.neon.tech/neondb";
+    const live = makeLiveHandler(
+      {
+        DATABASE_URL: fixtureUrl,
+        DATABASE_URL_UNPOOLED: fixtureUrl,
+        BERTH_EXECUTOR_MODE: "live",
+        BERTH_PREVIEW_KEY: env.previewKey,
+        BERTH_MONITORING_LIMIT: String(env.monitoringLimit),
+        BERTH_NEON_LIMIT: String(env.neonLimit),
+        BERTH_EXECUTOR_OPERATION: operation,
+        BERTH_EXECUTOR_STARTED_AT: String(env.startedAt),
+        BERTH_EXECUTOR_EXPIRES_AT: String(env.expiresAt),
+        BERTH_TRIAL_TOKEN: env.token,
+        OCI_TENANCY_OCID: env.tenancy,
+        OCI_USER_OCID: env.user,
+        OCI_COMPARTMENT_OCID: env.compartment,
+        OCI_FINGERPRINT: fingerprint,
+        OCI_PRIVATE_KEY: key.privateKey
+          .export({ type: "pkcs8", format: "pem" })
+          .toString(),
+        OCI_REGION: env.region,
+        OCI_NAMESPACE: env.namespace,
+      },
+      (environment, action, delivery) =>
+        executeLive(environment, action, delivery, localPort),
+    );
+    for (const route of ["evidence", "usage"])
+      await t.test(
+        `live ${route} exposes only approved allowance evidence`,
+        async () => {
+          const response = await live.fetch(
+            new Request(`https://fixture/${route}`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${env.token}` },
+            }),
+          );
+          assert.equal(response.status, 200);
+          assert.deepEqual(
+            (await response.json()).feasibility,
+            expectedFeasibility,
+          );
+        },
+      );
     assert.deepEqual(
       (
         await owner.query(

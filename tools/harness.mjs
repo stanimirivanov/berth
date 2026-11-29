@@ -493,6 +493,7 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
                 "src/trial/executor-store.ts",
                 "src/trial/ledger.ts",
                 "src/trial/warnings.ts",
+                "src/trial/preflight.ts",
                 "src/providers/oci/client.ts",
                 "src/providers/oci/usage.ts",
               ].includes(resolved)) ||
@@ -532,11 +533,12 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
                 "src/providers/oci/trial-object.ts",
               ].includes(resolved)) ||
             (file === "src/trial/executor-store.ts" &&
-              [
-                "src/trial/ledger.ts",
-                "src/providers/oci/bucket.ts",
-                "src/providers/oci/trial-object.ts",
-              ].includes(resolved)) ||
+              ((typeOnly && resolved === "src/trial/preflight.ts") ||
+                [
+                  "src/trial/ledger.ts",
+                  "src/providers/oci/bucket.ts",
+                  "src/providers/oci/trial-object.ts",
+                ].includes(resolved))) ||
             (file === "src/trial/executor-resources.ts" &&
               [
                 "src/trial/ledger.ts",

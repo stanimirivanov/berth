@@ -61,7 +61,8 @@ export interface AllowanceMeter {
   sourceRef: string;
   periodRef: string;
   checkedAt: number;
-  normalizationRef?: string;
+  /** Admission validates this reference when the meter claims known remaining capacity. */
+  normalizationRef?: unknown;
 }
 /** Closed exception scope; storage, Postgres and eligibility cannot be waived. */
 export interface AllowanceException {
@@ -191,6 +192,11 @@ export function preflight(
   return [];
 }
 
+/** Owner artifact references use a bounded identifier without embedding the artifact. */
+function evidenceReference(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(value);
+}
+
 /** Validate the new evidence contract; reusing commitment checks never reuses the old SQL slot. */
 function validFunctionsPolicy(
   c: TrialConfiguration,
@@ -208,8 +214,6 @@ function validFunctionsPolicy(
     !validFunctionsException(c, { ...e, functionsException: x }, now, p)
   )
     return false;
-  const ref = (v: unknown) =>
-    typeof v === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(v);
   const fresh = (v: unknown) =>
     Number.isSafeInteger(v) &&
     typeof v === "number" &&
@@ -218,16 +222,16 @@ function validFunctionsPolicy(
   const a = x.allowances;
   return (
     x.policyVersion === "free-plan-v1" &&
-    ref(x.reviewer) &&
+    evidenceReference(x.reviewer) &&
     x.plan?.status === "free" &&
     ["owner-console", "provider-api"].includes(x.plan.source) &&
     fresh(x.plan.checkedAt) &&
     [x.plan.project, x.plan.branch, x.plan.period, x.plan.evidence].every(
-      ref,
+      evidenceReference,
     ) &&
     x.billing?.source === "neon-free-no-overage-2026-11-19" &&
     fresh(x.billing.reviewedAt) &&
-    ref(x.billing.evidence) &&
+    evidenceReference(x.billing.evidence) &&
     !!a &&
     [
       a.postgresStorageBytes,
@@ -256,8 +260,6 @@ function validBoundedAllowance(
   p?: PreparedTrial,
 ) {
   const x = e.allowanceException;
-  const ref = (v: unknown) =>
-    typeof v === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(v);
   const fresh = (v: unknown) =>
     typeof v === "number" &&
     Number.isSafeInteger(v) &&
@@ -277,15 +279,15 @@ function validBoundedAllowance(
     !validFunctionsPolicy(c, e, now, p, true) ||
     x.version !== "issue76-once-v1" ||
     x.issue !== 76 ||
-    !ref(x.approvalRef) ||
+    !evidenceReference(x.approvalRef) ||
     x.unknownActivityAccepted !== true ||
     x.quotaFailureAccepted !== true ||
     x.ociFree?.status !== "free-tier" ||
     !["owner-console", "provider-api"].includes(x.ociFree.source) ||
     !fresh(x.ociFree.checkedAt) ||
     !fresh(x.ociFree.billingReviewedAt) ||
-    !ref(x.ociFree.evidence) ||
-    !ref(x.ociFree.billingEvidence)
+    !evidenceReference(x.ociFree.evidence) ||
+    !evidenceReference(x.ociFree.billingEvidence)
   )
     return false;
   const floors = {
@@ -324,8 +326,8 @@ function validBoundedAllowance(
       m.required < minimum ||
       m.required > (caps[key] ?? 0) ||
       m.knownInsufficient !== false ||
-      !ref(m.sourceRef) ||
-      !ref(m.periodRef) ||
+      !evidenceReference(m.sourceRef) ||
+      !evidenceReference(m.periodRef) ||
       !fresh(m.checkedAt)
     )
       return false;
@@ -335,15 +337,19 @@ function validBoundedAllowance(
         m.remaining === "unknown" &&
         m.coverage === "unavailable"
       );
-    const factor = units[key]?.[m.unit];
+    const meterUnits = units[key];
     if (
       typeof m.observed !== "number" ||
       !Number.isFinite(m.observed) ||
       m.observed < 0 ||
       m.observed > Number.MAX_SAFE_INTEGER ||
-      factor === undefined
+      typeof m.unit !== "string" ||
+      !meterUnits ||
+      !Object.hasOwn(meterUnits, m.unit)
     )
       return false;
+    const factor = meterUnits[m.unit];
+    if (factor === undefined) return false;
     const consumed =
       factor > 0
         ? normalizedConsumption(m.observed, factor, caps[key] ?? 0)
@@ -353,7 +359,7 @@ function validBoundedAllowance(
     return (
       factor > 0 &&
       m.coverage === "complete" &&
-      ref(m.normalizationRef) &&
+      evidenceReference(m.normalizationRef) &&
       Number.isSafeInteger(m.remaining) &&
       m.remaining >= m.required &&
       m.remaining <= (caps[key] ?? 0) - consumed
@@ -472,6 +478,55 @@ function validFunctionsException(
   );
 }
 
+/** Project one admitted meter, checking the optional reference even for unknown remaining allowance. */
+function projectAllowanceMeter(meter: AllowanceMeter) {
+  return {
+    observed: meter.observed,
+    unit: meter.unit,
+    remaining: meter.remaining,
+    required: meter.required,
+    knownInsufficient: meter.knownInsufficient,
+    coverage: meter.coverage,
+    sourceRef: meter.sourceRef,
+    periodRef: meter.periodRef,
+    checkedAt: meter.checkedAt,
+    ...(evidenceReference(meter.normalizationRef)
+      ? { normalizationRef: meter.normalizationRef }
+      : {}),
+  };
+}
+
+/** Project the approved exception fields from TypeScript- or SQL-admitted owner evidence. */
+export function projectAllowanceException(exception: AllowanceException) {
+  const { ociFree, meters } = exception;
+  return {
+    version: exception.version,
+    issue: exception.issue,
+    approvalRef: exception.approvalRef,
+    unknownActivityAccepted: exception.unknownActivityAccepted,
+    quotaFailureAccepted: exception.quotaFailureAccepted,
+    ociFree: {
+      status: ociFree.status,
+      source: ociFree.source,
+      checkedAt: ociFree.checkedAt,
+      evidence: ociFree.evidence,
+      billingEvidence: ociFree.billingEvidence,
+      billingReviewedAt: ociFree.billingReviewedAt,
+    },
+    meters: {
+      neonSharedTransfer: projectAllowanceMeter(meters.neonSharedTransfer),
+      ociObjectRequests: projectAllowanceMeter(meters.ociObjectRequests),
+      ociOutboundTransfer: projectAllowanceMeter(meters.ociOutboundTransfer),
+      ociMonitoringIngestion: projectAllowanceMeter(
+        meters.ociMonitoringIngestion,
+      ),
+      ociMonitoringRetrieval: projectAllowanceMeter(
+        meters.ociMonitoringRetrieval,
+      ),
+    },
+  };
+}
+
 /** Separate lifecycle success from the exception's mandatory partial feasibility ceiling. */
 export function functionsAssessment(evidence: unknown) {
   const e = evidence as Partial<Headroom> | null;
@@ -486,7 +541,9 @@ export function functionsAssessment(evidence: unknown) {
       hardSpendingCap: false,
       policyVersion: "free-plan-v1",
       ...(e.allowanceException
-        ? { allowanceException: e.allowanceException }
+        ? {
+            allowanceException: projectAllowanceException(e.allowanceException),
+          }
         : {}),
       scenario: "64x60-plus36x60-v1",
       scenarioCapacitySeconds: 6000,
