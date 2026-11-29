@@ -67,7 +67,10 @@ jobs:
             echo 'verification-floor: trusted baseline missing; inspect history.' >&2
             exit 1
           fi
+      - run: pnpm run check:dependencies
       - run: pnpm check
+      - name: Report backend source coverage (seed 211)
+        run: pnpm run test:coverage
       - run: pnpm run build:oci-storage
       - run: pnpm run build:inventory
       - run: pnpm run build:state-probe

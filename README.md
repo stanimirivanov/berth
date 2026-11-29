@@ -61,12 +61,12 @@ stored privately outside the repository. No deployment or schedule is created.
 | OCI common / Object Storage SDK | 2.146.0 / 2.146.0 |
 | Neon CLI | 9.4.0 |
 | TypeScript / Biome | 7.0.2 / 2.6.7 |
-| Node / node-fetch / React declarations | 24.19.2 / 2.6.13 / 19.3.0 |
+| Node / node-fetch declarations | 24.19.2 / 2.6.13 |
 | PostgreSQL setup driver / declarations | 8.23.1 / 8.23.1 |
 
-Alchemy's public declarations reference React and OCI's reference node-fetch, so
-those type packages are required even though Berth has no React UI. Alchemy is a
-beta; the pins and smoke checks establish only this tested local combination.
+Alchemy resolves React declarations transitively through `@alchemy.run/sigil`.
+OCI's declarations require the direct node-fetch type package. Alchemy is a beta.
+The pins and smoke checks establish this tested local combination.
 See [dependency audit notes](docs/toolchain-audit.md) for current CLI advisories.
 
 ## Project inputs

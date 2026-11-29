@@ -2,7 +2,6 @@ import { DatePipe } from "@angular/common";
 import {
   ChangeDetectionStrategy,
   Component,
-  computed,
   input,
   ViewEncapsulation,
 } from "@angular/core";
@@ -21,7 +20,4 @@ import type { InventoryInstance as RetainedInstance } from "../../inventory-mode
 })
 export class InventoryInstance {
   readonly instance = input.required<RetainedInstance>();
-  protected readonly reviewLabel = computed(
-    () => `Review operation for ${this.instance().displayName}`,
-  );
 }

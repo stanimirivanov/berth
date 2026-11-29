@@ -39,6 +39,37 @@ test("CI installs the pinned tools and runs canonical verification without cloud
   assert.ok(!JSON.stringify(workflow).includes("secrets."));
 });
 
+test("CI reports compiled backend coverage with replayable seed 211", () => {
+  const workflow = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
+  const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+  /** @type {{run?: string, if?: string, "continue-on-error"?: boolean}[]} */
+  const steps = workflow.jobs.verify.steps;
+  const coverage = steps.find((step) => step.run === "pnpm run test:coverage");
+  assert.ok(coverage);
+  assert.equal(coverage.if, undefined);
+  assert.equal(coverage["continue-on-error"], undefined);
+  assert.match(pkg.scripts["test:coverage"], /--test-random-seed=211\b/);
+  assert.match(
+    pkg.scripts["test:coverage"],
+    /--experimental-test-coverage --test-coverage-include='dist\/src\/\*\*\/\*\.js' dist\/tests\/\*\.test\.js$/,
+  );
+});
+
+test("CI checks dependency graphs after both frozen installations", () => {
+  const workflow = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
+  /** @type {{run?: string, if?: string, "continue-on-error"?: boolean}[]} */
+  const steps = workflow.jobs.verify.steps;
+  const dependencies = steps.findIndex(
+    (step) => step.run === "pnpm run check:dependencies",
+  );
+  for (const install of ["pnpm install --frozen-lockfile", "pnpm ui:install"]) {
+    const installation = steps.findIndex((step) => step.run === install);
+    assert.ok(installation >= 0 && installation < dependencies);
+  }
+  assert.equal(steps[dependencies]?.if, undefined);
+  assert.equal(steps[dependencies]?.["continue-on-error"], undefined);
+});
+
 test("CI requires all four isolated recovery shards and propagates unsuccessful jobs", () => {
   const w = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
   const recovery = w.jobs.recovery;

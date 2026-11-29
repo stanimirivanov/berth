@@ -606,7 +606,9 @@ test("scheduled continuation separates admission, ledger state and OCI compositi
   const files = {
     "src/trial/scheduled.ts": "import 'node:crypto';",
     "src/trial/executor.ts":
-      "import 'node:crypto'; import './ledger.js'; import './executor-store.js'; import './executor-resources.js';",
+      "import 'node:crypto'; import './ledger.js'; import './executor-store.js'; import './executor-resources.js'; import './executor-decisions.js';",
+    "src/trial/executor-decisions.ts":
+      "import type { Phase } from './executor-store.js'; import { isMutationAction } from './ledger.js';",
     "src/trial/ledger.ts": "",
     "src/trial/executor-store.ts": "",
     "src/trial/executor-resources.ts": "",
@@ -620,6 +622,17 @@ test("scheduled continuation separates admission, ledger state and OCI compositi
       (x) => x.rule === "architecture",
     ),
   );
+  for (const source of [
+    'import { executorStore } from "./executor-store.js";',
+    'import "node:crypto";',
+  ])
+    assert.ok(
+      analyze({ ...files, "src/trial/executor-decisions.ts": source }).some(
+        (x) =>
+          x.file === "src/trial/executor-decisions.ts" &&
+          x.rule === "architecture",
+      ),
+    );
 });
 
 test("usage collector separates signed provider IO from durable warnings and admission", () => {

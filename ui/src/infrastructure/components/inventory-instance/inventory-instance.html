@@ -1,5 +1,5 @@
 @let row = instance();
-<a mat-list-item class="inventory-row" href="/operations" [routerLink]="['/operations', row.operation]" [attr.aria-label]="reviewLabel()">
+<a mat-list-item class="inventory-row" href="/operations" [routerLink]="['/operations', row.operation]">
 <div class="instance-heading">
   <h3>{{ row.displayName }}</h3>
   <span class="presence" [class.uncertain]="row.presence === 'uncertain'">

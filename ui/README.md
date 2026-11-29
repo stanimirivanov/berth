@@ -43,6 +43,17 @@ After verifying Owner access, Infrastructure accepts a validated summary from
 the local owner collector. See [Hosting usage and Free-plan headroom](../docs/trial/hosting-usage.md)
 for the refresh procedure and the evidence accepted by each metric.
 
+## Infrastructure accessibility
+
+The full production Chromium suite runs axe after a synthetic Owner session
+loads an Inventory row and a current OCI storage allowance. The scan uses the
+same WCAG tags as History and fails the suite on any reported violation.
+
+```bash
+pnpm build && pnpm build:ui
+pnpm test:ui -g "Infrastructure accessibility"
+```
+
 ## History accessibility qualification
 
 The production Chromium suite runs full-page axe scans for the History access

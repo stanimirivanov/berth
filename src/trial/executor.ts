@@ -12,12 +12,14 @@ import {
 } from "../providers/oci/client.ts";
 import { makeTrialObject, probeIntent } from "../providers/oci/trial-object.ts";
 import type { UsageTransport } from "../providers/oci/usage.ts";
-import { bucketLifecycle } from "./executor-resources.ts";
 import {
-  type ExecutionSnapshot,
-  executorStore,
-  type Phase,
-} from "./executor-store.ts";
+  phaseForSnapshot,
+  planReconciliation,
+  successfulBucketDelete,
+  timing,
+} from "./executor-decisions.ts";
+import { bucketLifecycle } from "./executor-resources.ts";
+import { type ExecutionSnapshot, executorStore } from "./executor-store.ts";
 import {
   isMutationAction,
   type LedgerDatabase,
@@ -26,38 +28,14 @@ import {
 } from "./ledger.ts";
 import { collectUsage, usageStore } from "./warnings.ts";
 
-/** Fixed cadence/deadlines; one minute work plus five-minute delivery margin fits each slot. */
-export const timing = {
-  cadenceMs: 900000,
-  creationMs: 1800000,
-  cleanupMs: 10800000,
-  expiryMs: 14400000,
-  invocationMs: 50000,
-  deliveryMarginMs: 300000,
-} as const;
+export { nextPhase, timing } from "./executor-decisions.ts";
 
-/** Pure phase admission, evaluated again at every underlying dispatch. */
-export function nextPhase(
-  phase: Phase,
-  start: number,
-  now: number,
-  cancelled: boolean,
-): Phase | "expired" {
-  if (
-    !Number.isFinite(start) ||
-    !Number.isFinite(now) ||
-    now < start ||
-    now >= start + timing.expiryMs
-  )
-    return "expired";
-  if (
-    cancelled ||
-    now >= start + timing.cleanupMs ||
-    (now >= start + timing.creationMs &&
-      (phase === "bucket" || phase === "object"))
-  )
-    return "cleanup";
-  return phase;
+/** Optional inventory capability and the observations captured during this claim. */
+interface InventoryEvidence {
+  identityRequest?: string;
+  listingRequest?: string;
+  deletionTarget?: BucketAttributes;
+  deletionRequest?: string;
 }
 
 /** One explicit operation; SDK is injected, and must use the supplied deadline AbortSignal. */
@@ -177,17 +155,13 @@ export async function runExecutor(
     return old?.id ?? (await ledger.begin(claim, randomUUID(), action));
   }
 
-  let inventoryEnabled = false;
-  let deletionTarget: BucketAttributes | undefined;
-  let deletionRequest: string | undefined;
-  let cleanupInspection: string | undefined;
-  let identityInspection: string | undefined;
+  let inventory: InventoryEvidence | undefined;
 
   /** Preserve the identity-bearing response after the provider validates it. */
   async function recordInventoryPresence(bucket: BucketAttributes) {
-    if (!inventoryEnabled || !identityInspection) return;
+    if (!inventory?.identityRequest) return;
     try {
-      await store.inventoryPresence(claim, identityInspection, bucket);
+      await store.inventoryPresence(claim, inventory.identityRequest, bucket);
     } catch {
       /* The verified lifecycle checkpoint remains independent of inventory. */
     }
@@ -224,11 +198,12 @@ export async function runExecutor(
         request = randomUUID();
       const reservation = await ledger.reserve(claim, id, request);
       if (!reservation.fresh) throw new BucketFailure("budget");
+      const mutation = isMutationAction(action);
       let started = false;
       try {
-        if (action === "delete_bucket" && inventoryEnabled && deletionTarget) {
-          await recordInventoryDelete(request, deletionTarget, null);
-          deletionRequest = request;
+        if (action === "delete_bucket" && inventory?.deletionTarget) {
+          await recordInventoryDelete(request, inventory.deletionTarget, null);
+          inventory.deletionRequest = request;
         }
         await guard(action);
         if (
@@ -245,18 +220,13 @@ export async function runExecutor(
         started = true;
         const result = await send();
         await ledger.settle(claim, request, "succeeded", "provider-response");
-        if (observation === "bucket-list" && action === "inspect_cleanup")
-          cleanupInspection = request;
-        if (observation === "bucket-identity") identityInspection = request;
-        if (
-          [
-            "create_bucket",
-            "put_object",
-            "delete_object",
-            "delete_bucket",
-          ].includes(action)
-        )
-          await ledger.end(claim, id, "succeeded");
+        if (inventory) {
+          if (observation === "bucket-list" && action === "inspect_cleanup")
+            inventory.listingRequest = request;
+          if (observation === "bucket-identity")
+            inventory.identityRequest = request;
+        }
+        if (mutation) await ledger.end(claim, id, "succeeded");
         return result;
       } catch (error) {
         const status =
@@ -265,12 +235,7 @@ export async function runExecutor(
             : undefined;
         if (
           !started ||
-          ![
-            "create_bucket",
-            "put_object",
-            "delete_object",
-            "delete_bucket",
-          ].includes(action) ||
+          !mutation ||
           [400, 401, 403, 409, 412].includes(Number(status))
         ) {
           await ledger.settle(
@@ -279,15 +244,7 @@ export async function runExecutor(
             "rejected",
             started ? "provider-response" : "not-dispatched",
           );
-          if (
-            [
-              "create_bucket",
-              "put_object",
-              "delete_object",
-              "delete_bucket",
-            ].includes(action)
-          )
-            await ledger.end(claim, id, "failed");
+          if (mutation) await ledger.end(claim, id, "failed");
         }
         throw error;
       }
@@ -336,33 +293,13 @@ export async function runExecutor(
 
     /** Reconcile only positively observed ownership or a deletion's authenticated absence. */
     async function reconcile() {
-      const j = await journal();
-      for (const interrupted of j.requests.filter(
-        (r) => !r.mutation && r.outcome === "unresolved",
-      ))
-        await ledger.settle(
-          claim,
-          interrupted.id,
-          "rejected",
-          "read-only-interruption",
-        );
-      const pending = j.requests.filter(
-        (r) => r.mutation && r.outcome === "unresolved",
+      const plan = planReconciliation(
+        await journal(),
+        snapshot.bucket !== null,
       );
-      const create = j.requests.find(
-        (r) =>
-          j.attempts.find((a) => a.id === r.attempt)?.action ===
-            "create_bucket" && r.outcome === "succeeded",
-      );
-      if (
-        !snapshot.bucket &&
-        (create ||
-          pending.some(
-            (r) =>
-              j.attempts.find((a) => a.id === r.attempt)?.action ===
-              "create_bucket",
-          ))
-      ) {
+      for (const id of plan.interruptedReads)
+        await ledger.settle(claim, id, "rejected", "read-only-interruption");
+      if (plan.recoverBucket) {
         const observed = await client.get(intent, true);
         const candidate: BucketAttributes = {
           id: observed.bucket.id ?? "",
@@ -379,8 +316,7 @@ export async function runExecutor(
         await store.access(claim, "bucket", confirmed);
         snapshot = await store.snapshot(claim);
       }
-      for (const r of pending) {
-        const action = j.attempts.find((a) => a.id === r.attempt)?.action;
+      for (const { id, attempt, action } of plan.pendingMutations) {
         if (action === "create_bucket") {
           if (!snapshot.bucket) throw Error("Unresolved");
         } else if (action === "put_object") {
@@ -403,13 +339,8 @@ export async function runExecutor(
               },
             },
           ).remove(async () => {
-            await ledger.settle(
-              claim,
-              r.id,
-              "succeeded",
-              "reconciled-provider",
-            );
-            await ledger.end(claim, r.attempt, "succeeded");
+            await ledger.settle(claim, id, "succeeded", "reconciled-provider");
+            await ledger.end(claim, attempt, "succeeded");
             resolved = true;
           });
           if (!resolved) throw Error("Unresolved");
@@ -446,46 +377,27 @@ export async function runExecutor(
             listing.opcNextPage !== undefined
           )
             throw Error("Unresolved");
-          if (inventoryEnabled && snapshot.bucket && cleanupInspection)
+          if (inventory?.listingRequest && snapshot.bucket)
             await recordInventoryDelete(
-              r.id,
+              id,
               snapshot.bucket,
-              cleanupInspection,
+              inventory.listingRequest,
             );
         } else throw Error("Unresolved");
-        await ledger.settle(claim, r.id, "succeeded", "reconciled-provider");
-        await ledger.end(claim, r.attempt, "succeeded");
+        await ledger.settle(claim, id, "succeeded", "reconciled-provider");
+        await ledger.end(claim, attempt, "succeeded");
       }
       snapshot = await store.snapshot(claim);
     }
 
     try {
-      inventoryEnabled = await store.inventoryEnabled();
+      if (await store.inventoryEnabled()) inventory = {};
     } catch {
       /* A missing evidence capability cannot stop protected recovery. */
     }
     await reconcile();
 
-    /** A crash may leave a successful conditional delete awaiting a verified list. */
-    async function latestSuccessfulDelete() {
-      const j = await journal();
-      return j.requests.find(
-        (r) =>
-          r.outcome === "succeeded" &&
-          j.attempts.some(
-            (a) => a.id === r.attempt && a.action === "delete_bucket",
-          ),
-      )?.id;
-    }
-
-    const phase = nextPhase(
-      snapshot.phase,
-      start,
-      clock(),
-      snapshot.cleanup_requested ||
-        snapshot.failed ||
-        snapshot.trial.outcome === "needs-reconciliation",
-    );
+    const phase = phaseForSnapshot(snapshot, start, clock());
     if (phase === "expired") return { phase };
     if (phase === "bucket") {
       await bucketLifecycle(
@@ -578,20 +490,21 @@ export async function runExecutor(
         await bucketLifecycle(store, claim, intent, client, true, {
           /** Retain the freshly verified revision for the subsequent budgeted dispatch. */
           preparing(bucket) {
-            deletionTarget = bucket;
+            if (inventory) inventory.deletionTarget = bucket;
           },
           /** Record only the scoped absence just verified by the provider. */
           async verified() {
-            if (!inventoryEnabled || !cleanupInspection || !snapshot.bucket)
-              return;
+            if (!inventory?.listingRequest || !snapshot.bucket) return;
             const previous =
-              deletionRequest ??
-              (await latestSuccessfulDelete().catch(() => undefined));
+              inventory.deletionRequest ??
+              (await journal()
+                .then(successfulBucketDelete)
+                .catch(() => undefined));
             if (previous)
               await recordInventoryDelete(
                 previous,
-                deletionTarget ?? snapshot.bucket,
-                cleanupInspection,
+                inventory.deletionTarget ?? snapshot.bucket,
+                inventory.listingRequest,
               );
           },
         });
@@ -644,7 +557,7 @@ export async function runExecutor(
     } catch {
       /* A terminal outcome or lost lease cannot be reacquired here. */
     }
-    if (inventoryEnabled) {
+    if (inventory) {
       try {
         await store.publishInventory(claim.operation);
       } catch {

@@ -1,0 +1,17 @@
+{
+  "entry": [
+    "src/**/read-only/*.ts",
+    "edge/**/*.ts",
+    "functions/**/*.ts",
+    "tests/**/*.ts",
+    "playwright*.config.ts"
+  ],
+  "project": [
+    "src/**/*.ts",
+    "edge/**/*.ts",
+    "functions/**/*.ts",
+    "tests/**/*.ts",
+    "contracts/**/*.ts",
+    "playwright*.config.ts"
+  ]
+}

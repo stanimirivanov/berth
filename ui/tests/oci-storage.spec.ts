@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
+import { expectNoAxeViolations } from "./axe";
 import { inventoryPage, verified } from "./inventory-fixture";
 import { reportedOutboundSnapshot } from "./oci-allowance-fixture";
 
@@ -85,6 +86,29 @@ test("Infrastructure shows a saved tenancy-wide OCI storage reading after Owner 
     page.getByRole("heading", { name: "Alpha bucket" }),
   ).toBeVisible();
   expect(requests).toBe(1);
+});
+
+test("Infrastructure accessibility: connected Inventory and OCI storage allowance", async ({
+  page,
+}) => {
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({ json: storageReading() }),
+  );
+  await openInfrastructure(page);
+  await connect(page);
+  await expect(
+    page.getByText("Owner access connected", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByRole("region", { name: "OCI Object Storage bucket" })
+      .getByRole("heading", { name: verified.displayName, exact: true }),
+  ).toBeVisible();
+  const storage = storagePanel(page);
+  await expect(storage.getByText("Current", { exact: true })).toBeVisible();
+  await expect(storage.getByText("4 GB", { exact: true })).toBeVisible();
+  await expect(storage.getByText("16 GB", { exact: true })).toBeVisible();
+  await expectNoAxeViolations(page);
 });
 
 test("refreshing saved OCI storage shows the highest warning band and floors exhausted headroom at zero", async ({
@@ -665,7 +689,7 @@ test("monthly OCI warnings and rollover are independent from storage and transfe
     [40_000, 80],
     [47_500, 95],
     [50_000, 100],
-  ]) {
+  ] as const) {
     used = amount;
     await refresh.click();
     await expect(requests).toContainText(`${band}% threshold reached`);

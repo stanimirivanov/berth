@@ -16,6 +16,8 @@ tools/floor.mjs               baseline test/command retention
 tools/secrets.mjs             pinned, redacted scanner adapter
 tsconfig.harness.json         strict checkJs for tools and sensor tests
 tsconfig.effect.json          standalone Effect diagnostics for the backend project
+knip.js                        dependency and cycle checks across the two packages
+ui/knip.json                   shared UI scope for dependency and manifest checks
 .githooks/pre-commit            optional index-consistent fast gate
 .github/workflows/ci.yml        read-only verification and disposable PostgreSQL
 .github/CODEOWNERS              requested review ownership
@@ -167,12 +169,19 @@ limitation visible when extending tests.
 | Focused edit | Existing slice test or `pnpm test:harness` | Run checks for the affected boundary |
 | Fast verification / hook | `pnpm check:fast` | Fix floor, style, type, contract or import failure |
 | Pre-PR / CI | `pnpm check` | Application and browser tests, bundles, secret scan and dependency audits |
+| Dependency graph | `pnpm check:dependencies` | Check package ownership and cycles after installing both frozen lockfiles |
+| Seeded backend coverage | `pnpm test:coverage` | Replay seed 211 and inspect the compiled backend source report |
 | DB boundary | `BERTH_TEST_POSTGRES_PORT=<loopback-port> pnpm test:setup-db` | Use a fresh disposable DB; never substitute a remote URL |
 
 `pnpm typecheck:pages` checks every Pages handler and edge module with Worker
 types. `pnpm typecheck:playwright` checks the Playwright configuration, tests
 and fixtures with Node and DOM types. Both are no-emit projects in the fast gate.
-The full gate still checks Angular templates through the AOT build.
+The Angular, Pages and Playwright configurations share
+`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noImplicitOverride`,
+`noImplicitReturns` and `verbatimModuleSyntax`. The full gate checks Angular
+templates through the AOT build. Full production Chromium verification also checks
+connected Infrastructure for zero axe violations after rendering an Inventory row
+and an OCI storage allowance reading, using the same WCAG tags as History.
 
 `pnpm check:effect` runs [Effect-tsgo 0.74.1](https://github.com/Effect-TS/tsgo/blob/e638160/README.md)
 in standalone diagnostics mode with `tsconfig.effect.json`. The release supports
@@ -181,9 +190,9 @@ type options. The fast gate runs the command in strict mode, so every reported
 Effect warning and error blocks verification. A harness test runs the same gate
 in an isolated project. It checks that the HTTP client Layer passes in its
 owning file, that the same usage outside that file causes a failing exit, and
-that a floating Effect is rejected even in the owning file. Add `--list-files`
-to see the files checked. The existing `pnpm typecheck` runs the native compilers
-independently.
+that the production checker rejects a floating Effect or a service whose members
+all expose an implementation requirement. Add `--list-files` to see the files
+checked. The existing `pnpm typecheck` runs the native compilers independently.
 
 The Effect diagnostics control introduced in #219 permits exactly the four
 unstable export and file pairs below. The `unstableApiUsage` diagnostic applies
@@ -198,6 +207,34 @@ tool.
 | `effect/http/FetchHttpClient#Fetch` | `src/trial/state-probe.ts` injects the per-phase transport that pins the origin, rejects redirects, and bounds dispatches and time. |
 | `@effect/sql-pg/PgClient#make` | `tests/integration/state-contract.test.ts` opens independent scoped pools for the native Alchemy state candidate on disposable PostgreSQL. |
 | `effect/reactivity/Reactivity#layer` | `tests/integration/state-contract.test.ts` supplies the SQL client's required reactivity service within the pool scope. |
+
+`pnpm test:coverage` builds and runs the ordinary backend Node suite with seed 211.
+The `verify` job prints the report for `dist/src/**/*.js`. The initial snapshot
+on base `b6cbccb` with Node 24.22.3 was 314 passing tests, with 85.42% lines,
+85.25% branches and 80.74% functions. Coverage is informational and test failures
+still fail the step. [Node test runner](https://nodejs.org/download/release/v24.22.3/docs/api/test.html#collecting-code-coverage)
+
+`pnpm check:dependencies` runs Knip 6.49.0 with blocking dependency and cycle
+diagnostics across both packages. The combined pass in `knip.js` follows root
+scripts and tests into UI files, including the Angular ESLint configuration
+invoked by the root lint script. A second pass roots Knip in `ui/` and checks
+unlisted imports against the UI manifest. Both passes use `ui/knip.json` for the
+read-only, Pages and test inputs, and the Angular CLI plugin discovers the
+browser bootstrap. The existing architecture import and cycle checks run through
+`pnpm check`. The signed upload test imports
+`fflate` directly for ZIP inspection. CI gets Playwright from the UI
+installation, Gitleaks from its verified release and OpenSSL from the runner.
+[Knip severity rules](https://knip.dev/features/rules-and-filters) and
+[directory option](https://knip.dev/reference/cli#--directory-dir)
+
+Isolated removal checks on `b6cbccb` used fresh installs and the existing compiler
+and local bundle commands:
+
+| Candidate | Result |
+| --- | --- |
+| `@alchemy.run/cloudflare` | Retained. Removal prevented the documented [Worker build](docs/trial/cloudflare-state-evidence.md#reproduce-the-qualification) from resolving its imports. |
+| `@types/node-fetch` | Retained. Removal caused TS7016 in the OCI SDK's declaration for the X.509 certificate supplier. |
+| `@types/react` | Direct dependency removed after compiler, bundle and focused tests passed. Alchemy still resolves 19.3.0 through `@alchemy.run/sigil` in the frozen lockfile. |
 
 `pnpm lint:spacing` adds ESLint Stylistic's
 [`padding-line-between-statements`](https://eslint.style/rules/padding-line-between-statements)
@@ -243,7 +280,7 @@ and reviewed branch rules are the authority. The hook never stages or changes fi
 - The TypeScript AST parser is developer tooling. Backend compilation uses its own
   pinned TypeScript compiler. The Angular compiler is pinned separately in `ui/`.
 - Legacy scripts still need documentation backfill before the documentation gate
-  can expand. Coverage floors require measurements of the owned source first.
+  can expand.
 - Changes to assertions under preserved titles and changes to the sensors need
   review. The floor checks commands and test inventory, not assertion semantics.
 - CI reports the stable `Berth verification / check` result. A GitHub ruleset is

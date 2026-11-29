@@ -59,7 +59,7 @@ test("Infrastructure shows the catalog before access and links retained instance
     390,
   );
   const review = page.getByRole("link", {
-    name: "Review operation for Zeta bucket",
+    name: /Zeta bucket.*Review operation/,
   });
   await expect(review).toHaveCSS("border-top-width", "1px");
   await review.click();
