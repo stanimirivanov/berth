@@ -2,11 +2,14 @@ import { Resource } from "alchemy";
 import * as Provider from "alchemy/Provider";
 import type { ResourceLike } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
+import { bucketConfiguration, isBucketId } from "./bucket-evidence.ts";
 import {
   type BucketClient,
   BucketFailure,
   type BucketIntent,
   createProposal,
+  noListedPrefixes,
+  noMultipartUploads,
   type ObservedBucket,
 } from "./client.ts";
 
@@ -67,6 +70,16 @@ export function makeBucket(
     known?: BucketAttributes,
   ): BucketAttributes {
     if (
+      !isBucketId(b?.id) ||
+      typeof etag !== "string" ||
+      !etag ||
+      etag.length > 256 ||
+      b.etag !== etag
+    )
+      throw new BucketFailure("revision");
+    const configuration = bucketConfiguration(b);
+    if (configuration === "invalid") throw new BucketFailure("configuration");
+    if (
       b.namespace !== i.namespace ||
       b.name !== i.bucket ||
       b.compartmentId !== i.compartment ||
@@ -77,8 +90,6 @@ export function makeBucket(
       (i.retainedBucket !== undefined && b.id !== i.retainedBucket.id)
     )
       throw new BucketFailure("ownership");
-    if (!b.id || !/^ocid1[.]bucket[.]/.test(b.id) || !etag || b.etag !== etag)
-      throw new BucketFailure("revision");
     if (
       known &&
       (known.id !== b.id ||
@@ -86,19 +97,7 @@ export function makeBucket(
         known.marker !== i.marker)
     )
       throw new BucketFailure("ownership");
-    if (
-      b.publicAccessType !== "NoPublicAccess" ||
-      b.storageTier !== "Standard" ||
-      b.versioning !== "Disabled" ||
-      b.autoTiering !== "Disabled" ||
-      b.objectEventsEnabled !== false ||
-      b.replicationEnabled !== false ||
-      b.isReadOnly !== false ||
-      b.kmsKeyId ||
-      b.isBucketKeyEnabled === true ||
-      b.objectLifecyclePolicyEtag
-    )
-      throw new BucketFailure("configuration");
+    if (configuration !== "matches") throw new BucketFailure("configuration");
     return { id: b.id, etag, operation: i.operation, marker: i.marker };
   }
 
@@ -106,7 +105,8 @@ export function makeBucket(
   async function exists(cleanup: boolean) {
     const r = await client.list(i, cleanup);
     if (
-      r.opcNextPage ||
+      !Array.isArray(r.items) ||
+      r.opcNextPage !== undefined ||
       r.items.length > 1 ||
       r.items.some(
         (b) =>
@@ -123,10 +123,13 @@ export function makeBucket(
   async function restrictions(cleanup: boolean) {
     const r = await client.retention(i, cleanup),
       g = await client.grants(i, cleanup);
+    const rules = r.retentionRuleCollection?.items;
     if (
-      r.opcNextPage ||
-      r.retentionRuleCollection.items.length ||
-      g.opcNextPage ||
+      r.opcNextPage !== undefined ||
+      !Array.isArray(rules) ||
+      rules.length ||
+      g.opcNextPage !== undefined ||
+      !Array.isArray(g.items) ||
       g.items.length
     )
       throw new BucketFailure("configuration");
@@ -168,11 +171,11 @@ export function makeBucket(
       const objects = (await client.objects(i)).listObjects;
       const uploads = await client.uploads(i);
       if (
+        !Array.isArray(objects?.objects) ||
         objects.objects.length ||
-        objects.prefixes?.length ||
-        objects.nextStartWith ||
-        uploads.items.length ||
-        uploads.opcNextPage
+        !noListedPrefixes(objects.prefixes) ||
+        objects.nextStartWith !== undefined ||
+        !noMultipartUploads(uploads)
       )
         throw new BucketFailure("not-empty");
       const latest = await client.get(i, true);

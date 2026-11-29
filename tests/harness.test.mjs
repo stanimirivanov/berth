@@ -907,7 +907,9 @@ test("retry boundaries permit the read-only observer and reject executor couplin
     "src/application/retained-trial-ledger/sql.ts": "",
     "src/application/retry/observation.ts": "",
     "src/providers/oci/retry-observation.ts":
-      'import "effect/Schema"; import type { RetryObserver } from "../../application/retry/observation.js";',
+      'import "effect/Schema"; import type { RetryObserver } from "../../application/retry/observation.js"; import "./bucket-evidence.js";',
+    "src/providers/oci/bucket-evidence.ts": 'import "effect/Schema";',
+    "src/providers/oci/bucket.ts": 'import "./bucket-evidence.js";',
     "src/providers/oci/client.ts": "",
     "src/trial/executor.ts": "",
   };
@@ -953,6 +955,7 @@ test("retry boundaries permit the read-only observer and reject executor couplin
       'import type { RetryLedger } from "../../application/retry/contract.js";',
     ],
     ["src/providers/oci/retry-observation.ts", 'import "./client.js";'],
+    ["src/providers/oci/bucket-evidence.ts", 'import "./client.js";'],
   ])) {
     assert.ok(
       analyze({ ...sources, [file]: text }).some(
@@ -1048,6 +1051,32 @@ test("Inventory adapters share the wire projection and its neutral History field
     [fieldsBridge]: 'export { decodeInventoryPage } from "./inventory.js";',
     [application]:
       'export type { InventoryPage } from "../../../ui/contracts/inventory.ts";',
+  })) {
+    assert.ok(
+      analyze({ ...files, [file]: source }).some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+      file,
+    );
+  }
+});
+
+test("OCI Monitoring can validate timestamps with the neutral History fields", () => {
+  const usage = "src/providers/oci/usage.ts";
+  const readiness = "src/providers/oci/readiness.ts";
+  const fields = "contracts/history-fields.ts";
+  const contract = "src/application/history/contract.ts";
+  const files = {
+    [usage]:
+      'import { validTimestamp } from "../../../contracts/history-fields.ts";',
+    [readiness]: "",
+    [fields]: "",
+    [contract]: "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, source] of Object.entries({
+    [readiness]: files[usage],
+    [usage]: 'import "../../application/history/contract.ts";',
   })) {
     assert.ok(
       analyze({ ...files, [file]: source }).some(

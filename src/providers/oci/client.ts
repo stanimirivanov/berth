@@ -253,6 +253,15 @@ export type BucketClient = ReturnType<typeof bucketClient>;
 /** Pinned SDK's observed bucket shape, never a credential container. */
 export type ObservedBucket = model.Bucket;
 
+/** These SDK responses preserve nonempty page headers for the lifecycle to reject. */
+const readsWithPageHeader = new Set([
+  "listBuckets",
+  "listMultipartUploads",
+  "listObjectVersions",
+  "listPreauthenticatedRequests",
+  "listRetentionRules",
+]);
+
 /**
  * Construct the production SDK with an injected single-send signed transport.
  * Strip error bodies before the SDK retrier can log them. The caller owns closing
@@ -263,11 +272,24 @@ export function safeBucketSdk(transport: HttpClient): ObjectStorageClient {
   return new ObjectStorageClient(
     {
       httpClient: {
-        /** Strip rejected response details before SDK error construction; never replay. */
+        /** Reject incomplete evidence that the SDK would silently discard. */
         async send(...args) {
           try {
             const response = await transport.send(...args);
-            if (response.ok) return response;
+            if (response.ok) {
+              const expectedStatus = args[0].method === "DELETE" ? 204 : 200;
+              const page = response.headers.get("opc-next-page");
+              if (
+                response.status === expectedStatus &&
+                (page === null ||
+                  (page !== "" && readsWithPageHeader.has(args[3] ?? "")))
+              )
+                return response;
+              discardBody(response.body);
+              // An invalid success response may still have applied a mutation.
+              throw new TransportFailure("send");
+            }
+            // Keep error response details out of SDK diagnostics.
             discardBody(response.body);
             return new Response(
               JSON.stringify({
@@ -368,6 +390,26 @@ export type ObjectObservation = Pick<
       "versionId" | "opcMultipartMd5" | "storageTier"
     >
   >;
+
+/** No recorded prefixes may be inferred from a non-array provider value. */
+export function noListedPrefixes(prefixes: unknown) {
+  return (
+    prefixes === undefined || (Array.isArray(prefixes) && prefixes.length === 0)
+  );
+}
+
+/** Empty multipart inventory requires a typed page with no continuation. */
+export function noMultipartUploads(page: {
+  items: unknown[];
+  opcNextPage?: string;
+}) {
+  return (
+    Array.isArray(page.items) &&
+    page.items.length === 0 &&
+    page.opcNextPage === undefined
+  );
+}
+
 /** Narrow object API; no multipart writer or bulk-delete capability is exposed. */
 export interface ObjectSdk extends BucketSdk {
   /** Complete bounded inventory, never prefix-only ownership evidence. */

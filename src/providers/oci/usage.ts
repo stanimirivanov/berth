@@ -1,4 +1,5 @@
 import type { RequestSigner } from "oci-common";
+import { validTimestamp } from "../../../contracts/history-fields.ts";
 import {
   boundedJson,
   discardBody,
@@ -61,12 +62,13 @@ export function readMetric(
   target: UsageTarget,
   now: number,
 ): MetricObservation {
+  const observed = new Date(now);
   const unknown: MetricObservation = {
     metric,
     status: "unknown",
     value: null,
     sourceAt: null,
-    observedAt: new Date(now).toISOString(),
+    observedAt: observed.toISOString(),
   };
   if (!Array.isArray(raw) || raw.length !== 1) return unknown;
   const s = raw[0];
@@ -84,28 +86,55 @@ export function readMetric(
     s.aggregatedDatapoints.length > 8
   )
     return unknown;
-  const points: { value: number; at: number }[] = [];
+  // PostgreSQL supplies upload times at microsecond resolution as epoch milliseconds.
+  const wholeUploadMs = Math.floor(target.uploadedAt);
+  const uploadMicros = Math.round((target.uploadedAt - wholeUploadMs) * 1000);
+  const firstCompleteAt =
+    wholeUploadMs + Math.floor(uploadMicros / 1000) + 3600000;
+  const uploadFraction = String(uploadMicros % 1000)
+    .padStart(3, "0")
+    .replace(/0+$/, "");
+  const observedAt = observed.getTime();
+  const points: { value: number; at: number; fraction: string }[] = [];
   for (const p of s.aggregatedDatapoints) {
-    const at = typeof p?.timestamp === "string" ? Date.parse(p.timestamp) : NaN;
+    const timestamp: unknown = p?.timestamp;
     if (
-      !Number.isFinite(at) ||
+      !validTimestamp(timestamp) ||
       typeof p?.value !== "number" ||
       !Number.isFinite(p.value) ||
       p.value < 0
     )
       return unknown;
-    if (at - 3600000 >= target.uploadedAt && at <= now && now - at <= 5400000)
-      points.push({ value: p.value, at });
+    const at = Date.parse(timestamp);
+    // Compare the remaining digits exactly before projecting to PostgreSQL precision.
+    const fraction =
+      timestamp.match(/\.\d{3}(\d+)/)?.[1]?.replace(/0+$/, "") ?? "";
+    if (
+      (at > firstCompleteAt ||
+        (at === firstCompleteAt && fraction >= uploadFraction)) &&
+      (at < observedAt || (at === observedAt && !fraction)) &&
+      observedAt - at <= 5400000
+    )
+      points.push({ value: p.value, at, fraction });
   }
-  points.sort((a, b) => b.at - a.at);
+  points.sort((a, b) => {
+    if (a.at !== b.at) return b.at - a.at;
+    if (a.fraction === b.fraction) return 0;
+    return a.fraction < b.fraction ? 1 : -1;
+  });
   const latest = points[0];
-  if (!latest || points.some((p, i) => i > 0 && p.at === latest.at))
+  const next = points[1];
+  if (!latest || (next?.at === latest.at && next.fraction === latest.fraction))
     return unknown;
+  const sourceAt = new Date(latest.at).toISOString();
   return {
     ...unknown,
     status: "known",
     value: latest.value,
-    sourceAt: new Date(latest.at).toISOString(),
+    sourceAt: sourceAt.replace(
+      /Z$/,
+      `${latest.fraction.slice(0, 3).replace(/0+$/, "")}Z`,
+    ),
   };
 }
 
@@ -147,8 +176,8 @@ export function monitoringTransport(
       }),
     );
     if (
-      !response.ok ||
-      response.headers.get("opc-next-page") ||
+      response.status !== 200 ||
+      response.headers.has("opc-next-page") ||
       !response.body
     ) {
       discardBody(response.body);

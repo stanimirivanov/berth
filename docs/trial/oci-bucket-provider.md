@@ -21,9 +21,12 @@ No OCI resources or credentials are used by these tests.
 - Persist provider OCID, ETag, operation and marker. A matching name or marker
   without the saved provider identity is insufficient for adoption. Replacement,
   intent mismatch and unexpected configuration stop the operation.
-- Only a complete authenticated compartment bucket listing proves absence. A
-  continuation token, extra bucket, 401, 403, 404 or unavailable service cannot
-  establish absence. No automatic pagination exists.
+  Bucket identity evidence requires a commercial-realm
+  [OCID](https://docs.oracle.com/en-us/iaas/Content/General/Concepts/identifiers.htm)
+  with an empty or populated region slot and a nonempty unique ID.
+- A complete authenticated HTTP 200 compartment listing proves absence when it
+  returns an empty bucket array without an `opc-next-page` header. An empty
+  continuation header still indicates incomplete evidence.
 - Delete verifies ownership and configuration, checks objects and multipart uploads,
   fetches a fresh revision, then sends `if-match`. A changed revision, nonempty
   bucket, 409 or 412 stops deletion; there is no unconditional retry or content

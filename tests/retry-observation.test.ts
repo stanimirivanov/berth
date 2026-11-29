@@ -9,6 +9,35 @@ const scope = {
 };
 const target = { ...scope, bucket: `berth-${"a".repeat(32)}` };
 
+test("Retry needs an exact complete list to confirm absence after a bucket 404", async () => {
+  let listing: ResponseInit | undefined;
+  const provider = retryObserver(
+    scope,
+    { async signHttpRequest() {} },
+    async (uri) =>
+      new URL(String(uri)).pathname.endsWith(target.bucket)
+        ? new Response(null, { status: 404 })
+        : Response.json([], listing),
+  );
+  assert.deepEqual(
+    await provider.observe(target, "bucket", Date.now() + 1000),
+    { kind: "not-found" },
+  );
+  assert.deepEqual(await provider.observe(target, "list", Date.now() + 1000), {
+    kind: "absent",
+  });
+  for (listing of [
+    { status: 206 },
+    { headers: { "opc-next-page": "" } },
+    { headers: { "opc-next-page": "opaque" } },
+  ]) {
+    assert.deepEqual(
+      await provider.observe(target, "list", Date.now() + 1000),
+      { kind: "inconclusive" },
+    );
+  }
+});
+
 test("a stalled signer never dispatches and a stalled response is cancelled", async () => {
   const keepProcessAlive = setTimeout(() => {}, 1000);
   try {

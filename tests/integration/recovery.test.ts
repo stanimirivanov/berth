@@ -618,6 +618,7 @@ async function ownerRecoverySetup() {
   const wireReservations = new Set<string>();
   let uncertainUpload = false,
     extraObject = false,
+    partialUploads = false,
     sqlUnavailable = false;
   const ports = {
     database: () => {
@@ -664,6 +665,10 @@ async function ownerRecoverySetup() {
           if (uncertainUpload && request.method === "PUT")
             throw Error("Upload response uncertain before model observation");
           const response = await wire.send(request);
+          if (partialUploads && new URL(request.uri).pathname.endsWith("/u"))
+            return Response.json([], {
+              headers: { "opc-next-page": "unseen" },
+            });
           if (
             extraObject &&
             request.method === "GET" &&
@@ -691,10 +696,12 @@ async function ownerRecoverySetup() {
     faults: (v: {
       uncertainUpload?: boolean;
       extraObject?: boolean;
+      partialUploads?: boolean;
       sqlUnavailable?: boolean;
     }) => {
       uncertainUpload = v.uncertainUpload ?? false;
       extraObject = v.extraObject ?? false;
+      partialUploads = v.partialUploads ?? false;
       sqlUnavailable = v.sqlUnavailable ?? false;
     },
     invoke: () =>
@@ -802,6 +809,34 @@ test("independent owner cleanup survives hosted loss and accepted DELETE respons
       }),
     );
 });
+
+test("reconciliation keeps a pending object delete unresolved on incomplete multipart inventory", () =>
+  ownerRecoveryFixture(async (f) => {
+    assert.equal((await f.invoke()).phase, "observe");
+    f.wire.loseDeleteResponse = true;
+    await f.cancel();
+    await f.invoke();
+    assert.equal(f.wire.object, undefined);
+    assert.equal(await f.unresolved(), 1);
+    const before = f.wire.requests.length;
+    const spent = (await f.report()).trial.cleanup_used;
+    f.faults({ partialUploads: true });
+    await f.invoke();
+    assert.equal(await f.unresolved(), 1);
+    assert.ok(f.wire.bucket);
+    const recoveryRequests = f.wire.requests.slice(before);
+    assert.ok(recoveryRequests.every((request) => request.method === "GET"));
+    assert.equal(
+      recoveryRequests.filter((request) =>
+        new URL(request.uri).pathname.endsWith("/u"),
+      ).length,
+      1,
+    );
+    const report = await f.report();
+    assert.equal(report.trial.outcome, "needs-reconciliation");
+    assert.equal(report.trial.cleanup_used - spent, recoveryRequests.length);
+    assert.ok(report.trial.cleanup_used <= 40);
+  }));
 
 test("owner recovery refuses unknown contents uncertain uploads exhausted reserves expiry and missing SQL evidence", async (t) => {
   for (const fault of [

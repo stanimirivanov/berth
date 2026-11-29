@@ -232,6 +232,8 @@ test("pinned SDK serializes create-only PUT and revision-bound GET/DELETE withou
             "storage-tier": "Standard",
           },
         });
+      if (request.method === "DELETE")
+        return new Response(null, { status: 204 });
       return new Response(null, { headers: { etag: "e1" } });
     },
   });
