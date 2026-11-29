@@ -285,13 +285,21 @@ The browser suite closes the signed-in context, delivers the native schedule
 envelopes from the test process, then signs in again to read Infrastructure and
 History. The staged read-only release has no bucket approval route or controls.
 
-The approved local execution window starts at approval and ends at the displayed
-review evidence deadline. Before committing a create request the scheduled
-handler checks both the original review and current saved evidence. One delivery
-can commit one normal request. A possible create stays unresolved if its
-response or claim is lost. Successful buckets stay present past expiry, with 40
-requests protected for separately authorized cleanup until verified removal
-evidence is recorded.
+Each local review shows its evidence deadline for approval and a fixed execution
+deadline 15 minutes from review. An older approval retains its original deadline
+when the fixture ledger is upgraded. The scheduled handler checks current saved
+evidence for the same private Standard plan before it reserves a create request.
+It records waiting when name or allowance evidence cannot qualify, and retries the
+local evidence check at most 30 times including the initial check, with at least
+30 seconds after each recorded wait. Local evidence checks spend no OCI requests.
+A materially changed or expired plan requires fresh approval.
+
+The loopback owner action can cancel from History until the create reservation
+commits. Both transactions use the same tenancy lock. A committed reservation
+stays available for reconciliation even when the provider reply or claim is lost.
+Successful buckets stay present past expiry, with 40 requests protected for
+separately authorized cleanup until verified removal evidence is recorded.
+The staged read-only release publishes no cancellation route or control.
 
 ## Enforcement limits
 

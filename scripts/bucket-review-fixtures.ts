@@ -4,6 +4,7 @@ import type {
 } from "../contracts/bucket-review.ts";
 import {
   bucketApprovalPath,
+  bucketCancellationPath,
   bucketReviewPath,
 } from "../contracts/bucket-review-path.ts";
 import type { InventoryInstance } from "../contracts/inventory.ts";
@@ -224,6 +225,7 @@ function record(row: InventoryInstance): HistoryDetail {
 interface BucketWorkflow {
   review(name: string): Promise<BucketPlanReview>;
   approve(id: string): Promise<BucketApproval | null>;
+  cancel(operation: string): Promise<boolean>;
   history: HistoryRead;
   inventory: InventoryReader;
 }
@@ -238,6 +240,7 @@ export function bucketReviewFixtureApi(
     workflow?.review ??
       ((name) => reviewBucket(name, bucketReviewFixtureReader, clock)),
     workflow?.approve,
+    workflow?.cancel,
   );
   const records = [record(provisioning), record(managed)];
   const historyRead: HistoryRead = {
@@ -301,7 +304,11 @@ export function bucketReviewFixtureApi(
     /** Dispatch only the existing owner routes and the opt-in local approval. */
     async fetch(request: Request): Promise<Response> {
       const path = new URL(request.url).pathname;
-      if (path === bucketReviewPath || path === bucketApprovalPath)
+      if (
+        path === bucketReviewPath ||
+        path === bucketApprovalPath ||
+        (path === bucketCancellationPath && workflow)
+      )
         return review.fetch(request);
       if (path === "/api/inventory") return inventory.fetch(request);
       if (path === "/api/history" || path.startsWith("/api/history/"))

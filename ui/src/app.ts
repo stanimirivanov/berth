@@ -9,7 +9,11 @@ import { createInventoryReader } from "./infrastructure/inventory-data-access";
 import { INVENTORY_READER } from "./infrastructure/inventory-reader";
 import { InventoryStore } from "./infrastructure/inventory-store";
 import { UsageStore } from "./infrastructure/usage-store";
-import { createHistoryReader } from "./operation-history/history-data-access";
+import { HISTORY_ACTIONS } from "./operation-history/history-actions";
+import {
+  createHistoryActions,
+  createHistoryReader,
+} from "./operation-history/history-data-access";
 import { HISTORY_READER } from "./operation-history/history-reader";
 import { HistoryStore } from "./operation-history/history-store";
 import {
@@ -26,6 +30,11 @@ import {
     {
       provide: HISTORY_READER,
       useFactory: createHistoryReader,
+      deps: [OWNER_SESSION],
+    },
+    {
+      provide: HISTORY_ACTIONS,
+      useFactory: createHistoryActions,
       deps: [OWNER_SESSION],
     },
     HistoryStore,

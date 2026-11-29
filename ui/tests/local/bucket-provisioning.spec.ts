@@ -1,5 +1,9 @@
 import { expect, type Page, test } from "@playwright/test";
-import { fixtureOwner } from "../../../scripts/bucket-review-fixtures.ts";
+import {
+  bucketReviewFixtureReader,
+  fixtureOwner,
+} from "../../../scripts/bucket-review-fixtures.ts";
+import type { BucketProvider } from "../../../src/application/bucket-provisioning/contract.ts";
 import {
   bucketProviderFixture,
   bucketProvisioningFixture,
@@ -11,6 +15,7 @@ import { expectNoAxeViolations } from "../axe";
 async function bindOwnerRoutes(
   page: Page,
   api: { fetch(request: Request): Promise<Response> },
+  loseCancellationReply = false,
 ) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -23,11 +28,60 @@ async function bindOwnerRoutes(
         ...(body === null ? {} : { body }),
       }),
     );
+    if (
+      loseCancellationReply &&
+      new URL(request.url()).pathname === "/api/history/cancel-provisioning"
+    ) {
+      expect(response.status).toBe(200);
+      await route.abort("connectionreset");
+      return;
+    }
     await route.fulfill({
       status: response.status,
       headers: Object.fromEntries(response.headers),
       body: await response.text(),
     });
+  });
+}
+
+/** Supply qualifying evidence through approval, then simulate recorded exhaustion. */
+async function fixtureWithHeadroomLoss(provider: BucketProvider) {
+  let lost = false;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        const requests = evidence.allowances.monthly?.requests.reading;
+        if (lost && requests) {
+          requests.used = 50_000;
+        }
+        return evidence;
+      },
+    },
+    provider,
+  );
+  return {
+    ...fixture,
+    setHeadroomLost(value: boolean) {
+      lost = value;
+    },
+  };
+}
+
+/** Approve through the actual owner controls and keep the saved operation link. */
+async function approveFromInfrastructure(page: Page, name: string) {
+  await page.goto("/");
+  await page.getByLabel("Owner access token").fill(fixtureOwner);
+  await page.getByRole("button", { name: "Connect" }).click();
+  const panel = page.getByRole("region", {
+    name: "Review a private OCI bucket",
+  });
+  await panel.getByRole("textbox", { name: "Bucket name" }).fill(name);
+  await panel.getByRole("button", { name: "Review plan" }).click();
+  await panel.getByRole("button", { name: "Approve bucket plan" }).click();
+  await expect(panel.getByText("Bucket provisioning approved.")).toBeVisible();
+  return panel.getByRole("link", {
+    name: "Open provisioning in Operation history",
   });
 }
 
@@ -126,6 +180,171 @@ test("the owner approves in Infrastructure and returns to verified presence and 
     await reopened.close();
     expect(fake.calls.map(({ action }) => action)).toEqual(["create", "get"]);
   } finally {
+    await fixture.close();
+  }
+});
+
+test("the owner sees waiting headroom in History and cancels before create", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await fixtureWithHeadroomLoss(fake.provider);
+  try {
+    const { api, schedule } = fixture.restart();
+    await bindOwnerRoutes(page, api, true);
+    const history = await approveFromInfrastructure(
+      page,
+      "Fixture.BrowserWaiting",
+    );
+    fixture.setHeadroomLost(true);
+    expect(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "idle" });
+
+    await history.click();
+    const selected = page.getByRole("region", { name: "Selected operation" });
+    await expect(selected).toContainText("Waiting for verified OCI headroom");
+    await expect(selected.getByText("0 / 160")).toBeVisible();
+    await expect(selected.getByText("0 / 40")).toBeVisible();
+    await expectNoAxeViolations(page);
+    await selected.getByRole("button", { name: "Cancel provisioning" }).click();
+    await expect(selected).toContainText(
+      "Provisioning cancelled before create",
+    );
+    await expect(
+      selected.getByRole("button", { name: "Cancel provisioning" }),
+    ).toHaveCount(0);
+    fixture.setHeadroomLost(false);
+    expect(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "idle" });
+    expect(fake.calls).toEqual([]);
+    await expect(
+      selected.getByText("Cancellation could not be confirmed."),
+    ).toHaveCount(0);
+    await expectNoAxeViolations(page);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("the History cancellation control expires before another schedule delivery", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await fixtureWithHeadroomLoss(fake.provider);
+  try {
+    const { api, schedule } = fixture.restart();
+    await bindOwnerRoutes(page, api);
+    await page.clock.install();
+    const history = await approveFromInfrastructure(
+      page,
+      "Fixture.BrowserExpiry",
+    );
+    fixture.setHeadroomLost(true);
+    expect(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({
+      phase: "idle",
+    });
+    await history.click();
+    const selected = page.getByRole("region", { name: "Selected operation" });
+    const cancel = selected.getByRole("button", {
+      name: "Cancel provisioning",
+    });
+    await expect(cancel).toBeEnabled();
+    await expect(selected).toContainText("Waiting for verified OCI headroom");
+    await page.clock.fastForward(15 * 60 * 1000 + 1000);
+    await expect(cancel).toHaveCount(0);
+    await expect(selected).toContainText("Provisioning approval expired");
+    await expect(
+      selected.getByRole("link", {
+        name: "Review the bucket in Infrastructure",
+      }),
+    ).toBeVisible();
+    await expect(selected.getByText("active", { exact: true })).toBeVisible();
+    const operation = new URL(page.url()).pathname.split("/").at(-1) ?? "";
+    await selected.getByRole("link", { name: "Back to inbox" }).click();
+    const row = page.getByRole("link").filter({ hasText: operation });
+    await expect(row).toContainText("Provisioning approval expired");
+    expect(fake.calls).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a confirmed cancellation stays visible while its History refresh fails", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await fixtureWithHeadroomLoss(fake.provider);
+  const refreshStarted = Promise.withResolvers<void>();
+  const allowFailure = Promise.withResolvers<void>();
+  try {
+    const { api, schedule } = fixture.restart();
+    await bindOwnerRoutes(page, api);
+    await page.clock.install();
+    const history = await approveFromInfrastructure(
+      page,
+      "Fixture.StaleCancellation",
+    );
+    fixture.setHeadroomLost(true);
+    expect(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({
+      phase: "idle",
+    });
+    await history.click();
+    const selected = page.getByRole("region", { name: "Selected operation" });
+    await expect(selected).toContainText("Waiting for verified OCI headroom");
+    const fetched = selected.getByText("Last fetched").locator("time");
+    const previouslyFetched = await fetched.getAttribute("datetime");
+    expect(previouslyFetched).toBeTruthy();
+    await page.clock.fastForward(1_000);
+    const detailPath = new URL(page.url()).pathname;
+    await page.route(
+      `**/api/history/${detailPath.split("/").at(-1)}`,
+      async (route) => {
+        refreshStarted.resolve();
+        await allowFailure.promise;
+        await route.fulfill({ status: 503 });
+      },
+      { times: 1 },
+    );
+
+    const cancel = selected.getByRole("button", {
+      name: "Cancel provisioning",
+    });
+    await cancel.click();
+    await refreshStarted.promise;
+    await expect(selected).toContainText(
+      "Provisioning cancelled before create",
+    );
+    await expect(page.locator("#history-detail-updates")).toHaveText(
+      "Provisioning cancelled before create.",
+    );
+    await expect(cancel).toHaveCount(0);
+    await expect(selected).not.toContainText("resume this plan");
+    await expect(selected).not.toContainText("Cancelled at");
+    await expect(fetched).toHaveAttribute("datetime", previouslyFetched ?? "");
+    allowFailure.resolve();
+    await expect(selected).toContainText("Operation details are unavailable");
+    await expect(selected).toContainText(
+      "Provisioning cancelled before create",
+    );
+    await expect(selected.getByText("active", { exact: true })).toBeVisible();
+    await expect(fetched).toHaveAttribute("datetime", previouslyFetched ?? "");
+
+    await selected.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(selected.getByText("failed", { exact: true })).toBeVisible();
+    await expect(selected).toContainText("Cancelled at");
+    await expect(fetched).not.toHaveAttribute(
+      "datetime",
+      previouslyFetched ?? "",
+    );
+    expect(fake.calls).toEqual([]);
+  } finally {
+    allowFailure.resolve();
     await fixture.close();
   }
 });

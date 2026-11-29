@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { BucketPlanReview } from "../../../contracts/bucket-review.ts";
+import {
+  type BucketPlanReview,
+  bucketExecutionWindowMs,
+} from "../../../contracts/bucket-review.ts";
 import type {
   RequestActivity,
   ReviewEvidence,
@@ -9,7 +12,7 @@ import { isStorageTarget } from "../oci-storage/contract.ts";
 import {
   type BucketScope,
   type ProvisioningStore,
-  type SavedBucketPlan,
+  type QualifyCreation,
   type ScopedBucketReviewEvidence,
   type ScopedBucketReviewReader,
   sameBucketScope,
@@ -79,33 +82,31 @@ export function bucketProvisioning(
     return source;
   }
 
-  /** Requalify original and current evidence at the admission or dispatch gate. */
-  async function qualifies(
-    plan: SavedBucketPlan,
-    now: number,
+  /** Reuse the ordinary allowance and name gate with the current shared request ledger. */
+  function evaluate(
+    name: string,
+    evidence: ScopedBucketReviewEvidence,
     activity: RequestActivity,
+    now: number,
   ) {
-    let expiresAt = Date.parse(plan.expiresAt);
-    if (
-      expiresAt <= now ||
-      !sameBucketScope(plan.scope, scope) ||
-      !matchesEvidence(plan.name, plan.evidence)
-    )
-      return null;
-    const current = await read(plan.name, now);
-    for (const evidence of [plan.evidence, current]) {
-      const review = await reviewBucket(
-        plan.name,
-        {
-          read: async () => withLedger(evidence, activity),
-        },
-        () => now,
-      );
-      if (review.kind !== "plan" || review.validUntil === null) return null;
-      expiresAt = Math.min(expiresAt, Date.parse(review.validUntil));
-    }
-    return expiresAt;
+    return reviewBucket(
+      name,
+      { read: async () => withLedger(evidence, activity) },
+      () => now,
+    );
   }
+
+  /** Only current saved evidence can grant a dispatch. Scheduled delivery handles read and validation failures. */
+  const qualifies: QualifyCreation = async (plan, now, activity) => {
+    if (!sameBucketScope(plan.scope, scope)) return { kind: "changed" };
+    const current = await evidenceReader.read(plan.name, now);
+    if (!matchesEvidence(plan.name, current)) return { kind: "changed" };
+    const review = await evaluate(plan.name, current, activity, now);
+    if (review.kind !== "plan") return { kind: "changed" };
+    return review.validUntil === null
+      ? { kind: "waiting" }
+      : { kind: "qualified", deadline: Date.parse(review.validUntil) };
+  };
 
   return {
     qualifies,
@@ -118,33 +119,37 @@ export function bucketProvisioning(
         if (existing)
           return { kind: "history", name, operation: existing.operation };
         const evidence = await read(name, view.now);
-        const review = await reviewBucket(
+        const review = await evaluate(
           name,
-          {
-            read: async () =>
-              withLedger(
-                name === "." || name === ".."
-                  ? { ...evidence, bucket: null }
-                  : evidence,
-                view.activity,
-              ),
-          },
-          () => view.now,
+          name === "." || name === ".."
+            ? { ...evidence, bucket: null }
+            : evidence,
+          view.activity,
+          view.now,
         );
         if (review.kind !== "plan" || review.validUntil === null) return review;
         const id = randomUUID();
+        const executionExpiresAt = new Date(
+          view.now + bucketExecutionWindowMs,
+        ).toISOString();
         await view.savePlan({
           id,
           name,
           scope,
           reviewedAt: review.reviewedAt,
           expiresAt: review.validUntil,
+          executionExpiresAt,
           evidence,
           reviewedActivity: view.activity,
         });
         return {
           ...review,
-          approval: { id, namespace: scope.namespace, region: scope.region },
+          approval: {
+            id,
+            namespace: scope.namespace,
+            region: scope.region,
+            executionExpiresAt,
+          },
         };
       });
     },
@@ -156,10 +161,35 @@ export function bucketProvisioning(
         if (receipt) return receipt;
         const plan = await view.plan(id);
         if (!plan || (await view.existing(plan.name))) return null;
-        const evidenceDeadline = await qualifies(plan, view.now, view.activity);
-        return evidenceDeadline === null
-          ? null
-          : view.accept(plan, evidenceDeadline);
+        if (
+          !sameBucketScope(plan.scope, scope) ||
+          !matchesEvidence(plan.name, plan.evidence) ||
+          Date.parse(plan.expiresAt) <= view.now ||
+          Date.parse(plan.executionExpiresAt) <= view.now
+        )
+          return null;
+        const original = await evaluate(
+          plan.name,
+          plan.evidence,
+          view.activity,
+          view.now,
+        );
+        if (original.kind !== "plan" || original.validUntil === null)
+          return null;
+        const current = await evaluate(
+          plan.name,
+          await read(plan.name, view.now),
+          view.activity,
+          view.now,
+        );
+        if (current.kind !== "plan" || current.validUntil === null) return null;
+        return view.accept(
+          plan,
+          Math.min(
+            Date.parse(original.validUntil),
+            Date.parse(current.validUntil),
+          ),
+        );
       });
     },
   };

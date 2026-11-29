@@ -43,7 +43,11 @@ interface OperationRow {
     | "created"
     | "succeeded"
     | "failed"
-    | "uncertain";
+    | "uncertain"
+    | "waiting"
+    | "expired"
+    | "changed"
+    | "cancelled";
   region: string;
   namespace: string;
   approved_at: Date;
@@ -57,7 +61,7 @@ interface OperationRow {
 
 const { operation: normalLimit, cleanup: cleanupLimit } = bucketRequestLimits;
 const operationProjection = `
-  SELECT o.*, p.region, p.namespace, p.expires_at,
+  SELECT o.*, p.region, p.namespace, p.execution_expires_at AS expires_at,
     r.spent, r.unresolved, r.mutations
   FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
   CROSS JOIN LATERAL (
@@ -68,15 +72,16 @@ const operationProjection = `
   ) r
 `;
 const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
-  p.reviewed_at, p.expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
+  p.reviewed_at, p.expires_at, p.execution_expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
 /** Raw plan fields read only from the configured scope. PostgreSQL returns timestamps as Dates. */
 type SavedPlanRow = Omit<
   SavedBucketPlan,
-  "reviewedAt" | "expiresAt" | "scope"
+  "reviewedAt" | "expiresAt" | "executionExpiresAt" | "scope"
 > &
   BucketScope & {
     reviewed_at: Date;
     expires_at: Date;
+    execution_expires_at: Date;
   };
 
 /** Convert PostgreSQL timestamps into the saved evidence vocabulary. */
@@ -94,24 +99,40 @@ function savedPlan(row: SavedPlanRow): SavedBucketPlan {
     reviewedActivity: row.reviewedActivity,
     reviewedAt: row.reviewed_at.toISOString(),
     expiresAt: row.expires_at.toISOString(),
+    executionExpiresAt: row.execution_expires_at.toISOString(),
   };
 }
 
-const ongoing = "('queued', 'creating', 'created', 'uncertain')";
+const preDispatch = "('queued', 'waiting')";
+const ongoing = "('queued', 'waiting', 'creating', 'created', 'uncertain')";
+const retained =
+  "('queued', 'waiting', 'creating', 'created', 'uncertain', 'succeeded')";
+const maxEvidenceChecks = 30;
+const evidenceIntervalMs = 30_000;
 
 /** Project current state through the pre-existing History contract. */
 function history(row: OperationRow): HistoryDetail {
+  const { state } = row;
+  const requiresApproval = state === "changed" || state === "expired";
+  const cancelled = state === "cancelled";
+  const provisioning =
+    state === "queued" || state === "waiting" || requiresApproval || cancelled
+      ? { state, changedAt: row.changed_at.toISOString() }
+      : undefined;
   return {
     operation: row.id,
     kind: "bucket-provisioning",
+    ...(provisioning ? { provisioning } : {}),
     startedAt: row.approved_at.toISOString(),
     expiresAt: row.expires_at.toISOString(),
     outcome:
-      row.state === "succeeded" || row.state === "failed"
-        ? row.state
-        : row.state === "uncertain"
+      state === "succeeded"
+        ? "succeeded"
+        : state === "uncertain"
           ? "needs-reconciliation"
-          : "active",
+          : requiresApproval || cancelled || state === "failed"
+            ? "failed"
+            : "active",
     phase: row.spent ? "bucket" : null,
     pendingUpload: false,
     cleanupRequested: false,
@@ -160,7 +181,7 @@ async function activity(
   const { periodStart } = usagePeriod(now);
   const { rows: reserves } = await sql.query<{ id: string; state: string }>(
     `SELECT id, state FROM berth_bucket.operation WHERE tenancy = $1
-      AND removed_at IS NULL AND state <> 'failed' AND id IS DISTINCT FROM $2::uuid LIMIT 100001`,
+      AND removed_at IS NULL AND state IN ${retained} AND id IS DISTINCT FROM $2::uuid LIMIT 100001`,
     [tenancy, exclude],
   );
   const { rows } = await sql.query<{
@@ -239,13 +260,32 @@ export function postgresBucketProvisioning(
   async function expire(sql: BucketDatabase): Promise<void> {
     await sql.query(
       `UPDATE berth_bucket.operation o SET
-          state = CASE WHEN state = 'queued' THEN 'failed' ELSE 'uncertain' END,
-          changed_at = clock_timestamp(), lease = NULL, lease_until = NULL
+          state = CASE WHEN state IN ${preDispatch} THEN 'expired' ELSE 'uncertain' END,
+          changed_at = clock_timestamp(), lease = NULL, lease_until = NULL, next_check_at = NULL
         FROM berth_bucket.plan p WHERE p.id = o.plan AND o.tenancy = $1
-          AND (o.state IN ('queued', 'creating', 'created') AND p.expires_at <= clock_timestamp()
+          AND (o.state IN ('queued', 'waiting', 'creating', 'created') AND p.execution_expires_at <= clock_timestamp()
             OR o.state IN ('creating', 'created') AND o.lease_until <= clock_timestamp()
               AND EXISTS (SELECT FROM berth_bucket.request WHERE operation = o.id AND charged_at IS NULL))`,
       [tenancy],
+    );
+  }
+
+  /** Stop or defer this exact undispatched claim after rechecking the execution deadline under the lock. */
+  async function deferCreation(
+    sql: BucketDatabase,
+    claim: BucketClaim,
+    state: "waiting" | "changed",
+  ): Promise<void> {
+    await sql.query(
+      `WITH checked AS (SELECT clock_timestamp() AS now)
+        UPDATE berth_bucket.operation o SET
+          state = CASE WHEN p.execution_expires_at <= checked.now THEN 'expired' ELSE $3 END,
+          changed_at = checked.now, lease = NULL, lease_until = NULL,
+          next_check_at = CASE WHEN $3 = 'waiting' AND p.execution_expires_at > checked.now
+            THEN LEAST(p.execution_expires_at, checked.now + $4::integer * interval '1 millisecond') END
+        FROM berth_bucket.plan p, checked
+        WHERE p.id = o.plan AND o.id = $1 AND o.lease = $2 AND o.state IN ${preDispatch}`,
+      [claim.operation, claim.lease, state, evidenceIntervalMs],
     );
   }
 
@@ -267,7 +307,7 @@ export function postgresBucketProvisioning(
           async existing(name) {
             const result = await sql.query<OperationRow>(
               operationProjection +
-                `WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.state <> 'failed'
+                `WHERE o.tenancy = $1 AND o.name = $2 AND o.removed_at IS NULL AND o.state IN ${retained}
                   AND (p.namespace, p.region, p.compartment) = ($3,$4,$5)`,
               [tenancy, name, namespace, region, compartment],
             );
@@ -283,8 +323,8 @@ export function postgresBucketProvisioning(
             if (!sameBucketScope(plan.scope, scope))
               throw Error("Unexpected saved plan target");
             await sql.query(
-              `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, evidence, reviewed_activity)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
               [
                 plan.id,
                 plan.scope.tenancy,
@@ -294,6 +334,7 @@ export function postgresBucketProvisioning(
                 plan.name,
                 plan.reviewedAt,
                 plan.expiresAt,
+                plan.executionExpiresAt,
                 plan.evidence,
                 plan.reviewedActivity,
               ],
@@ -326,7 +367,7 @@ export function postgresBucketProvisioning(
               `INSERT INTO berth_bucket.operation (plan, tenancy, name)
                 SELECT id, tenancy, name FROM berth_bucket.plan WHERE id = $1
                   AND (tenancy, namespace, region, compartment) = ($2,$3,$4,$5)
-                  AND name = $6 AND LEAST(expires_at, $7::timestamptz) > clock_timestamp()
+                  AND name = $6 AND LEAST(expires_at, execution_expires_at, $7::timestamptz) > clock_timestamp()
                 ON CONFLICT DO NOTHING RETURNING id`,
               [
                 plan.id,
@@ -344,6 +385,31 @@ export function postgresBucketProvisioning(
         });
       });
     },
+    /** Use the same tenancy lock as reserve. A lease alone grants no possible send. */
+    cancel(operation) {
+      return transaction(async (sql) => {
+        const parameters = [operation, tenancy, namespace, region, compartment];
+        const changed = await sql.query(
+          `UPDATE berth_bucket.operation o SET
+              state = 'cancelled', changed_at = clock_timestamp(),
+              lease = NULL, lease_until = NULL, next_check_at = NULL
+            FROM berth_bucket.plan p WHERE p.id = o.plan AND o.id = $1
+              AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
+              AND o.state IN ${preDispatch} AND p.execution_expires_at > clock_timestamp()
+              AND NOT EXISTS (SELECT FROM berth_bucket.request r
+                WHERE r.operation = o.id AND r.action = 'create')`,
+          parameters,
+        );
+        if (changed.rowCount === 1) return true;
+        const replay = await sql.query(
+          `SELECT o.id FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
+            WHERE o.id = $1 AND (p.tenancy, p.namespace, p.region, p.compartment) = ($2,$3,$4,$5)
+              AND o.state = 'cancelled'`,
+          parameters,
+        );
+        return replay.rowCount === 1;
+      });
+    },
     /** Deduplicate the gateway delivery and allocate authority only for an eligible queued phase. */
     claim(delivery) {
       return transaction(async (sql) => {
@@ -355,13 +421,17 @@ export function postgresBucketProvisioning(
         if (!receipt.rowCount) return null;
         const result = await sql.query<BucketClaim>(
           `UPDATE berth_bucket.operation o SET lease = gen_random_uuid(),
-              lease_until = LEAST(p.expires_at, clock_timestamp() + $5::integer * interval '1 millisecond')
+              lease_until = LEAST(p.execution_expires_at, clock_timestamp() + $5::integer * interval '1 millisecond'),
+              evidence_checks = o.evidence_checks + CASE WHEN o.state IN ${preDispatch} THEN 1 ELSE 0 END
             FROM berth_bucket.plan p WHERE p.id = o.plan
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
               AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
-              AND o.state IN ('queued', 'created') AND p.expires_at > clock_timestamp()
+              AND p.execution_expires_at > clock_timestamp()
+              AND (o.state = 'created' OR
+                (o.state IN ${preDispatch} AND o.evidence_checks < $6
+                  AND (o.next_check_at IS NULL OR o.next_check_at <= clock_timestamp())))
             RETURNING o.id AS operation, o.lease`,
-          [tenancy, namespace, region, compartment, leaseMs],
+          [tenancy, namespace, region, compartment, leaseMs, maxEvidenceChecks],
         );
         return result.rows[0] ?? null;
       });
@@ -374,7 +444,7 @@ export function postgresBucketProvisioning(
             FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
             WHERE o.id = $1 AND o.lease = $2 AND o.lease_until > clock_timestamp()
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($3,$4,$5,$6)
-              AND o.state = 'queued'`,
+              AND o.state IN ${preDispatch}`,
           [
             claim.operation,
             claim.lease,
@@ -385,21 +455,13 @@ export function postgresBucketProvisioning(
           ],
         );
         const plan = pending.rows[0];
-        const evidenceDeadline = plan
+        const qualification = plan
           ? await qualifies(
               savedPlan(plan),
               plan.now.getTime(),
               await activity(sql, tenancy, plan.now.getTime(), claim.operation),
             )
           : null;
-        if (plan && evidenceDeadline === null) {
-          await sql.query(
-            `UPDATE berth_bucket.operation SET state = 'failed', changed_at = clock_timestamp(), lease = NULL, lease_until = NULL
-              WHERE id = $1 AND lease = $2 AND state = 'queued' AND lease_until > clock_timestamp()`,
-            [claim.operation, claim.lease],
-          );
-          return null;
-        }
         // The scheduler subtracts monotonic elapsed time from before the reservation transaction.
         const result = await sql.query<{
           id: string;
@@ -411,13 +473,15 @@ export function postgresBucketProvisioning(
         }>(
           `WITH claimed AS (
             UPDATE berth_bucket.operation o SET
-              state = CASE WHEN state = 'queued' THEN 'creating' ELSE state END,
+              state = CASE WHEN state IN ${preDispatch} THEN 'creating' ELSE state END,
+              next_check_at = NULL,
               changed_at = clock_timestamp(),
               lease_until = LEAST(o.lease_until, $7::timestamptz)
             FROM berth_bucket.plan p WHERE p.id = o.plan AND o.id = $1 AND o.lease = $2
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($3,$4,$5,$6)
-              AND o.state IN ('queued', 'created') AND o.lease_until > clock_timestamp()
-              AND LEAST(p.expires_at, $7::timestamptz) > clock_timestamp()
+              AND (o.state = 'created' OR (o.state IN ${preDispatch} AND $7::timestamptz IS NOT NULL))
+              AND o.lease_until > clock_timestamp()
+              AND LEAST(p.execution_expires_at, $7::timestamptz) > clock_timestamp()
               AND (SELECT count(*) FROM berth_bucket.request WHERE operation = o.id) < p.normal_limit
               AND NOT EXISTS (SELECT FROM berth_bucket.request WHERE operation = o.id AND charged_at IS NULL)
             RETURNING o.id, o.name, o.instance, o.provider_id, o.lease_until, o.state
@@ -436,10 +500,19 @@ export function postgresBucketProvisioning(
             namespace,
             region,
             compartment,
-            evidenceDeadline === null ? null : new Date(evidenceDeadline),
+            qualification?.kind === "qualified"
+              ? new Date(qualification.deadline)
+              : null,
           ],
         );
         const row = result.rows[0];
+        if (!row && qualification) {
+          await deferCreation(
+            sql,
+            claim,
+            qualification.kind === "changed" ? "changed" : "waiting",
+          );
+        }
         return row
           ? {
               id: row.id,
@@ -472,7 +545,7 @@ export function postgresBucketProvisioning(
             FROM berth_bucket.request r, berth_bucket.plan p
             WHERE r.operation = o.id AND p.id = o.plan AND o.id = $1 AND o.lease = $2
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($6,$7,$8,$9)
-              AND o.lease_until > clock_timestamp() AND p.expires_at > clock_timestamp()
+              AND o.lease_until > clock_timestamp() AND p.execution_expires_at > clock_timestamp()
               AND r.lease = $2 AND r.id = $3 AND r.action = $4 AND r.charged_at IS NULL
               AND (r.action = 'create' AND o.state = 'creating' AND o.provider_id IS NULL
                 OR r.action = 'get' AND o.state = 'created' AND ($5::text IS NULL OR o.provider_id = $5))`,

@@ -20,3 +20,6 @@ export function readBucketReviewName(url: URL): string | null {
 
 /** Explicit owner approval exists only on the locally qualified action surface. */
 export const bucketApprovalPath = "/api/inventory/bucket-approval";
+
+/** The local owner can withdraw pending provisioning by operation identity from History. */
+export const bucketCancellationPath = "/api/history/cancel-provisioning";

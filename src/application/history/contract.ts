@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import {
+  bucketProvisioningStates,
   isOperationId,
   validTimestamp,
 } from "../../../contracts/history-fields.ts";
@@ -20,6 +21,12 @@ const budget = Schema.Struct({
 const record = Schema.Struct({
   operation: operationId,
   kind: Schema.optionalKey(Schema.Literal("bucket-provisioning")),
+  provisioning: Schema.optionalKey(
+    Schema.Struct({
+      state: Schema.Literals(bucketProvisioningStates),
+      changedAt: timestamp,
+    }),
+  ),
   startedAt: timestamp,
   expiresAt: timestamp,
   outcome: Schema.Literals([
@@ -48,10 +55,12 @@ const record = Schema.Struct({
     Schema.makeFilter(({ requests, mutations }) => mutations <= requests),
   ),
 }).check(
-  Schema.makeFilter(({ kind, budgets }) =>
+  Schema.makeFilter(({ kind, budgets, provisioning }) =>
     kind === "bucket-provisioning"
       ? budgets.monitoring === undefined && budgets.neon === undefined
-      : budgets.monitoring !== undefined && budgets.neon !== undefined,
+      : provisioning === undefined &&
+        budgets.monitoring !== undefined &&
+        budgets.neon !== undefined,
   ),
 );
 const page = Schema.Struct({

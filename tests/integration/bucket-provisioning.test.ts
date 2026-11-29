@@ -16,6 +16,7 @@ const origin = "http://127.0.0.1";
 const bucketName = "Fixture.Provisioned";
 const reviewPath = "/api/inventory/bucket-review";
 const approvalPath = "/api/inventory/bucket-approval";
+const cancelPath = "/api/history/cancel-provisioning";
 
 /** Requests use the same bearer and same-origin contract as Infrastructure. */
 function ownerRequest(path: string, body?: unknown) {
@@ -66,13 +67,14 @@ test("owner approval is durable and opens the same operation for repeated approv
 async function offer(
   api: { fetch(request: Request): Promise<Response> },
   name = bucketName,
+  namespace = fixtureBucketScope.namespace,
 ) {
   const response = await api.fetch(ownerRequest(`${reviewPath}?name=${name}`));
   assert.equal(response.status, 200);
   const plan = await response.json();
   assert.equal(plan.kind, "plan");
   assert.deepEqual(plan.blockers, []);
-  assert.equal(plan.approval.namespace, "bucketReviewFixture");
+  assert.equal(plan.approval.namespace, namespace);
   return plan;
 }
 
@@ -122,7 +124,7 @@ test("a restarted hosted delivery verifies the exact bucket with a protected res
   const receipt = await approval.json();
   assert.equal(
     (await detail(api, receipt.operation)).expiresAt,
-    plan.validUntil,
+    plan.approval.executionExpiresAt,
   );
   assert.equal(
     (
@@ -175,7 +177,9 @@ test("a restarted hosted delivery verifies the exact bucket with a protected res
     cleanup: { used: 0, limit: 40 },
   });
   assert.deepEqual(result.unresolved, { requests: 0, mutations: 0 });
-  await delay(Math.max(0, Date.parse(plan.validUntil) - Date.now()) + 50);
+  fixture.advanceClock(
+    Date.parse(plan.approval.executionExpiresAt) - Date.now() + 1,
+  );
   assert.equal(
     (await (await restarted.schedule.fetch(bucketScheduleRequest())).json())
       .phase,
@@ -285,6 +289,56 @@ test("an expired committed claim holds the tenancy slot and rejects same-name an
     fake.calls.map(({ action }) => action),
     ["create"],
   );
+});
+
+test("a committed create reservation wins against cancellation while the provider response is pending", async (t) => {
+  const fake = bucketProviderFixture();
+  const dispatched = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal) {
+      dispatched.resolve();
+      await release.promise;
+      return fake.provider.create(target, configuration, signal);
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const receipt = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  const pending = schedule.fetch(bucketScheduleRequest());
+  try {
+    await Promise.race([
+      dispatched.promise,
+      pending.then((response) => {
+        assert.fail(
+          `Schedule finished before the committed send (${response.status})`,
+        );
+      }),
+    ]);
+    const cancel = await fixture
+      .restart()
+      .api.fetch(ownerRequest(cancelPath, { operation: receipt.operation }));
+    assert.equal(cancel.status, 409);
+    assert.deepEqual(await cancel.json(), { kind: "rejected" });
+    assert.deepEqual((await detail(api, receipt.operation)).unresolved, {
+      requests: 1,
+      mutations: 1,
+    });
+    assert.deepEqual(fake.calls, []);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.deepEqual(await (await pending).json(), { phase: "created" });
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "verified" },
+  );
+  assert.equal((await detail(api, receipt.operation)).outcome, "succeeded");
 });
 
 test("fresh plans cannot claim protected cleanup capacity or reuse old post-cutoff headroom", async (t) => {
@@ -437,7 +491,386 @@ test("a qualified approval never commits create after the current allowance stop
     (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
     "idle",
   );
-  assert.equal((await detail(api, receipt.operation)).outcome, "failed");
+  const record = await detail(api, receipt.operation);
+  assert.equal(record.outcome, "active");
+  assert.equal(record.provisioning.state, "waiting");
+  assert.deepEqual(record.budgets, {
+    normal: { used: 0, limit: 160 },
+    cleanup: { used: 0, limit: 40 },
+  });
+  const restarted = fixture.restart();
+  assert.deepEqual(await detail(restarted.api, receipt.operation), record);
+  const review = await restarted.api.fetch(
+    ownerRequest(`${reviewPath}?name=${bucketName}`),
+  );
+  assert.deepEqual(await review.json(), {
+    kind: "history",
+    name: bucketName,
+    operation: receipt.operation,
+  });
+  assert.deepEqual(fake.calls, []);
+});
+
+test("expired and malformed evidence wait on the original cadence without committing a request", async (t) => {
+  const fake = bucketProviderFixture();
+  let fixture: Awaited<ReturnType<typeof bucketProvisioningFixture>>;
+  let mode: "current" | "ages-during-read" | "malformed" = "current";
+  let reads = 0;
+  fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        reads++;
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        if (mode === "ages-during-read" && evidence.requests) {
+          evidence.requests.observedAt = new Date(now - 899_250).toISOString();
+          evidence.requests.dispatches = [];
+          fixture.advanceClock(1_000);
+        }
+        if (mode === "malformed" && evidence.requests) {
+          Object.assign(evidence.requests, { dispatches: null });
+        }
+        return evidence;
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const accepted = await api.fetch(
+    ownerRequest(approvalPath, { plan: approval.id }),
+  );
+  assert.equal(accepted.status, 200);
+  const { operation } = await accepted.json();
+  for (const next of ["ages-during-read", "malformed"] as const) {
+    mode = next;
+    const before = reads;
+    const delivery = await schedule.fetch(bucketScheduleRequest());
+    assert.equal(delivery.status, 200);
+    assert.deepEqual(await delivery.json(), { phase: "idle" });
+    const record = await detail(api, operation);
+    assert.equal(record.provisioning.state, "waiting");
+    assert.equal(record.expiresAt, approval.executionExpiresAt);
+    assert.deepEqual(record.budgets, {
+      normal: { used: 0, limit: 160 },
+      cleanup: { used: 0, limit: 40 },
+    });
+    assert.equal(reads, before + 1);
+    const early = await schedule.fetch(bucketScheduleRequest());
+    assert.deepEqual(await early.json(), { phase: "idle" });
+    assert.equal(reads, before + 1);
+    fixture.advanceClock(30_001);
+  }
+  assert.deepEqual(fake.calls, []);
+  mode = "current";
+  const renewed = await schedule.fetch(bucketScheduleRequest());
+  assert.deepEqual(await renewed.json(), { phase: "created" });
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    ["create"],
+  );
+});
+
+test("a stalled evidence read releases the pre-create boundary for owner cancellation", async (t) => {
+  const fake = bucketProviderFixture();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let stall = false;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        if (stall) {
+          started.resolve();
+          await resume.promise;
+        }
+        return bucketReviewFixtureReader.read(name, now);
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const accepted = await api.fetch(
+    ownerRequest(approvalPath, { plan: approval.id }),
+  );
+  assert.equal(accepted.status, 200);
+  const { operation } = await accepted.json();
+  stall = true;
+  const delivery = schedule.fetch(bucketScheduleRequest());
+  try {
+    await Promise.race([
+      started.promise,
+      delivery.then(() =>
+        assert.fail("The delivery never checked saved evidence"),
+      ),
+    ]);
+    const cancelled = await api.fetch(ownerRequest(cancelPath, { operation }));
+    assert.equal(cancelled.status, 200);
+    assert.deepEqual(await cancelled.json(), { kind: "cancelled" });
+    assert.equal(
+      (await detail(api, operation)).provisioning.state,
+      "cancelled",
+    );
+  } finally {
+    resume.resolve();
+    await delivery;
+  }
+  assert.deepEqual(await (await delivery).json(), { phase: "idle" });
+  assert.deepEqual(fake.calls, []);
+});
+
+test("cancellation from History wins after an executor claim but before a create reservation", async (t) => {
+  const fake = bucketProviderFixture();
+  const claimed = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart({
+    async beforeReservation() {
+      claimed.resolve();
+      await resume.promise;
+    },
+  });
+  const { approval } = await offer(api);
+  const receipt = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  const pending = schedule.fetch(bucketScheduleRequest());
+  try {
+    await Promise.race([
+      claimed.promise,
+      pending.then((response) => {
+        assert.fail(
+          `Schedule finished before reservation (${response.status})`,
+        );
+      }),
+    ]);
+    const cancel = () =>
+      ownerRequest(cancelPath, { operation: receipt.operation });
+    const wrongBearer = cancel();
+    wrongBearer.headers.set("authorization", `Bearer ${"a".repeat(40)}`);
+    assert.equal((await api.fetch(wrongBearer)).status, 401);
+    const foreignOrigin = cancel();
+    foreignOrigin.headers.set("origin", "https://foreign.invalid");
+    assert.equal((await api.fetch(foreignOrigin)).status, 403);
+    assert.equal(
+      (
+        await api.fetch(
+          ownerRequest(cancelPath, {
+            operation: receipt.operation,
+            extra: true,
+          }),
+        )
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await fixture
+          .restart({
+            storeScope: { ...fixtureBucketScope, namespace: "otherFixture" },
+          })
+          .api.fetch(cancel())
+      ).status,
+      409,
+    );
+    assert.equal(
+      (await fixture.restart({ writeAsReader: true }).api.fetch(cancel()))
+        .status,
+      503,
+    );
+    const result = await fixture.restart().api.fetch(cancel());
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { kind: "cancelled" });
+    const record = await detail(api, receipt.operation);
+    assert.equal(record.provisioning.state, "cancelled");
+    assert.equal(record.outcome, "failed");
+    assert.equal(record.budgets.normal.used, 0);
+    const replay = await api.fetch(cancel());
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await detail(api, receipt.operation), record);
+    assert.deepEqual(
+      await (
+        await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+      ).json(),
+      receipt,
+    );
+  } finally {
+    resume.resolve();
+    await pending;
+  }
+  assert.deepEqual(await (await pending).json(), { phase: "idle" });
+  assert.deepEqual(fake.calls, []);
+  assert.notEqual((await offer(api)).approval.id, approval.id);
+});
+
+test("a restarted scheduler resumes the same approved plan with renewed saved evidence", async (t) => {
+  const fake = bucketProviderFixture();
+  let rechecks = 0;
+  let dropHeadroom = false;
+  let evidenceUnavailable = false;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        rechecks++;
+        if (evidenceUnavailable)
+          throw Error("Synthetic evidence reader interruption");
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        const reading = evidence.allowances.monthly?.requests.reading;
+        if (reading && dropHeadroom) {
+          reading.used = 50_000;
+        }
+        return evidence;
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const plan = await offer(api);
+  const accepted = await api.fetch(
+    ownerRequest(approvalPath, { plan: plan.approval.id }),
+  );
+  assert.equal(accepted.status, 200);
+  const { operation } = await accepted.json();
+  dropHeadroom = true;
+  const delivery = bucketScheduleRequest();
+  const duplicate = delivery.clone();
+  const beforeWaiting = rechecks;
+  assert.deepEqual(await (await schedule.fetch(delivery)).json(), {
+    phase: "idle",
+  });
+  assert.equal(rechecks, beforeWaiting + 1);
+  const waiting = await detail(api, operation);
+  assert.equal(waiting.provisioning.state, "waiting");
+  assert.equal(waiting.expiresAt, plan.approval.executionExpiresAt);
+  dropHeadroom = false;
+  const restarted = fixture.restart();
+  for (const next of [
+    duplicate,
+    bucketScheduleRequest(),
+    bucketScheduleRequest(),
+  ]) {
+    assert.deepEqual(await (await restarted.schedule.fetch(next)).json(), {
+      phase: "idle",
+    });
+  }
+  assert.equal(rechecks, beforeWaiting + 1);
+  assert.equal(fake.calls.length, 0);
+
+  evidenceUnavailable = true;
+  fixture.advanceClock(31_000);
+  assert.deepEqual(
+    await (await restarted.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  const delayed = await detail(api, operation);
+  assert.equal(delayed.provisioning.state, "waiting");
+  assert.equal(delayed.budgets.normal.used, 0);
+  assert.equal(rechecks, beforeWaiting + 2);
+  evidenceUnavailable = false;
+  const afterReviewExpiry = Date.parse(plan.validUntil) + 31_000;
+  assert.ok(afterReviewExpiry < Date.parse(waiting.expiresAt));
+  fixture.advanceClock(afterReviewExpiry - Date.now() - 31_000);
+  assert.deepEqual(
+    await (await restarted.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "created" },
+  );
+  assert.deepEqual(
+    await (await restarted.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "verified" },
+  );
+  const completed = await detail(api, operation);
+  assert.equal(completed.outcome, "succeeded");
+  assert.equal(completed.expiresAt, waiting.expiresAt);
+  assert.deepEqual(completed.budgets, {
+    normal: { used: 2, limit: 160 },
+    cleanup: { used: 0, limit: 40 },
+  });
+  assert.deepEqual(
+    fake.calls.map(({ action, target }) => [
+      action,
+      target.name,
+      target.namespace,
+    ]),
+    [
+      ["create", bucketName, fixtureBucketScope.namespace],
+      ["get", bucketName, fixtureBucketScope.namespace],
+    ],
+  );
+});
+
+test("an old approval retains its original deadline when the waiting ledger is installed", async (t) => {
+  const fake = bucketProviderFixture();
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const operation = "10000000-0000-4000-8000-000000000003";
+  const fixture = await bucketProvisioningFixture(
+    undefined,
+    fake.provider,
+    20_000,
+    {
+      operation,
+      name: bucketName,
+      expiresAt,
+    },
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  assert.equal((await detail(api, operation)).expiresAt, expiresAt);
+  fixture.advanceClock(60_001);
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  const record = await detail(api, operation);
+  assert.equal(record.expiresAt, expiresAt);
+  assert.equal(record.provisioning.state, "expired");
+  assert.equal(record.budgets.normal.used, 0);
+  assert.deepEqual(fake.calls, []);
+});
+
+test("waiting stops checking evidence at the cap and expires at the retained deadline", async (t) => {
+  const fake = bucketProviderFixture();
+  const expiresAt = new Date(Date.now() + 1_200_000).toISOString();
+  const operation = "10000000-0000-4000-8000-000000000004";
+  let checks = 0;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        checks++;
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        return { ...evidence, requests: null };
+      },
+    },
+    fake.provider,
+    20_000,
+    { operation, name: bucketName, expiresAt },
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  for (let expected = 1; expected <= 30; expected++) {
+    const delivery = await schedule.fetch(bucketScheduleRequest());
+    assert.deepEqual(await delivery.json(), { phase: "idle" });
+    assert.equal(checks, expected);
+    fixture.advanceClock(30_001);
+  }
+  const waiting = await detail(api, operation);
+  assert.equal(waiting.provisioning.state, "waiting");
+  assert.equal(waiting.expiresAt, expiresAt);
+  const due = await schedule.fetch(bucketScheduleRequest());
+  assert.deepEqual(await due.json(), { phase: "idle" });
+  assert.equal(checks, 30);
+  assert.deepEqual(await detail(api, operation), waiting);
+
+  fixture.advanceClock(300_001);
+  const expiredDelivery = await schedule.fetch(bucketScheduleRequest());
+  assert.deepEqual(await expiredDelivery.json(), { phase: "idle" });
+  const expired = await detail(api, operation);
+  assert.equal(expired.provisioning.state, "expired");
+  assert.equal(expired.expiresAt, expiresAt);
+  assert.deepEqual(expired.budgets, waiting.budgets);
+  assert.equal(checks, 30);
   assert.deepEqual(fake.calls, []);
 });
 
@@ -468,13 +901,25 @@ test("expiry of a queued authorization spends zero requests and makes the name r
   const receipt = await (
     await api.fetch(ownerRequest(approvalPath, { plan: plan.approval.id }))
   ).json();
-  await delay(Math.max(0, Date.parse(plan.validUntil) - Date.now()) + 50);
+  fixture.advanceClock(
+    Date.parse(plan.approval.executionExpiresAt) - Date.now() + 1,
+  );
   assert.equal(
     (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
     "idle",
   );
   const record = await detail(api, receipt.operation);
   assert.equal(record.outcome, "failed");
+  assert.equal(record.provisioning.state, "expired");
+  assert.equal(record.expiresAt, plan.approval.executionExpiresAt);
+  assert.equal(
+    (
+      await api.fetch(
+        ownerRequest(cancelPath, { operation: receipt.operation }),
+      )
+    ).status,
+    409,
+  );
   assert.deepEqual(record.budgets.normal, { used: 0, limit: 160 });
   assert.deepEqual(fake.calls, []);
   const replacement = await offer(api);
@@ -566,8 +1011,57 @@ test("only evidence for the exact compartment, namespace and name can approve or
     200,
   );
   mismatch = { name: "Fixture.Different" };
-  assert.equal((await schedule.fetch(bucketScheduleRequest())).status, 503);
+  const accepted = await api.fetch(
+    ownerRequest(approvalPath, { plan: approval.id }),
+  );
+  const { operation } = await accepted.json();
+  assert.deepEqual(
+    await (await schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  const record = await detail(api, operation);
+  assert.equal(record.outcome, "failed");
+  assert.equal(record.provisioning.state, "changed");
   assert.deepEqual(fake.calls, []);
+  mismatch = {};
+  const updated = await offer(api);
+  assert.notEqual(updated.approval.id, approval.id);
+});
+
+test("an old-scope schedule leaves a fresh same-tenancy approval untouched", async (t) => {
+  const fake = bucketProviderFixture();
+  const newScope = { ...fixtureBucketScope, namespace: "newFixture" };
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        return {
+          ...(await bucketReviewFixtureReader.read(name, now)),
+          nameTarget: { ...newScope, name },
+        };
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  const active = fixture.restart({ storeScope: newScope });
+  const { approval } = await offer(active.api, bucketName, newScope.namespace);
+  const accepted = await active.api.fetch(
+    ownerRequest(approvalPath, { plan: approval.id }),
+  );
+  assert.equal(accepted.status, 200);
+  const { operation } = await accepted.json();
+  const queued = await detail(active.api, operation);
+  const stale = fixture.restart();
+  const ignored = await stale.schedule.fetch(bucketScheduleRequest());
+  assert.deepEqual(await ignored.json(), { phase: "idle" });
+  assert.deepEqual(await detail(active.api, operation), queued);
+  assert.equal(fake.calls.length, 0);
+  const current = await active.schedule.fetch(bucketScheduleRequest());
+  assert.deepEqual(await current.json(), { phase: "created" });
+  assert.deepEqual(
+    fake.calls.map(({ target }) => target.namespace),
+    [newScope.namespace],
+  );
 });
 
 test("retained fixture names still open the exact Inventory and History entries when approval is enabled", async (t) => {

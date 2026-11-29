@@ -13,6 +13,9 @@ import {
 /** The existing Berth ceilings cover verification and retries and protect the cleanup reserve. */
 export const bucketRequestLimits = { operation: 160, cleanup: 40 } as const;
 
+/** Maximum time from review for the local fixture approval to authorize execution. */
+export const bucketExecutionWindowMs = 15 * 60 * 1000;
+
 /** Differentiate an expired observation from the absence of usable evidence. */
 export type UnknownHeadroom = { status: "stale" | "unknown" };
 
@@ -77,6 +80,7 @@ export interface BucketApprovalOffer {
   id: string;
   namespace: string;
   region: string;
+  executionExpiresAt: string;
 }
 
 /** A durable receipt to the operation recorded for an approved review. */
@@ -103,12 +107,31 @@ export function decodeBucketApproval(
   throw Error("Invalid bucket approval");
 }
 
-/** Validate the optional action offer without changing review-only responses. */
-function approvalOffer(value: unknown): BucketApprovalOffer {
+/** Decode fixed cancellation results without retaining unrelated response fields. */
+export function decodeBucketCancellation(value: unknown): {
+  kind: "cancelled" | "rejected";
+} {
   const data = record(value);
-  const { id, namespace, region } = data;
   if (
-    !hasFields(data, "id", "namespace", "region") ||
+    hasFields(data, "kind") &&
+    (data.kind === "cancelled" || data.kind === "rejected")
+  ) {
+    return { kind: data.kind };
+  }
+  throw Error("Invalid bucket cancellation result");
+}
+
+/** Validate the optional action offer without changing review-only responses. */
+function approvalOffer(
+  value: unknown,
+  reviewedAt: number,
+): BucketApprovalOffer {
+  const data = record(value);
+  const { id, namespace, region, executionExpiresAt } = data;
+  if (
+    !hasFields(data, "id", "namespace", "region", "executionExpiresAt") ||
+    !validTimestamp(executionExpiresAt) ||
+    Date.parse(executionExpiresAt) !== reviewedAt + bucketExecutionWindowMs ||
     !isOperationId(id) ||
     typeof namespace !== "string" ||
     !/^[A-Za-z0-9_-]{1,64}$/.test(namespace) ||
@@ -117,7 +140,7 @@ function approvalOffer(value: unknown): BucketApprovalOffer {
   ) {
     throw Error("Invalid bucket approval offer");
   }
-  return { id, namespace, region };
+  return { id, namespace, region, executionExpiresAt };
 }
 
 /** Require an ordinary object and return a fixed error for malformed wire data. */
@@ -356,7 +379,7 @@ export function decodeBucketReview(
   )
     throw Error("Invalid bucket review eligibility");
   const approval =
-    Object.hasOwn(data, "approval") && approvalOffer(data.approval);
+    Object.hasOwn(data, "approval") && approvalOffer(data.approval, reviewed);
   if (approval && validUntil === null)
     throw Error("Invalid bucket approval window");
   return {

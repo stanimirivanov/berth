@@ -8,3 +8,6 @@ export function readBucketReviewName(_url: URL): string | null {
 
 /** Release builds cannot submit a bucket approval. */
 export const bucketApprovalPath: string | null = null;
+
+/** Release builds cannot withdraw a provisioning approval. */
+export const bucketCancellationPath: string | null = null;

@@ -7,6 +7,7 @@ import {
   fixtureBucketScope,
 } from "../../scripts/bucket-review-fixtures.ts";
 import type {
+  BucketClaim,
   BucketObservation,
   BucketProvider,
   BucketTarget,
@@ -53,6 +54,7 @@ export async function bucketProvisioningFixture(
   evidence: ScopedBucketReviewReader = bucketReviewFixtureReader,
   provider: BucketProvider = bucketProviderFixture().provider,
   leaseMs = 20_000,
+  legacyApproval?: { operation: string; name: string; expiresAt: string },
 ) {
   const port = Number(process.env.BERTH_TEST_POSTGRES_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -72,14 +74,38 @@ export async function bucketProvisioningFixture(
     ...options,
     user: "berth_bucket_fixture_removal",
   });
+  let clockOffset = 0;
   try {
+    const migrations = process.cwd().endsWith("/ui")
+      ? "../migrations"
+      : "migrations";
     await installer.query(
-      await readFile(
-        process.cwd().endsWith("/ui")
-          ? "../migrations/018_bucket_provisioning.sql"
-          : "migrations/018_bucket_provisioning.sql",
-        "utf8",
-      ),
+      await readFile(`${migrations}/018_bucket_provisioning.sql`, "utf8"),
+    );
+    if (legacyApproval) {
+      const { operation, name, expiresAt } = legacyApproval;
+      await installer.query(
+        `WITH retained AS (
+            INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment,
+              name, reviewed_at, expires_at, evidence, reviewed_activity)
+            VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, clock_timestamp(), $6, '{}', '{}')
+            RETURNING id
+          )
+          INSERT INTO berth_bucket.operation (id, plan, tenancy, name)
+          SELECT $7, id, $1, $5 FROM retained`,
+        [
+          scope.tenancy,
+          scope.namespace,
+          scope.region,
+          scope.compartment,
+          name,
+          expiresAt,
+          operation,
+        ],
+      );
+    }
+    await installer.query(
+      await readFile(`${migrations}/019_bucket_waiting.sql`, "utf8"),
     );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
@@ -89,12 +115,12 @@ export async function bucketProvisioningFixture(
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
       GRANT SELECT ON ALL TABLES IN SCHEMA berth_bucket TO
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
-      GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, evidence, reviewed_activity)
+      GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
         ON berth_bucket.plan TO berth_bucket_fixture_writer;
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, lease, action) ON berth_bucket.request TO berth_bucket_fixture_writer;
-      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at)
+      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks)
         ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT UPDATE (charged_at, observation) ON berth_bucket.request TO berth_bucket_fixture_writer;
       GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO berth_bucket_fixture_removal;
@@ -114,7 +140,20 @@ export async function bucketProvisioningFixture(
     return async <T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T> => {
       const client = await pool.connect();
       try {
-        return await work(client);
+        return await work({
+          query(text, values = []) {
+            // Move all SQL gate clocks together without sleeping or driving any provider timer.
+            const reference = `$${values.length + 1}`;
+            const shifted = text.replace(
+              /\b(?:clock_timestamp|transaction_timestamp)\(\)/g,
+              (timestamp) =>
+                `(${timestamp} + ${reference}::bigint * interval '1 millisecond')`,
+            );
+            return clockOffset && shifted !== text
+              ? client.query(shifted, [...values, clockOffset])
+              : client.query(text, values);
+          },
+        });
       } finally {
         client.release();
       }
@@ -125,7 +164,15 @@ export async function bucketProvisioningFixture(
   function restart({
     writeAsReader = false,
     removalAsWriter = false,
-    applicationScope = scope,
+    storeScope = scope,
+    applicationScope = storeScope,
+    beforeReservation,
+  }: {
+    writeAsReader?: boolean;
+    removalAsWriter?: boolean;
+    storeScope?: typeof scope;
+    applicationScope?: typeof scope;
+    beforeReservation?: (claim: BucketClaim) => Promise<void>;
   } = {}) {
     const store = postgresBucketProvisioning(
       {
@@ -133,18 +180,25 @@ export async function bucketProvisioningFixture(
         read: connect(reader),
         removal: connect(removalAsWriter ? writer : removal),
       },
-      scope,
+      storeScope,
       leaseMs,
     );
     const workflow = bucketProvisioning(applicationScope, evidence, store);
     const api = bucketReviewFixtureApi(Date.now, {
       ...workflow,
+      cancel: store.cancel,
       history: store.history,
       inventory: store.inventory,
     });
     const schedule = bucketProvisioningSchedule(
       trigger,
-      store,
+      {
+        ...store,
+        async reserve(claim, qualifies) {
+          await beforeReservation?.(claim);
+          return store.reserve(claim, qualifies);
+        },
+      },
       provider,
       workflow.qualifies,
     );
@@ -160,9 +214,9 @@ export async function bucketProvisioningFixture(
       await installer.query(
         `WITH retained AS (
             INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment,
-              name, reviewed_at, expires_at, evidence, reviewed_activity)
+              name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
             VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6::timestamptz - interval '1 minute',
-              $6::timestamptz + interval '1 minute', '{}', '{}') RETURNING id
+              $6::timestamptz + interval '1 minute', $6::timestamptz + interval '1 minute', '{}', '{}') RETURNING id
           )
           INSERT INTO berth_bucket.operation (id, plan, tenancy, name, state, approved_at)
           SELECT $7, id, $1, $5, 'failed', $6 FROM retained`,
@@ -182,6 +236,10 @@ export async function bucketProvisioningFixture(
   return {
     restart,
     retainApprovals,
+    /** Advance only the disposable ledger clock and the evidence time supplied from it. */
+    advanceClock(milliseconds: number) {
+      clockOffset += milliseconds;
+    },
     async close() {
       await Promise.all([writer.end(), reader.end(), removal.end()]);
       try {

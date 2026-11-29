@@ -27,15 +27,17 @@ import {
 } from "@angular/material/list";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { ActivatedRoute, RouterLink } from "@angular/router";
+import type { BucketProvisioningState } from "../../contracts/history-fields";
 import { timestampCeilingMillis } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import { activeExpiry, attentionReasons, ownerProcedures } from "./attention";
+import { CancelProvisioningButton } from "./components/cancel-provisioning-button";
 import type { Operation } from "./history-reader";
 import { HistoryStore } from "./history-store";
 import { RetryPanel } from "./retry/retry-panel";
 
-/** Read-only history screen. The shell holds accepted access in tab memory. */
+/** Present recorded History and pre-create provisioning controls when available. */
 @Component({
   selector: "berth-operation-history",
   imports: [
@@ -51,6 +53,7 @@ import { RetryPanel } from "./retry/retry-panel";
     MatNavList,
     MatProgressBarModule,
     RetryPanel,
+    CancelProvisioningButton,
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./operation-history.html",
@@ -144,11 +147,20 @@ export class OperationHistory {
     const result = this.store.detail();
     return result?.record.operation === this.operation() ? result : null;
   });
+  protected readonly confirmedCancellation = computed(() => {
+    const operation = this.operation();
+    return (
+      operation !== null && this.store.confirmedCancellations().has(operation)
+    );
+  });
   protected readonly detailLoadingMessage = "Loading operation details…";
   private readonly detailLoadingReadyFor = signal<string | null>(null);
   protected readonly detailStatus = computed(() => {
     if (!this.showDetail() || !this.owner.canRead()) {
       return "";
+    }
+    if (this.confirmedCancellation()) {
+      return `${this.provisioningLabels.cancelled}.`;
     }
     if (this.detailLoading()) {
       return this.detailLoadingReadyFor() === this.operation()
@@ -175,6 +187,31 @@ export class OperationHistory {
   protected readonly reasons = computed(() => {
     const detail = this.detail();
     return detail ? attentionReasons(detail.record, this.now()) : [];
+  });
+
+  protected readonly provisioningLabels: Record<
+    BucketProvisioningState,
+    string
+  > = {
+    queued: "Provisioning queued",
+    waiting: "Waiting for verified OCI headroom",
+    cancelled: "Provisioning cancelled before create",
+    expired: "Provisioning approval expired",
+    changed: "The approved bucket plan changed",
+  };
+  protected readonly selectedProvisioningState = computed(() => {
+    if (this.confirmedCancellation()) {
+      return "cancelled";
+    }
+    const record = this.detail()?.record;
+    return record ? this.provisioningState(record) : undefined;
+  });
+  protected readonly showCancellation = computed(() => {
+    const state = this.selectedProvisioningState();
+    return (
+      this.owner.canCancelBucket() &&
+      (state === "queued" || state === "waiting")
+    );
   });
 
   protected readonly retryAccessLabel = RetryPanel.accessLabel;
@@ -273,6 +310,29 @@ export class OperationHistory {
       }, 100);
       onCleanup(() => clearTimeout(timer));
     });
+  }
+
+  /** Derive the current status from owner confirmation, authority expiry and the recorded state. */
+  private provisioningState(
+    record: Operation,
+  ): BucketProvisioningState | undefined {
+    if (this.store.confirmedCancellations().has(record.operation)) {
+      return "cancelled";
+    }
+    const state = record.provisioning?.state;
+    if (
+      (state === "queued" || state === "waiting") &&
+      Date.parse(record.expiresAt) <= this.now()
+    ) {
+      return "expired";
+    }
+    return state;
+  }
+
+  /** Use the same provisioning status as the selected detail. */
+  protected inboxStatus(record: Operation): string {
+    const state = this.provisioningState(record);
+    return state ? this.provisioningLabels[state] : record.outcome;
   }
 
   /** Restore focus after route and pane state agree, including a regrouped row. */
