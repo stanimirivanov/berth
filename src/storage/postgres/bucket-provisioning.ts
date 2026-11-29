@@ -72,7 +72,7 @@ const { operation: normalLimit, cleanup: cleanupLimit } = bucketRequestLimits;
 const operationProjection = `
   SELECT o.*, p.region, p.namespace, p.compartment, p.execution_expires_at AS expires_at,
     r.spent, r.unresolved, r.mutations,
-    evidence.last_verified_at, v.verification_resolved_at,
+    evidence.last_verified_at,
     failed.started_at AS verification_failed_at,
     COALESCE(failed.result, 'verification-unavailable') AS verification_failure,
     (${bucketCanObserve}) AS can_verify
@@ -87,8 +87,7 @@ const operationProjection = `
     FROM berth_bucket.request q LEFT JOIN berth_bucket.retry a ON a.id = q.retry WHERE q.operation = o.id
   ) r
   CROSS JOIN LATERAL (
-    SELECT max(observed_at) AS verification_at,
-      max(observed_at) FILTER (WHERE resolved_uncertainty) AS verification_resolved_at
+    SELECT max(observed_at) AS verification_at
     FROM berth_bucket.verification WHERE operation = o.id AND provider_id IS NOT NULL
   ) v
   CROSS JOIN LATERAL (
@@ -226,7 +225,7 @@ async function activity(
     requests: number;
   }>(
     `WITH live AS (
-      SELECT o.id, o.state, o.retry_verified_at, p.execution_expires_at FROM berth_bucket.operation o
+      SELECT o.id, o.state, o.retry_verified_at, o.verification_resolved_at, p.execution_expires_at FROM berth_bucket.operation o
       JOIN berth_bucket.plan p ON p.id = o.plan
       WHERE o.tenancy = $1 AND o.removed_at IS NULL AND o.retry_closed_at IS NULL AND o.state IN ${retained}
     )
@@ -234,10 +233,12 @@ async function activity(
       WHERE $4::boolean OR id IS DISTINCT FROM $2::uuid
     UNION ALL
     SELECT id::text, $6::int FROM live WHERE id IS DISTINCT FROM $2::uuid
-      AND state <> 'succeeded' AND retry_verified_at IS NULL AND execution_expires_at > $3
+      AND state <> 'succeeded' AND retry_verified_at IS NULL AND verification_resolved_at IS NULL
+      AND execution_expires_at > $3
     UNION ALL
     SELECT a.id::text, $7::int FROM berth_bucket.retry a JOIN live o ON o.id = a.operation
-      WHERE o.id IS DISTINCT FROM $2::uuid AND o.retry_verified_at IS NULL AND a.approved_at IS NOT NULL
+      WHERE o.id IS DISTINCT FROM $2::uuid AND o.retry_verified_at IS NULL
+      AND o.verification_resolved_at IS NULL AND a.approved_at IS NOT NULL
       AND a.phase IN ('queued','creating','created')
       AND (CASE WHEN a.phase = 'queued' THEN a.creation_cutoff ELSE a.expires_at END) > $3
     LIMIT 100001`,
@@ -399,6 +400,17 @@ export function postgresBucketProvisioning(
     verification: postgresBucketVerification(
       scope,
       transaction,
+      async (sql, name, now, qualifies) => {
+        await sql.query("SET LOCAL statement_timeout = '2000ms'");
+        const current = await activity(sql, tenancy, now);
+        try {
+          return await untilAborted(AbortSignal.timeout(2000), () =>
+            qualifies(name, now, current),
+          );
+        } catch {
+          return null;
+        }
+      },
       async (sql, id) => {
         const { rows } = await sql.query<OperationRow>(
           `${operationProjection}WHERE o.tenancy = $1 AND o.instance = $2 AND o.removed_at IS NULL`,

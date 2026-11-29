@@ -6,14 +6,13 @@ import {
   input,
   ViewEncapsulation,
 } from "@angular/core";
-import { MatListModule } from "@angular/material/list";
 import { RouterLink } from "@angular/router";
 import type { InventoryInstance as RetainedInstance } from "../../inventory-model";
 
 /** Present the last retained evidence and link to the operation that recorded it. */
 @Component({
   selector: "berth-inventory-instance",
-  imports: [DatePipe, MatListModule, RouterLink],
+  imports: [DatePipe, RouterLink],
   templateUrl: "./inventory-instance.html",
   styleUrl: "./inventory-instance.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -31,9 +30,9 @@ export class InventoryInstance {
           "verification-inconclusive":
             "The provider response could not establish presence.",
           "verification-mismatch":
-            "The provider response did not match the saved bucket identity and configuration.",
+            "The provider response did not match the saved bucket.",
           "verification-stale":
-            "The provider observation did not match the current verification window.",
+            "Observation was outside the verification window.",
           "verification-unavailable": "The provider check did not complete.",
         }[uncertainty];
   });

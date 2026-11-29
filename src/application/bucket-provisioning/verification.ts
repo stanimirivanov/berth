@@ -6,16 +6,18 @@ import {
   type BucketVerificationObserver,
   type BucketVerificationProof,
   matchesBucket,
+  type QualifyBucketVerification,
 } from "./contract.ts";
 
 /** Issue one bounded provider read only after the reservation is durable. */
 export function verifyBucket(
   ledger: BucketVerificationLedger,
   observe: BucketVerificationObserver,
+  qualifies: QualifyBucketVerification,
 ) {
   return async (instance: string): Promise<BucketVerificationResult | null> => {
     const started = performance.now();
-    const read = await ledger.begin(instance);
+    const read = await ledger.begin(instance, qualifies);
     if (read === null) return null;
     const remaining = Math.floor(
       read.remainingMs - (performance.now() - started),

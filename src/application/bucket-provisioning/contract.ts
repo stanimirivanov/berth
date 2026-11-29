@@ -206,9 +206,19 @@ export type BucketVerificationProof =
   | { kind: "verified-present"; providerId: string; observedAt: string }
   | { kind: VerificationUncertainty };
 
+/** Read saved allowance evidence for one normal request beyond current tenancy commitments. */
+export type QualifyBucketVerification = (
+  name: string,
+  now: number,
+  activity: RequestActivity,
+) => Promise<number | null>;
+
 /** Reserve and settle evidence for this instance independently of provisioning outcomes. */
 export interface BucketVerificationLedger {
-  begin(instance: string): Promise<BucketVerificationRead | null>;
+  begin(
+    instance: string,
+    qualifies: QualifyBucketVerification,
+  ): Promise<BucketVerificationRead | null>;
   finish(
     read: BucketVerificationRead,
     proof: BucketVerificationProof,

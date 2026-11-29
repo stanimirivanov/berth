@@ -50,6 +50,8 @@ berth-infrastructure {
   .inventory-instances {
     margin: 0 0 1rem;
     padding: 0;
-    list-style: none;
+    > li::marker {
+      content: "";
+    }
   }
 }

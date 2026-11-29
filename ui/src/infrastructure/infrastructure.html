@@ -25,11 +25,11 @@
 
 @if (owner.status() === "verified") {
   @defer (when owner.canRead()) {
-    <berth-bucket-review-panel (matchedInstance)="matchedInstance.set($event)" />
+    <berth-bucket-review-panel [currentMatch]="store.match()" (matchedInstance)="store.setMatch($event)" />
   }
 }
 
-@let rows = inventoryRows();
+@let rows = store.rows();
 
 @for (offering of offerings; track offering.id) {
   <section [attr.aria-labelledby]="offering.id">
@@ -71,14 +71,16 @@
         }
       }
       @if (rows.length) {
-        <mat-nav-list class="inventory-instances" aria-label="Managed instances">
+        <ul class="inventory-instances" aria-label="Managed instances">
           @for (row of rows; track row.instance) {
-            <berth-inventory-instance [instance]="row" [id]="'instance-' + row.instance" tabindex="-1" />
-            @if (row.canVerify && owner.canVerifyBucket()) {
-              <berth-verify-bucket-button [name]="row.displayName" [disabled]="!!store.loading() || !!store.verifying()" (requested)="verifyBucket(row)" />
-            }
+            <li>
+              <berth-inventory-instance [instance]="row" [id]="'instance-' + row.instance" tabindex="-1" />
+              @if (row.canVerify && owner.canVerifyBucket()) {
+                <berth-verify-bucket-button [name]="row.displayName" [disabled]="!!store.loading() || !!store.verifying()" (requested)="store.verify(row)" />
+              }
+            </li>
           }
-        </mat-nav-list>
+        </ul>
       }
       <div aria-live="polite" aria-atomic="true">
         @if (store.verifying() || store.verificationNotice()) {

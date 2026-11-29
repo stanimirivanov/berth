@@ -27,8 +27,12 @@
           <p role="status">A bucket already uses {{ result.name }}. Berth could not verify ownership. Choose another name.</p>
         }
         @case ("inventory") {
-          <p role="status">Berth verified ownership of {{ result.name }}.</p>
-          <p><a href="#instance-{{ result.instance.instance }}">Open Infrastructure entry</a></p>
+          @if (currentMatch(); as match) {
+            <p role="status">Berth verified ownership of {{ result.name }}.</p>
+            <p><a href="#instance-{{ match.instance }}">Open Infrastructure entry</a></p>
+          } @else {
+            <p role="status">Inventory changed. Review this name again.</p>
+          }
         }
         @case ("history") {
           <p role="status">Provisioning remains unresolved for {{ result.name }}.</p>

@@ -302,16 +302,18 @@ separately authorized cleanup until verified removal evidence is recorded.
 The staged read-only release publishes no cancellation route or control.
 
 The local owner can verify an eligible bucket row using its saved managed
-instance ID. The ledger reserves a single read for up to two seconds and
-throttles repeats for that instance for five seconds. Its shared request
-accounting includes committed reads while the provisioning tally and cleanup
-reserve are preserved. A complete, authoritative observation must match the
-saved target and ownership marker within the read window. The latest qualifying
+instance ID. The ledger requires one current monthly request beyond existing
+charges and holds, including the protected cleanup reserve. It reserves a
+single read for up to two seconds and throttles repeats for that instance for
+five seconds. Shared accounting includes committed Verify reads separately from
+the preserved provisioning tally. A complete, authoritative observation must
+match the saved target and ownership marker within the read window. The latest qualifying
 presence remains dated when a later check is uncertain. If Verify confirms an
 unresolved create, the linked History detail shows its dated evidence and
-retains the original operation outcome. Only the separate trusted removal
-evidence adapter can clear a row. The staged read-only release omits the Verify
-control and route.
+retains the original operation outcome. The tenancy slot reopens, and prior
+dispatches with unknown charges remain in shared request accounting. Only the
+separate trusted removal evidence adapter can clear a row. The staged read-only
+release omits the Verify control and route.
 
 ## Enforcement limits
 

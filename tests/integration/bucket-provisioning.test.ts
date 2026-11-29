@@ -2177,3 +2177,155 @@ test("Verify bucket fences newer presence and trusted removal across a same-name
     replacement.row,
   );
 });
+
+test("Verify resolves lost create before exact removal and same-name approval while retaining possible charges", async (t) => {
+  const fake = bucketProviderFixture();
+  let loseReply = true;
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async create(target, configuration, signal, dispatch) {
+      const observation = await fake.provider.create(
+        target,
+        configuration,
+        signal,
+        dispatch,
+      );
+      if (loseReply) throw Error("Synthetic create reply was lost");
+      return observation;
+    },
+  });
+  t.after(() => fixture.close());
+  const { api, schedule, recordRemoval } = fixture.restart();
+  const initial = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: initial.approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  const original = await inventoryFor(api, operation);
+  const originalHistory = await detail(api, operation);
+  assert.deepEqual(originalHistory.unresolved, { requests: 1, mutations: 1 });
+  const before = await offer(api, "Fixture.OtherBefore");
+  assert.equal(before.requests.uncertain, initial.requests.uncertain + 1);
+  assert.equal(before.requests.reserved, initial.requests.reserved + 199);
+
+  const verified = await inventoryForAfter(
+    await api.fetch(ownerRequest(verifyPath, { instance: original.instance })),
+  );
+  assert.equal(verified.item.presence, "verified-present");
+  assert.deepEqual(await detail(api, operation), {
+    ...originalHistory,
+    unresolved: { requests: 0, mutations: 0 },
+    bucketVerifiedAt: verified.item.lastVerifiedAt,
+  });
+  const calls = fake.calls.length;
+  const session = await retrySignIn(api);
+  const retry = await api.fetch(
+    retryRequest(`/api/retry/operations/${operation}`, session, "POST"),
+  );
+  assert.equal(retry.status, 200);
+  const saved = await retry.json();
+  assert.equal(saved.stage, "completed");
+  assert.equal(saved.result, "owned-instance");
+  assert.equal(saved.observedAt, verified.item.lastVerifiedAt);
+  assert.equal(fake.calls.length, calls);
+  const after = await offer(api, "Fixture.OtherAfter");
+  assert.equal(after.requests.uncertain, before.requests.uncertain);
+  assert.equal(after.requests.reserved, initial.requests.reserved + 40);
+
+  const owned = fake.observations.get(bucketName);
+  assert.ok(owned);
+  fixture.advanceClock(6000);
+  assert.equal(
+    await recordRemoval({
+      target: owned,
+      providerId: owned.id,
+      observedAt: new Date(fixture.now()).toISOString(),
+      presence: "verified-absent",
+    }),
+    true,
+  );
+  fake.observations.delete(bucketName);
+  loseReply = false;
+  const replacement = await offer(api);
+  assert.equal(replacement.requests.uncertain, before.requests.uncertain);
+  assert.equal(replacement.requests.reserved, initial.requests.reserved);
+  const approved = await api.fetch(
+    ownerRequest(approvalPath, { plan: replacement.approval.id }),
+  );
+  assert.equal(approved.status, 200);
+  const successor = (await approved.json()).operation;
+  await schedule.fetch(bucketScheduleRequest());
+  await schedule.fetch(bucketScheduleRequest());
+  assert.notEqual(
+    (await inventoryFor(api, successor)).instance,
+    original.instance,
+  );
+  assert.equal(await inventoryFor(api, operation), undefined);
+});
+
+test("Verify admits only a normal request beyond existing holds and keeps the saved projection on refusal", async (t) => {
+  const fake = bucketProviderFixture();
+  let requestUsage: number | null | undefined;
+  const fixture = await bucketProvisioningFixture(
+    {
+      async read(name, now) {
+        const evidence = await bucketReviewFixtureReader.read(name, now);
+        if (requestUsage === undefined) return evidence;
+        const monthly = evidence.allowances.monthly;
+        assert.ok(monthly?.requests.reading);
+        return {
+          ...evidence,
+          bucket: null,
+          allowances: {
+            ...evidence.allowances,
+            gap: "storage-coverage-unverified",
+            reading: null,
+            monthly: {
+              ...monthly,
+              requests:
+                requestUsage === null
+                  ? { gap: "usage-coverage-unverified", reading: null }
+                  : {
+                      gap: null,
+                      reading: {
+                        ...monthly.requests.reading,
+                        used: requestUsage,
+                      },
+                    },
+            },
+          },
+        };
+      },
+    },
+    fake.provider,
+  );
+  t.after(() => fixture.close());
+  const { api, schedule } = fixture.restart();
+  const { approval } = await offer(api);
+  const { operation } = await (
+    await api.fetch(ownerRequest(approvalPath, { plan: approval.id }))
+  ).json();
+  await schedule.fetch(bucketScheduleRequest());
+  await schedule.fetch(bucketScheduleRequest());
+
+  const original = await inventoryFor(api, operation);
+  const verify = () =>
+    api.fetch(ownerRequest(verifyPath, { instance: original.instance }));
+  const calls = fake.calls.length;
+  // 9 external requests, 2 provisioning requests and 40 held for this bucket's cleanup.
+  for (const insufficient of [49_949, null]) {
+    requestUsage = insufficient;
+    assert.equal((await verify()).status, 409);
+    assert.deepEqual(await inventoryFor(api, operation), original);
+    assert.equal(fake.calls.length, calls);
+  }
+
+  requestUsage = 49_948;
+  const result = await inventoryForAfter(await verify());
+  assert.equal(result.kind, "verified-present");
+  assert.equal(fake.calls.length, calls + 1);
+  fixture.advanceClock(6000);
+  assert.equal((await verify()).status, 409);
+  assert.deepEqual(await inventoryFor(api, operation), result.item);
+  assert.equal(fake.calls.length, calls + 1);
+});

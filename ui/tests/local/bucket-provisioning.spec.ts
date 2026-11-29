@@ -148,7 +148,7 @@ test("the owner approves in Infrastructure and returns to verified presence and 
     await returned.getByLabel("Owner access token").fill(fixtureOwner);
     await returned.getByRole("button", { name: "Connect" }).click();
 
-    const managed = returned.getByRole("navigation", {
+    const managed = returned.getByRole("list", {
       name: "Managed instances",
     });
     const row = managed
@@ -447,8 +447,16 @@ test("Verify bucket retains uncertainty and then puts dated proof on the linked 
   });
   try {
     let inconclusive = true;
+    let checks = 0;
+    const arrived = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
     const { api, schedule } = fixture.restart({
       async observeVerification(target, signal) {
+        checks++;
+        if (inconclusive) {
+          arrived.resolve();
+          await finish.promise;
+        }
         return inconclusive
           ? { kind: "inconclusive" }
           : {
@@ -468,20 +476,29 @@ test("Verify bucket retains uncertainty and then puts dated proof on the linked 
       (await (await schedule.fetch(bucketScheduleRequest())).json()).phase,
     ).toBe("needs-reconciliation");
     await page.getByRole("button", { name: "Refresh inventory" }).click();
-    const inventory = page.getByRole("navigation", {
+    const inventory = page.getByRole("list", {
       name: "Managed instances",
     });
-    const row = inventory
-      .getByRole("link", { name: /Review operation/ })
-      .filter({ hasText: name });
+    const group = inventory.getByRole("listitem").filter({ hasText: name });
+    const row = group.getByRole("link", { name: /Review operation/ });
     await expect(row).toContainText("Creation remains unresolved.");
-    const verify = inventory.getByRole("button", {
-      name: `Verify bucket ${name}`,
-    });
+    const verify = group.getByRole("button", { name: `Verify bucket ${name}` });
     await expect(
       inventory.getByRole("button", { name: /^Verify bucket/ }),
     ).toHaveCount(1);
-    await verify.click();
+    await verify.focus();
+    await verify.press("Enter");
+    await arrived.promise;
+    await expect(page.getByText("Checking bucket presence…")).toBeVisible();
+    try {
+      await expect(verify).toBeFocused({ timeout: 1000 });
+      await expect(verify).toHaveAttribute("aria-disabled", "true");
+      await verify.press("Enter");
+    } finally {
+      finish.resolve();
+    }
+    await expect(verify).toBeFocused();
+    expect(checks).toBe(1);
     await expect(row).toContainText(
       "The provider response could not establish presence.",
     );

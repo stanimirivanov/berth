@@ -4,6 +4,7 @@ import {
   Component,
   computed,
   inject,
+  input,
   output,
   signal,
   ViewEncapsulation,
@@ -84,6 +85,7 @@ export class BucketReviewPanel {
     return alerts;
   });
 
+  readonly currentMatch = input.required<InventoryInstance | null>();
   readonly matchedInstance = output<InventoryInstance | null>();
 
   /** Invalidate a plan when the exact entered name changes. */

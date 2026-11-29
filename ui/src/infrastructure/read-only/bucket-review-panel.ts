@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  input,
   output,
   ViewEncapsulation,
 } from "@angular/core";
@@ -15,5 +16,6 @@ import type { InventoryInstance } from "../inventory-model";
   encapsulation: ViewEncapsulation.None,
 })
 export class BucketReviewPanel {
+  readonly currentMatch = input.required<InventoryInstance | null>();
   readonly matchedInstance = output<InventoryInstance | null>();
 }

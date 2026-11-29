@@ -162,7 +162,7 @@ export async function bucketProvisioningFixture(
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, lease, action, retry, dispatched_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
-      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at, retry_closed_at)
+      GRANT UPDATE (state, changed_at, lease, lease_until, provider_id, verified_at, next_check_at, evidence_checks, retry_verified_at, retry_closed_at, verification_resolved_at)
         ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT UPDATE (charged_at, observation, resolved_at) ON berth_bucket.request TO berth_bucket_fixture_writer;
       GRANT INSERT (operation, session, scope, source, started_at, deadline)
@@ -250,6 +250,7 @@ export async function bucketProvisioningFixture(
             observation: await provider.get(target, signal),
             observedAt: new Date(now()).toISOString(),
           })),
+        workflow.qualifiesVerification,
       ),
     });
     const retry = retryApi(

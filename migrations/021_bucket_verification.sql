@@ -1,5 +1,13 @@
 -- Local owner verification keeps dated reads independent of provisioning and teardown.
 BEGIN;
+ALTER TABLE berth_bucket.operation ADD COLUMN verification_resolved_at timestamptz;
+
+DROP INDEX berth_bucket.berth_bucket_tenancy_slot;
+CREATE UNIQUE INDEX berth_bucket_tenancy_slot ON berth_bucket.operation (tenancy)
+  WHERE state IN ('queued', 'waiting', 'creating', 'created', 'uncertain')
+    AND retry_verified_at IS NULL AND retry_closed_at IS NULL
+    AND verification_resolved_at IS NULL;
+
 CREATE TABLE berth_bucket.verification (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   operation uuid NOT NULL REFERENCES berth_bucket.operation (id),

@@ -5,6 +5,7 @@ import type {
 import type {
   BucketScope,
   BucketVerificationLedger,
+  QualifyBucketVerification,
 } from "../../application/bucket-provisioning/contract.ts";
 import type { BucketDatabase } from "./bucket-retry.ts";
 
@@ -28,6 +29,12 @@ const boundScope =
 export function postgresBucketVerification(
   scope: BucketScope,
   transaction: <T>(work: (sql: BucketDatabase) => Promise<T>) => Promise<T>,
+  qualify: (
+    sql: BucketDatabase,
+    name: string,
+    now: number,
+    qualifies: QualifyBucketVerification,
+  ) => Promise<number | null>,
   project: (
     sql: BucketDatabase,
     instance: string,
@@ -41,41 +48,51 @@ export function postgresBucketVerification(
   ];
   return {
     /** Throttle repeated attempts and reserve under the same lock as provisioning and Retry. */
-    begin(instance) {
+    begin(instance, qualifies) {
       return transaction(async (sql) => {
-        const { rows } = await sql.query<{
+        const selected = await sql.query<{
           id: string;
           name: string;
           provider_id: string | null;
+          now: Date;
         }>(
-          `WITH checked AS (SELECT clock_timestamp() AS now),
-            selected AS (
-              SELECT o.id, o.name, o.provider_id, checked.now
-              FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan, checked
-              WHERE o.instance = $1 AND ${boundScope} AND ${bucketCanObserve}
-              AND NOT EXISTS (
-                SELECT FROM berth_bucket.verification v JOIN berth_bucket.operation prior ON prior.id = v.operation
-                WHERE prior.tenancy = p.tenancy AND (
-                  v.settled_at IS NULL AND v.deadline > checked.now
-                  OR v.operation = o.id AND v.started_at > checked.now - $7::int * interval '1 millisecond'
-                )
+          `WITH checked AS MATERIALIZED (SELECT clock_timestamp() AS now)
+            SELECT o.id, o.name, o.provider_id, checked.now
+            FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan, checked
+            WHERE o.instance = $1 AND ${boundScope} AND ${bucketCanObserve}
+            AND NOT EXISTS (
+              SELECT FROM berth_bucket.verification v JOIN berth_bucket.operation prior ON prior.id = v.operation
+              WHERE prior.tenancy = p.tenancy AND (
+                v.settled_at IS NULL AND v.deadline > checked.now
+                OR v.operation = o.id AND v.started_at > checked.now - $6::int * interval '1 millisecond'
               )
-            ), reserved AS (
-              INSERT INTO berth_bucket.verification (operation, started_at, deadline)
-              SELECT id, now, now + $6::int * interval '1 millisecond' FROM selected
-              RETURNING id, operation
-            )
-            SELECT reserved.id, selected.name, selected.provider_id
-            FROM reserved JOIN selected ON selected.id = reserved.operation`,
-          [instance, ...scopeValues, readMs, cooldownMs],
+            )`,
+          [instance, ...scopeValues, cooldownMs],
         );
-        const row = rows[0];
-        return row
+        const row = selected.rows[0];
+        if (!row) return null;
+        const deadline = await qualify(
+          sql,
+          row.name,
+          row.now.getTime(),
+          qualifies,
+        );
+        if (deadline === null) return null;
+        const reserved = await sql.query<{ id: string; remaining: number }>(
+          `WITH checked AS MATERIALIZED (SELECT clock_timestamp() AS now)
+            INSERT INTO berth_bucket.verification (operation, started_at, deadline)
+            SELECT $1, now, LEAST(now + $2::int * interval '1 millisecond', $3) FROM checked
+            WHERE now < $3 AND now < $4::timestamptz + $2::int * interval '1 millisecond'
+            RETURNING id, floor(extract(epoch FROM (deadline - started_at)) * 1000)::int AS remaining`,
+          [row.id, readMs, new Date(deadline), row.now],
+        );
+        const read = reserved.rows[0];
+        return read
           ? {
-              id: row.id,
+              id: read.id,
               target: { ...scope, name: row.name, instance },
               expectedId: row.provider_id,
-              remainingMs: readMs,
+              remainingMs: read.remaining,
             }
           : null;
       });
@@ -86,8 +103,8 @@ export function postgresBucketVerification(
         const present = proof.kind === "verified-present";
         const { rows } = await sql.query<{
           operation: string;
-          previous_provider_id: string | null;
           eligible: boolean;
+          resolved_uncertainty: boolean;
           result: "verified-present" | VerificationUncertainty;
         }>(
           `WITH checked AS MATERIALIZED (SELECT clock_timestamp() AS now),
@@ -96,7 +113,7 @@ export function postgresBucketVerification(
                 (${bucketCanObserve}) AS eligible, v.deadline, v.started_at, checked.now,
                 GREATEST(o.verified_at, o.retry_verified_at, prior.observed_at) AS prior_presence,
                 o.state = 'uncertain' AND o.verified_at IS NULL AND o.retry_verified_at IS NULL
-                  AND prior.observed_at IS NULL AS unresolved
+                  AND o.verification_resolved_at IS NULL AS unresolved
               FROM berth_bucket.verification v JOIN berth_bucket.operation o ON o.id = v.operation
                 JOIN berth_bucket.plan p ON p.id = o.plan
                 LEFT JOIN LATERAL (
@@ -121,7 +138,7 @@ export function postgresBucketVerification(
               provider_id = CASE WHEN decision.result = 'verified-present' THEN $11 END,
               resolved_uncertainty = decision.result = 'verified-present' AND decision.unresolved
             FROM decision WHERE v.id = decision.id
-            RETURNING decision.operation, decision.previous_provider_id, decision.eligible, v.result`,
+            RETURNING decision.operation, decision.eligible, v.result, v.resolved_uncertainty`,
           [
             read.target.instance,
             ...scopeValues,
@@ -135,15 +152,18 @@ export function postgresBucketVerification(
         );
         const saved = rows[0];
         if (!saved?.eligible) return null;
-        if (
-          saved.result === "verified-present" &&
-          saved.previous_provider_id === null &&
-          present
-        )
+        if (saved.resolved_uncertainty && present) {
           await sql.query(
-            "UPDATE berth_bucket.operation SET provider_id = $2 WHERE id = $1",
-            [saved.operation, proof.providerId],
+            `UPDATE berth_bucket.operation SET provider_id = $2, verification_resolved_at = $3
+              WHERE id = $1`,
+            [saved.operation, proof.providerId, proof.observedAt],
           );
+          await sql.query(
+            `UPDATE berth_bucket.request SET resolved_at = $2
+              WHERE operation = $1 AND charged_at IS NULL AND resolved_at IS NULL`,
+            [saved.operation, proof.observedAt],
+          );
+        }
 
         const item = await project(sql, read.target.instance);
         if (!item) return null;

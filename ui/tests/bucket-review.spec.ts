@@ -122,7 +122,7 @@ test("a denied review clears the current plan and protected Infrastructure state
   await expect(
     panel.getByRole("region", { name: "Bucket plan review" }),
   ).toBeVisible();
-  const instances = page.getByRole("navigation", { name: "Managed instances" });
+  const instances = page.getByRole("list", { name: "Managed instances" });
   await expect(instances).toBeVisible();
   await page.route("**/api/inventory/bucket-review?*", (route) =>
     route.fulfill({ status: 403 }),
@@ -196,4 +196,71 @@ test("outbound evidence can expire while required headroom remains eligible", as
   await expect(panel).toContainText("2,490 requests");
   await expect(panel).toContainText("Advisory for an empty bucket");
   await expect(panel.getByRole("status")).toContainText("No approval blockers");
+});
+
+test("a reviewed match stays outside the loaded keyset until inventory covers its exact identity", async ({
+  page,
+}) => {
+  const panel = await connect(page);
+  const lower = "10000000-0000-4000-8000-000000000020";
+  const higher = "10000000-0000-4000-8000-000000000023";
+  const row = {
+    instance: lower,
+    operation: unresolvedOperation,
+    displayName: "Fixture.Other",
+    region: "eu-frankfurt-1",
+    namespace: "bucketReviewFixture",
+    presence: "verified-present",
+    observedAt: new Date(now).toISOString(),
+    lastVerifiedAt: new Date(now).toISOString(),
+    uncertainty: null,
+  };
+  const responses = [
+    { items: [], next: null },
+    { items: [row], next: lower },
+    {
+      items: [
+        { ...row, instance: higher, displayName: fixtureNames.inventory },
+      ],
+      next: null,
+    },
+  ];
+  await page.route(/\/api\/inventory\?/, (route) => {
+    const response = responses.shift();
+    expect(response).toBeDefined();
+    return route.fulfill({
+      json: {
+        ...response,
+        coverage: "complete",
+        offering: "oci-object-storage-bucket",
+      },
+    });
+  });
+  const refresh = page.getByRole("button", { name: "Refresh inventory" });
+  await refresh.click();
+  await expect(page.getByText("No known instances")).toBeVisible();
+
+  await review(page, fixtureNames.inventory);
+  const matched = panel.getByRole("link", {
+    name: "Open Infrastructure entry",
+  });
+  await expect(matched).toHaveAttribute(
+    "href",
+    `#instance-${retainedInstance}`,
+  );
+  const old = page.locator(`#instance-${retainedInstance}`);
+  await expect(old).toBeVisible();
+
+  await refresh.click();
+  await expect(page.getByRole("button", { name: "Show more" })).toBeVisible();
+  await expect(old).toBeVisible();
+  await expect(matched).toBeVisible();
+
+  await refresh.click();
+  await expect(page.locator(`#instance-${higher}`)).toBeVisible();
+  await expect(old).toHaveCount(0);
+  await expect(matched).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: fixtureNames.inventory }),
+  ).toHaveCount(1);
 });
