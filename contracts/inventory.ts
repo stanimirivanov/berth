@@ -43,7 +43,7 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 /** Require evidence that matches the presence state and project only public fields. */
-function decodeInstance(value: unknown): InventoryInstance {
+export function decodeInventoryInstance(value: unknown): InventoryInstance {
   const {
     instance,
     operation,
@@ -92,7 +92,7 @@ export function decodeInventoryPage(
     items.length > limit
   )
     throw Error("Invalid Inventory page");
-  const decodedItems = Array.from(items, decodeInstance);
+  const decodedItems = Array.from(items, decodeInventoryInstance);
   // Canonical UUID text has the same ordering as the retained ascending UUID keyset.
   if (
     next !== null &&

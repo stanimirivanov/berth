@@ -1,0 +1,114 @@
+import { DatePipe, DecimalPipe } from "@angular/common";
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  inject,
+  output,
+  signal,
+  ViewEncapsulation,
+} from "@angular/core";
+import { MatButtonModule } from "@angular/material/button";
+import { MatCard } from "@angular/material/card";
+import { MatFormFieldModule } from "@angular/material/form-field";
+import { MatInputModule } from "@angular/material/input";
+import { RouterLink } from "@angular/router";
+import {
+  type BucketReviewBlocker,
+  isBucketName,
+} from "../../../contracts/bucket-review";
+import {
+  monthlyAllowance,
+  storageAllowance,
+} from "../../../contracts/oci-storage";
+import type { InventoryInstance } from "../inventory-model";
+import { warningMessage, warningThreshold } from "../oci-allowance-model";
+import { BucketReviewStore } from "./bucket-review-store";
+
+const evidenceStatus = { unknown: "Unknown", stale: "Stale" } as const;
+
+const blockerMessage: Record<BucketReviewBlocker, string> = {
+  "name-unverified":
+    "Availability and ownership of this name could not be verified.",
+  "account-unverified": "Always Free-only eligibility could not be verified.",
+  "storage-unverified": "Verified shared storage headroom is unavailable.",
+  "storage-exhausted": "Shared storage allowance is exhausted.",
+  "requests-unverified":
+    "Verified monthly OCI request headroom is unavailable.",
+  "request-accounting-unverified":
+    "Berth could not account for all recent dispatches and active reserves.",
+  "requests-insufficient":
+    "Insufficient monthly requests for the operation and protected cleanup reserve.",
+};
+
+/** Present the review-only owner workflow in Infrastructure. */
+@Component({
+  selector: "berth-bucket-review-panel",
+  imports: [
+    DatePipe,
+    DecimalPipe,
+    MatButtonModule,
+    MatCard,
+    MatFormFieldModule,
+    MatInputModule,
+    RouterLink,
+  ],
+  providers: [BucketReviewStore],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  templateUrl: "./bucket-review-panel.html",
+  styleUrl: "./bucket-review-panel.css",
+  encapsulation: ViewEncapsulation.None,
+})
+export class BucketReviewPanel {
+  protected readonly store = inject(BucketReviewStore);
+  protected readonly name = signal("");
+  protected readonly invalidName = signal(false);
+  protected readonly blockerMessage = blockerMessage;
+  protected readonly evidenceStatus = evidenceStatus;
+  protected readonly warnings = computed(() => {
+    const result = this.store.result();
+    if (result?.kind !== "plan") {
+      return [];
+    }
+    const alerts: string[] = [];
+    for (const [label, meter, limit] of [
+      ["Storage", result.storage, storageAllowance],
+      ["Monthly API requests", result.requests, monthlyAllowance.requests],
+      ["Outbound transfer", result.outbound, monthlyAllowance.outbound],
+    ] as const) {
+      if (meter.status === "current") {
+        const threshold = warningThreshold(meter.used, limit);
+        if (threshold !== null) {
+          alerts.push(`${label} · ${warningMessage[threshold]}`);
+        }
+      }
+    }
+    return alerts;
+  });
+
+  readonly matchedInstance = output<InventoryInstance | null>();
+
+  /** Invalidate a plan when the exact entered name changes. */
+  protected update(value: string) {
+    this.name.set(value);
+    this.invalidName.set(false);
+    this.store.reset();
+    this.matchedInstance.emit(null);
+  }
+
+  /** Send only a valid OCI name, preserving its original case. */
+  protected async review(event: Event) {
+    event.preventDefault();
+    const name = this.name();
+    this.invalidName.set(!isBucketName(name));
+    if (!this.invalidName()) {
+      this.matchedInstance.emit(null);
+      const result = await this.store.review(name);
+      if (result && this.store.result() === result) {
+        this.matchedInstance.emit(
+          result.kind === "inventory" ? result.instance : null,
+        );
+      }
+    }
+  }
+}

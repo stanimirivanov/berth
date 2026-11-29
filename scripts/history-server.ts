@@ -3,13 +3,19 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { historyApi } from "../src/application/history/api.ts";
 import { historyReader } from "../src/application/history/runtime.ts";
+import { bucketReviewFixtureApi } from "./bucket-review-fixtures.ts";
 
-const api = historyApi(
-  process.env.BERTH_HISTORY_TOKEN ?? "",
-  historyReader(process.env),
-);
 const browserBuild =
   process.env.BERTH_UI_READ_ONLY === "1" ? "read-only" : "history";
+const fixtures =
+  browserBuild !== "read-only" &&
+  process.env.BERTH_BUCKET_REVIEW_FIXTURES === "1";
+const api = fixtures
+  ? bucketReviewFixtureApi()
+  : historyApi(
+      process.env.BERTH_HISTORY_TOKEN ?? "",
+      historyReader(process.env),
+    );
 const directory = resolve("ui/dist", browserBuild, "browser");
 const htmlType = "text/html; charset=utf-8";
 const types: Record<string, string> = {
@@ -58,8 +64,10 @@ createServer(async (incoming, outgoing) => {
     const url = new URL(incoming.url ?? "/", "http://127.0.0.1:4201");
     if (url.pathname.startsWith("/api/")) {
       const headers = new Headers();
-      if (incoming.headers.authorization)
-        headers.set("authorization", incoming.headers.authorization);
+      for (const name of ["authorization", "origin", "sec-fetch-site"]) {
+        const value = incoming.headers[name];
+        if (typeof value === "string") headers.set(name, value);
+      }
       const response = await api.fetch(new Request(url, { headers }));
       outgoing.writeHead(response.status, Object.fromEntries(response.headers));
       outgoing.end(await response.text());

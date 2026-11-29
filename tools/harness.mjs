@@ -8,6 +8,9 @@ import ts from "typescript-ast";
 const runtimePackages = {
   "src/http/empty-control.ts": [],
   "src/http/bounded-json.ts": [],
+  "src/application/bucket-review/api.ts": ["node:crypto"],
+  "src/application/bucket-review/contract.ts": [],
+  "src/application/bucket-review/review.ts": [],
   "src/application/oci-storage/api.ts": ["node:crypto"],
   "src/application/oci-storage/contract.ts": [],
   "src/application/oci-storage/index.ts": [],
@@ -79,6 +82,18 @@ const runtimePackages = {
 
 /** Application imports are explicit, including type-only dependencies across its capability interfaces. */
 const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
+  "src/application/bucket-review/api.ts": ["contracts/bucket-review.ts"],
+  "src/application/bucket-review/contract.ts": [
+    "contracts/inventory.ts",
+    "contracts/oci-storage.ts",
+    "src/application/oci-storage/contract.ts",
+  ],
+  "src/application/bucket-review/review.ts": [
+    "contracts/bucket-review.ts",
+    "contracts/oci-storage.ts",
+    "src/application/bucket-review/contract.ts",
+    "src/application/oci-storage/contract.ts",
+  ],
   "src/application/oci-storage/index.ts": [
     "src/application/oci-storage/api.ts",
     "src/application/oci-storage/contract.ts",
@@ -188,18 +203,23 @@ export function privatePath(name) {
 }
 
 const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
+  "contracts/bucket-review.ts": [
+    "contracts/history-fields.js",
+    "contracts/inventory.js",
+  ],
   "contracts/history-fields.ts": [],
   "contracts/inventory.ts": ["contracts/history-fields.js"],
   "contracts/oci-storage.ts": [],
   "contracts/retry-timing.ts": ["contracts/history-fields.js"],
 });
 const wireReexports = /** @type {Record<string, string>} */ ({
+  "ui/contracts/bucket-review.ts": "contracts/bucket-review.js",
   "ui/contracts/history-fields.ts": "contracts/history-fields.js",
   "ui/contracts/inventory.ts": "contracts/inventory.js",
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:history-fields|inventory|oci-storage|retry-timing)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:bucket-review|history-fields|inventory|oci-storage|retry-timing)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;
@@ -640,18 +660,31 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
         if (file === "scripts/history-server.ts") {
           if (
             resolved !== "src/application/history/api.ts" &&
-            resolved !== "src/application/history/runtime.ts"
+            resolved !== "src/application/history/runtime.ts" &&
+            resolved !== "scripts/bucket-review-fixtures.ts"
           )
             fail(
               node,
               "architecture",
-              "The History preview may import only its History API and runtime as local modules.",
+              "The History preview may import only its History API, runtime and reviewed loopback fixtures as local modules.",
             );
         } else if (
           file.startsWith("scripts/") &&
           !(
             (file === "scripts/hosting-usage.ts" &&
               resolved === hostingUsageContract) ||
+            (file === "scripts/bucket-review-fixtures.ts" &&
+              [
+                "contracts/bucket-review.ts",
+                "contracts/inventory.ts",
+                "contracts/oci-storage.ts",
+                "src/application/bucket-review/api.ts",
+                "src/application/bucket-review/contract.ts",
+                "src/application/bucket-review/review.ts",
+                "src/application/history/api.ts",
+                "src/application/history/contract.ts",
+                "src/application/inventory/api.ts",
+              ].includes(resolved)) ||
             resolved.startsWith("scripts/") ||
             resolved === "neon.ts" ||
             resolved === "src/trial/deployment.ts"

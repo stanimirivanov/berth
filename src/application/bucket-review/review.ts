@@ -1,0 +1,248 @@
+import {
+  type BucketPlanReview,
+  type BucketReviewBlocker,
+  bucketRequestLimits,
+  isBucketName,
+  type KnownHeadroom,
+  type RequestHeadroom,
+  type UnknownHeadroom,
+} from "../../../contracts/bucket-review.ts";
+import {
+  accountEligibilityUnverified,
+  decodeStorageSnapshot,
+  monthlyAllowance,
+  qualifiedOciAllowances,
+  storageAllowance,
+  usagePeriod,
+} from "../../../contracts/oci-storage.ts";
+import { eligibilityExpiry, isStorageTarget } from "../oci-storage/contract.ts";
+import type { BucketReviewReader, RequestActivity } from "./contract.ts";
+
+const observationAge = 15 * 60_000;
+const entryId = /^[A-Za-z0-9_-]{1,128}$/;
+const ledgerBound = 100_000;
+
+/** Accept a canonical UTC timestamp, with invalid observations made unusable. */
+function timestamp(value: string): number {
+  const stamp = Date.parse(value);
+  return Number.isFinite(stamp) && new Date(stamp).toISOString() === value
+    ? stamp
+    : NaN;
+}
+
+/** Give local name and accounting results a bounded review lifetime. */
+function deadline(observedAt: string, now: number): number {
+  const observed = timestamp(observedAt);
+  return observed <= now && now < observed + observationAge
+    ? observed + observationAge
+    : 0;
+}
+
+/** Preserve distinct states while declining to project headroom from an old reading. */
+function unavailableMeter(reading: unknown): UnknownHeadroom {
+  return { status: reading ? "stale" : "unknown" };
+}
+
+/** Convert the qualified quantity to capped headroom while preserving overage for warnings. */
+function headroom(used: number, limit: number): KnownHeadroom {
+  return { status: "current", used, remaining: Math.max(0, limit - used) };
+}
+
+/** Count possible charges once and add only the unused portions of still-active reserves. */
+function adjustedRequests(
+  used: number,
+  cutoff: string,
+  activity: RequestActivity | null,
+  now: number,
+): RequestHeadroom {
+  const period = usagePeriod(now);
+  if (
+    !activity ||
+    !deadline(activity.observedAt, now) ||
+    activity.periodStart !== period.periodStart ||
+    activity.dispatches.length > ledgerBound ||
+    activity.activeReserves.length > ledgerBound
+  )
+    return { status: "unknown" };
+  const remaining = new Map<string, number>();
+  for (const { id, requests } of activity.activeReserves) {
+    if (
+      !entryId.test(id) ||
+      remaining.has(id) ||
+      !Number.isSafeInteger(requests) ||
+      requests <= 0 ||
+      requests > monthlyAllowance.requests
+    )
+      return { status: "unknown" };
+    remaining.set(id, requests);
+  }
+  const seen = new Set<string>();
+  const through = timestamp(cutoff);
+  const observed = timestamp(activity.observedAt);
+  const periodStart = timestamp(period.periodStart);
+  if (!Number.isFinite(through) || through > observed)
+    return { status: "unknown" };
+  let unreported = 0;
+  let uncertain = 0;
+  for (const { id, reserve, chargedAt, dispatchedAt } of activity.dispatches) {
+    const dispatched = timestamp(dispatchedAt);
+    const charged = chargedAt === null ? null : timestamp(chargedAt);
+    if (
+      !entryId.test(id) ||
+      seen.has(id) ||
+      !Number.isFinite(dispatched) ||
+      dispatched > observed ||
+      (charged !== null &&
+        (!Number.isFinite(charged) ||
+          charged < dispatched ||
+          charged > observed)) ||
+      (reserve !== undefined && !entryId.test(reserve))
+    )
+      return { status: "unknown" };
+    seen.add(id);
+    const reserved = reserve === undefined ? undefined : remaining.get(reserve);
+    if (reserve !== undefined && reserved !== undefined) {
+      if (reserved === 0) return { status: "unknown" };
+      remaining.set(reserve, reserved - 1);
+    }
+    // A missing accounting identity may overlap the provider total; retain the charge conservatively.
+    if (charged === null) uncertain++;
+    else if (charged > through && charged >= periodStart) unreported++;
+  }
+  let reserved = 0;
+  for (const balance of remaining.values()) reserved += balance;
+  const effective = used + unreported + uncertain + reserved;
+  return Number.isSafeInteger(effective)
+    ? {
+        ...headroom(effective, monthlyAllowance.requests),
+        unreported,
+        uncertain,
+        reserved,
+      }
+    : { status: "unknown" };
+}
+
+/** Review one name with saved evidence. No operation is saved, authorized, or dispatched. */
+export async function reviewBucket(
+  name: string,
+  reader: BucketReviewReader,
+  clock: () => number = Date.now,
+): Promise<BucketPlanReview> {
+  if (!isBucketName(name)) throw Error("Invalid bucket name");
+  const evidence = await reader.read(name, clock());
+  const now = clock();
+  const scopeVerified = isStorageTarget(evidence.target);
+  const nameSeen =
+    scopeVerified && evidence.bucket
+      ? deadline(evidence.bucket.observedAt, now)
+      : 0;
+  const found = nameSeen ? evidence.bucket : null;
+  if (found?.kind === "collision") return { kind: "collision", name };
+  if (
+    found?.kind === "owned" &&
+    found.instance.displayName === name &&
+    found.instance.region === evidence.target.region
+  ) {
+    return found.instance.uncertainty === "create-unresolved"
+      ? { kind: "history", name, operation: found.instance.operation }
+      : { kind: "inventory", name, instance: found.instance };
+  }
+  const snapshot =
+    evidence.allowances && decodeStorageSnapshot(evidence.allowances);
+  const accountUntil = eligibilityExpiry(
+    evidence.account,
+    evidence.target,
+    now,
+  );
+  const accountVerified =
+    accountUntil > now &&
+    (!snapshot ||
+      (!accountEligibilityUnverified(snapshot) &&
+        (snapshot.ownerEvidenceTarget === undefined ||
+          snapshot.ownerEvidenceTarget === evidence.target.tenancy)));
+  const meters =
+    accountVerified && snapshot ? qualifiedOciAllowances(snapshot, now) : null;
+  const storage = meters?.storage
+    ? headroom(
+        "usedBytes" in meters.storage
+          ? meters.storage.usedBytes
+          : Number(meters.storage.amount),
+        storageAllowance,
+      )
+    : unavailableMeter(
+        snapshot &&
+          (snapshot.ownerEvidence?.storage ||
+            snapshot.reading?.accountingCutoff),
+      );
+  const requests = meters?.requests?.accountingCutoff
+    ? adjustedRequests(
+        "used" in meters.requests
+          ? meters.requests.used
+          : Number(meters.requests.amount),
+        meters.requests.accountingCutoff,
+        evidence.requests,
+        now,
+      )
+    : unavailableMeter(
+        snapshot &&
+          (snapshot.ownerEvidence?.requests ||
+            snapshot.monthly?.requests.reading?.accountingCutoff),
+      );
+  const outbound = meters?.outbound
+    ? headroom(meters.outbound.used, monthlyAllowance.outbound)
+    : unavailableMeter(snapshot?.monthly?.outbound.reading?.accountingCutoff);
+  const blockers: BucketReviewBlocker[] = [];
+  if (found?.kind !== "available") blockers.push("name-unverified");
+  if (!accountVerified) blockers.push("account-unverified");
+  if (storage.status !== "current") blockers.push("storage-unverified");
+  else if (storage.remaining === 0) blockers.push("storage-exhausted");
+  if (requests.status !== "current")
+    blockers.push(
+      meters?.requests
+        ? "request-accounting-unverified"
+        : "requests-unverified",
+    );
+  else if (
+    requests.remaining <
+    bucketRequestLimits.operation + bucketRequestLimits.cleanup
+  )
+    blockers.push("requests-insufficient");
+  const pending = snapshot?.provenance?.pending?.overdueAt;
+  const automaticUntil =
+    pending &&
+    (meters?.storage?.source === "OCI" ||
+      meters?.requests?.source === "OCI Usage API")
+      ? Date.parse(pending)
+      : Infinity;
+  const validUntil =
+    blockers.length === 0 &&
+    meters?.storage &&
+    meters.requests &&
+    evidence.requests
+      ? new Date(
+          Math.min(
+            nameSeen,
+            accountUntil,
+            automaticUntil,
+            deadline(evidence.requests.observedAt, now),
+            Date.parse(meters.storage.expiresAt),
+            Date.parse(meters.requests.expiresAt),
+            Date.parse(meters.requests.periodEnd),
+          ),
+        ).toISOString()
+      : null;
+  return {
+    kind: "plan",
+    name,
+    access: "private",
+    tier: "Standard",
+    limits: bucketRequestLimits,
+    reviewedAt: new Date(now).toISOString(),
+    validUntil,
+    accountVerified,
+    storage,
+    requests,
+    outbound,
+    blockers,
+  };
+}

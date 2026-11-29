@@ -1,0 +1,117 @@
+<section aria-labelledby="bucket-review-title">
+  <mat-card appearance="outlined">
+    <h2 id="bucket-review-title">Review a private OCI bucket</h2>
+    <p>Plan review uses local fixture evidence.</p>
+    <form (submit)="review($event)">
+      <mat-form-field appearance="outline" subscriptSizing="dynamic">
+        <mat-label>Bucket name</mat-label>
+        <input #bucketName matInput type="text" maxlength="256" autocomplete="off"
+          autocapitalize="none" spellcheck="false" required [value]="name()"
+          [attr.aria-invalid]="invalidName() ? 'true' : null"
+          [attr.aria-describedby]="invalidName() ? 'bucket-name-error' : null"
+          (input)="update(bucketName.value)" />
+      </mat-form-field>
+      <button mat-stroked-button type="submit" [disabled]="store.busy()">Review plan</button>
+    </form>
+    @if (invalidName()) {
+      <p id="bucket-name-error" role="alert">Use 1 to 256 letters, digits, periods, hyphens, or underscores.</p>
+    }
+
+    @if (store.busy()) {
+      <p role="status">Reviewing bucket plan…</p>
+    } @else if (store.unavailable()) {
+      <p role="alert">Bucket plan review is unavailable.</p>
+    } @else if (store.result(); as result) {
+      @switch (result.kind) {
+        @case ("collision") {
+          <p role="status">A bucket already uses {{ result.name }}. Berth could not verify ownership. Choose another name.</p>
+        }
+        @case ("inventory") {
+          <p role="status">Berth verified ownership of {{ result.name }}.</p>
+          <p><a href="#instance-{{ result.instance.instance }}">Open Infrastructure entry</a></p>
+        }
+        @case ("history") {
+          <p role="status">Provisioning remains unresolved for {{ result.name }}.</p>
+          <p><a href="/operations" [routerLink]="['/operations', result.operation]">Open provisioning in Operation history</a></p>
+        }
+        @case ("plan") {
+          <section aria-labelledby="bucket-plan-title">
+            <h3 id="bucket-plan-title">Bucket plan review</h3>
+            <p role="status">
+              @if (store.expired()) {
+                Review evidence expired. Review the plan again for current headroom.
+              } @else if (result.blockers.length) {
+                Approval blockers found.
+              } @else {
+                No approval blockers in the reviewed evidence.
+              }
+            </p>
+            <dl class="bucket-settings">
+              <div><dt>Bucket name</dt><dd>{{ result.name }}</dd></div>
+              <div><dt>Visibility</dt><dd>Private</dd></div>
+              <div><dt>Storage tier</dt><dd>{{ result.tier }}</dd></div>
+              <div><dt>Reviewed</dt><dd><time [attr.datetime]="result.reviewedAt">{{ result.reviewedAt | date: "medium" }}</time></dd></div>
+            </dl>
+            <h4>Shared OCI headroom</h4>
+            <dl>
+              <div>
+                <dt>Storage</dt>
+                <dd>
+                  @if (store.expired()) { Stale }
+                  @else if (result.storage.status === "current") { {{ (result.storage.remaining / 1_000_000_000) | number: "1.0-9" }} GB }
+                  @else { {{ evidenceStatus[result.storage.status] }} }
+                </dd>
+              </div>
+              <div>
+                <dt>Monthly API requests</dt>
+                <dd>
+                  @if (store.expired()) { Stale }
+                  @else if (result.requests.status === "current") { {{ result.requests.remaining | number }} requests }
+                  @else { {{ evidenceStatus[result.requests.status] }} }
+                </dd>
+              </div>
+              <div>
+                <dt>Outbound transfer</dt>
+                <dd>
+                  @if (store.expired() && result.outbound.status === "current") { Stale }
+                  @else if (result.outbound.status === "current") { {{ (result.outbound.remaining / 1_000) | number: "1.0-3" }} GB }
+                  @else { {{ evidenceStatus[result.outbound.status] }} }
+                  @if (result.accountVerified && !store.expired()) {
+                    <span>Advisory for an empty bucket on a verified Always Free-only account.</span>
+                  }
+                </dd>
+              </div>
+            </dl>
+            @if (result.requests.status === "current" && !store.expired()) {
+              <p class="request-accounting">After the cutoff: {{ result.requests.unreported | number }} additional requests.
+                Uncertain dispatches: {{ result.requests.uncertain | number }}.
+                Unused active reserves: {{ result.requests.reserved | number }} requests.
+                Uncertain dispatches may overlap OCI’s reported usage.</p>
+            }
+            @if (warnings().length && !store.expired()) {
+              <h4>Allowance warnings</h4>
+              <ul>
+                @for (warning of warnings(); track warning) {
+                  <li>{{ warning }}</li>
+                }
+              </ul>
+            }
+            <h4>Execution limits</h4>
+            <dl>
+              <div><dt>Operation request limit</dt><dd>{{ result.limits.operation | number }} requests (including verification and retries)</dd></div>
+              <div><dt>Protected cleanup reserve</dt><dd>{{ result.limits.cleanup | number }} requests</dd></div>
+            </dl>
+            @if (result.blockers.length) {
+              <h4>Approval blockers</h4>
+              <ul>
+                @for (blocker of result.blockers; track blocker) {
+                  <li>{{ blockerMessage[blocker] }}</li>
+                }
+              </ul>
+            }
+          </section>
+        }
+      }
+    }
+  </mat-card>
+</section>

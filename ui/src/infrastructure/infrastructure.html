@@ -23,6 +23,14 @@
   }
 </section>
 
+@if (owner.status() === "verified") {
+  @defer (when owner.canRead()) {
+    <berth-bucket-review-panel (matchedInstance)="matchedInstance.set($event)" />
+  }
+}
+
+@let rows = inventoryRows();
+
 @for (offering of offerings; track offering.id) {
   <section [attr.aria-labelledby]="offering.id">
   <mat-card class="inventory-offering" appearance="outlined">
@@ -57,17 +65,17 @@
           }
           @if (snapshot.coverage === "incomplete") {
             <p class="coverage">Inventory coverage incomplete</p>
-          } @else if (!store.rows().length) {
+          } @else if (!rows.length) {
             <p>No known instances</p>
           }
-          @if (store.rows().length) {
-            <mat-nav-list class="inventory-instances" aria-label="Managed instances">
-              @for (row of store.rows(); track row.instance) {
-                <berth-inventory-instance [instance]="row" />
-              }
-            </mat-nav-list>
-          }
         }
+      }
+      @if (rows.length) {
+        <mat-nav-list class="inventory-instances" aria-label="Managed instances">
+          @for (row of rows; track row.instance) {
+            <berth-inventory-instance [instance]="row" [id]="'instance-' + row.instance" tabindex="-1" />
+          }
+        </mat-nav-list>
       }
       <div class="inventory-actions">
         @if (store.failure()) {

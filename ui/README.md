@@ -37,6 +37,37 @@ styles. Material motion is disabled for the static CSP. Keep the visible
 loading text alongside progress.
 [Material qualification](../docs/research/angular-material-pages-csp.md)
 
+## Preview OCI bucket plan review with fixtures
+
+Build the full UI and start the explicit loopback fixture mode from the repository root.
+
+```bash
+pnpm build:ui
+BERTH_BUCKET_REVIEW_FIXTURES=1 pnpm history:serve
+```
+
+Open `http://127.0.0.1:4201`, connect using the public synthetic token
+`berth-loopback-fixture-ownerberth-loopback-fixture-owner`, and select **Review plan**.
+Try `Fixture.Preview` for a review with advisory warnings, `Fixture.Exhausted`
+for exhausted or insufficient headroom, and `Fixture.Expired` for stale
+evidence. `Fixture.Managed`, `Fixture.Provisioning` and `Fixture.Collision`
+exercise the verified Inventory link, unresolved History link and unverified
+collision respectively.
+
+The review combines one fixture tenancy's saved M04 allowance projection,
+account eligibility, name observation and request accounting as of the server
+review time. The fixed request bounds are 160 for operation work including
+verification and retries, plus 40 reserved for cleanup. Post-cutoff charges,
+uncertain dispatches and unused active reserves reduce effective request
+headroom. Uncertain dispatches can overlap billed usage and stay charged until
+their accounting is known.
+
+Fixture mode serves in-memory results and does not open the normal History
+database connection. The review issues no provider requests, saves no
+authorization and cannot enqueue work. The read-only build omits the control
+and review client. Hosted review awaits qualified evidence adapters and release
+authorization.
+
 ## Hosting usage
 
 After verifying Owner access, Infrastructure accepts a validated summary from
