@@ -527,7 +527,11 @@ export function projectAllowanceException(exception: AllowanceException) {
   };
 }
 
-/** Separate lifecycle success from the exception's mandatory partial feasibility ceiling. */
+/**
+ * Report the partial feasibility ceiling independently of the lifecycle outcome.
+ * Bounded allowance evidence must pass `preflight` before assessment so the
+ * projection can rely on the required nested fields.
+ */
 export function functionsAssessment(evidence: unknown) {
   const e = evidence as Partial<Headroom> | null;
   if (e?.functionsMode === "free-plan-unknown-v1")

@@ -68,8 +68,12 @@ provider billing. Never include secrets in any field or test fixture.
 - Recognized raw-unit consumption is independently checked against frozen Free
   policy ceilings after adding the required envelope. For example, five units of
   `10K Requests` already exhaust 50,000 requests and cannot be relabeled unknown.
-  Recognized raw consumption is rounded upward to a whole normalized unit using
-  exact decimal arithmetic consistently in TypeScript/SQL; no float epsilon is used.
+  Both validators use exact decimal arithmetic to round consumption upward to a
+  whole normalized unit. TypeScript starts with the decimal representation of the
+  parsed JavaScript number. PostgreSQL uses the exact decimal stored in JSONB.
+  JavaScript parses `4.9800000000000001` as `4.98`. PostgreSQL rounds up the exact
+  observation in `10K Requests` to 49,801 requests and rejects preparation because
+  only 199 requests remain.
   Required amounts above the Free ceilings and invented oversized remaining values
   reject. Unsupported types/units, stale observations and extra/missing meters reject.
 

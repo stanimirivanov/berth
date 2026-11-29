@@ -2021,6 +2021,17 @@ test("issue76 singleton binds exact owner preparation while malformed evidence l
           valid ? [] : ["bounded-allowance-invalid"],
         );
       });
+    await t.test("raw JSONB above the rounding boundary", async () => {
+      await assert.rejects(
+        owner.query(
+          `SELECT berth_executor.prepare($1,$2,$3,jsonb_set(
+            $4::jsonb,'{allowanceException,meters,ociObjectRequests,observed}',$5::jsonb
+          ))`,
+          [...args, "4.9800000000000001"],
+        ),
+        /Reviewed Free policy required/,
+      );
+    });
     for (const key of Object.keys(evidence.allowanceException.meters)) {
       for (const patch of [
         { remaining: 0 },
