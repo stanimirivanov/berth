@@ -1,8 +1,8 @@
 import {
   isOutboundUsageSku,
-  type MonthlyEvidence,
-  type MonthlyOutcome,
+  type MonthlyOutcomeSubmission,
   type MonthlyReading,
+  type MonthlySubmission,
   missingMonthlyEvidence,
   outboundZones,
   requestUsageSku,
@@ -84,12 +84,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** Represent one non-overlapping SKU subtotal. Omitted days and zero rows do not prove full coverage. */
-function reportedUsage(
+function reportedUsage<Sku extends UsageSku>(
   rows: Record<string, unknown>[],
-  sku: UsageSku,
+  sku: Sku,
   through: number,
   basis: ReportBasis,
-): MonthlyOutcome {
+): MonthlyOutcomeSubmission<Sku> {
   const unverified = {
     gap: "usage-coverage-unverified",
     reading: null,
@@ -139,7 +139,7 @@ function monthlyReport(
   value: unknown,
   through: number,
   basis: ReportBasis,
-): MonthlyEvidence {
+): MonthlySubmission {
   const items = asRecord(value)?.items;
   if (!Array.isArray(items) || items.length >= reportLimit)
     return missingMonthlyEvidence("usage-coverage-unverified");

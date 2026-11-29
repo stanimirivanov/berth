@@ -44,11 +44,11 @@
         <p class="oci-storage-warning"><strong>{{ message }}</strong></p>
       }
     }
-    @if (snapshot()?.provenance?.lastSettledAttemptAt; as settledAt) {
+    @if (lastSettledAt(); as settledAt) {
       <p>Last settled collection slot <time [attr.datetime]="settledAt">{{ settledAt | date: "medium" : "UTC" }} UTC</time></p>
     }
     @if (pending(); as attempt) {
-      @if (settledReason(); as result) {
+      @if (lastSettledAt() && settledReason(); as result) {
         <p><strong>Last settled result</strong> {{ result }}</p>
       }
       <dl>
@@ -77,9 +77,6 @@
         <p>Monthly request usage across the tenancy, including use outside Berth.</p>
       } @else {
         <p>Advisory. Each pricing zone covers applicable outbound transfer across OCI services.</p>
-        @if (meter.zone; as zone) {
-          <p>Origin zone: {{ zone }}</p>
-        }
       }
       <p role="status">
         @if (loading()) {
@@ -89,13 +86,29 @@
           @if (meter.reason; as reason) { {{ reason }} }
         }
       </p>
-      @if (meter.reading; as value) {
-        @if (pending()) {
-          <h4>Previous observation</h4>
-        }
+      @if (meter.reading && pending()) {
+        <h4>Previous observation</h4>
+      }
+      @if (meter.reading || meter.meter === "outbound") {
         <dl>
-          <dt>{{ meter.status === "Current" ? "Used allowance" : "Last reported usage" }}</dt>
-          <dd>{{ value.used / meter.divisor | number: "1.0-3" }} {{ meter.unit }}</dd>
+          @if (meter.meter === "outbound") {
+            @if (meter.zone; as zone) {
+              <dt>{{ meter.applicableAllowance === null ? "Reported origin zone" : "Origin zone" }}</dt>
+              <dd>{{ zone }}</dd>
+            }
+            <dt>Applicable outbound allowance</dt>
+            <dd>
+              @if (meter.applicableAllowance !== null) {
+                {{ meter.applicableAllowance | number: "1.0-3" }} {{ meter.unit }}
+              } @else {
+                Unknown
+              }
+            </dd>
+          }
+          @if (meter.reading; as value) {
+            <dt>{{ meter.status === "Current" ? "Used allowance" : "Last reported usage" }}</dt>
+            <dd>{{ value.used / meter.divisor | number: "1.0-3" }} {{ meter.unit }}</dd>
+          }
           <dt>Remaining allowance</dt>
           <dd>
             @if (meter.remaining !== null) {
@@ -104,31 +117,37 @@
               Unknown
             }
           </dd>
-          <dt>Source</dt>
-          <dd>{{ value.source }}</dd>
-          <dt>UTC billing period</dt>
-          <dd>
-            <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
-            to
-            <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
-          </dd>
-          <dt>Observed</dt>
-          <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
-          <dt>OCI response time</dt>
-          <dd><time [attr.datetime]="value.respondedAt">{{ value.respondedAt | date: "medium" : "UTC" }} UTC</time></dd>
-          @if (value.accountingCutoff; as cutoff) {
-            <dt>Accounting cutoff</dt>
-            <dd><time [attr.datetime]="cutoff">{{ cutoff | date: "medium" : "UTC" }} UTC</time></dd>
-          } @else {
-            <dt>End of last reported interval</dt>
-            <dd><time [attr.datetime]="value.reportedThrough">{{ value.reportedThrough | date: "medium" : "UTC" }} UTC</time></dd>
+          @if (meter.reading; as value) {
+            <dt>Source</dt>
+            <dd>{{ value.source }}</dd>
+            <dt>UTC billing period</dt>
+            <dd>
+              <time [attr.datetime]="value.periodStart">{{ value.periodStart | date: "mediumDate" : "UTC" }}</time>
+              to
+              <time [attr.datetime]="value.periodEnd">{{ value.periodEnd | date: "mediumDate" : "UTC" }}</time>
+            </dd>
+            <dt>Observed</dt>
+            <dd><time [attr.datetime]="value.observedAt">{{ value.observedAt | date: "medium" : "UTC" }} UTC</time></dd>
+            <dt>OCI response time</dt>
+            <dd><time [attr.datetime]="value.respondedAt">{{ value.respondedAt | date: "medium" : "UTC" }} UTC</time></dd>
+            @if (value.accountingCutoff; as cutoff) {
+              <dt>Accounting cutoff</dt>
+              <dd><time [attr.datetime]="cutoff">{{ cutoff | date: "medium" : "UTC" }} UTC</time></dd>
+            } @else {
+              <dt>End of last reported interval</dt>
+              <dd><time [attr.datetime]="value.reportedThrough">{{ value.reportedThrough | date: "medium" : "UTC" }} UTC</time></dd>
+            }
+            <dt>Observation expiry</dt>
+            <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
           }
-          <dt>Observation expiry</dt>
-          <dd><time [attr.datetime]="value.expiresAt">{{ value.expiresAt | date: "medium" : "UTC" }} UTC</time></dd>
         </dl>
         @if (meter.warning; as warning) {
           <p class="oci-storage-warning"><strong>{{ warning }}</strong></p>
         }
+      }
+      @if (meter.lastSettledReason; as result) {
+        <p><strong>Last settled result</strong> {{ result }}</p>
+        <p>Last settled collection slot <time [attr.datetime]="meter.lastSettledAt">{{ meter.lastSettledAt | date: "medium" : "UTC" }} UTC</time></p>
       }
     </section>
   }

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Client } from "pg";
 import { ociStorageApi } from "../../src/application/oci-storage/api.ts";
-import type { MonthlyEvidence } from "../../src/application/oci-storage/contract.ts";
+import type { MonthlySubmission } from "../../src/application/oci-storage/contract.ts";
 import { storageRepository } from "../../src/storage/postgres/oci-storage.ts";
 import { onRequest } from "../../ui/functions/api/inventory/oci-storage.ts";
 
@@ -304,7 +304,7 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
         },
       },
       outbound: { gap: "usage-coverage-unverified", reading: null },
-    } satisfies MonthlyEvidence;
+    } satisfies MonthlySubmission;
     const api = ociStorageApi(
       upstreamToken,
       repository,
@@ -391,20 +391,32 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
     );
     const update = fixtureSlot(6);
     assert.equal(await repository.claim(update), true);
-    await assert.rejects(
-      repository.finish(update, {
-        gap: "oci-unavailable",
-        reading: null,
-        monthly: {
-          ...monthly,
-          requests: {
-            gap: null,
-            reading: { ...monthly.requests.reading, sku: "B88327" },
-          },
-        },
-      }),
-      /Invalid monthly OCI reading/,
-    );
+    // Call the SQL boundary directly so independent validation still runs on untyped input.
+    const invalidRequests = [
+      {
+        gap: null,
+        reading: { ...monthly.requests.reading, sku: "B88327" },
+      },
+      { gap: "oci-unavailable", reading: monthly.requests.reading },
+      {
+        gap: "accounting-cutoff-unverified",
+        reading: { ...monthly.requests.reading, coverage: "partial" },
+      },
+    ];
+    for (const requests of invalidRequests) {
+      await assert.rejects(
+        restricted.query(
+          "SELECT berth_oci_allowances.finish_storage($1,$2,$3,$4)",
+          [
+            tenancy,
+            update,
+            "oci-unavailable",
+            { storage: null, monthly: { ...monthly, requests } },
+          ],
+        ),
+        /Invalid monthly OCI (reading|outcome)/,
+      );
+    }
     const previous = await repository.read();
     assert.ok(previous.provenance?.pending);
     assert.deepEqual(previous.monthly, monthly);
@@ -419,23 +431,23 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
         Math.min(Date.parse(update) + 7_200_000, Date.parse(periodEnd)),
       ).toISOString(),
     } as const;
-    await repository.finish(update, {
+    const reportedOutbound = {
+      ...reported,
+      sku: "B88327",
+      used: 1_234,
+    } as const;
+    const provisional = {
       gap: "oci-unavailable",
       reading: null,
       monthly: {
         requests: { gap: "accounting-cutoff-unverified", reading: reported },
         outbound: {
-          gap: null,
-          reading: {
-            ...monthly.requests.reading,
-            sku: "B88327",
-            used: 0,
-            observedAt: update,
-            respondedAt: update,
-          },
+          gap: "accounting-cutoff-unverified",
+          reading: reportedOutbound,
         },
       },
-    });
+    } as const;
+    await repository.finish(update, provisional);
     const mixed = await (await readSaved()).json();
     assert.equal(mixed.gap, "oci-unavailable");
     assert.equal(mixed.reading.accountingCutoff, delivery);
@@ -443,11 +455,46 @@ test("one hourly claim survives duplicate delivery and a failed refresh preserve
       gap: "accounting-cutoff-unverified",
       reading: monthly.requests.reading,
     });
-    assert.equal(mixed.monthly.outbound.gap, null);
-    assert.equal(mixed.monthly.outbound.reading.sku, "B88327");
-    assert.equal(mixed.monthly.outbound.reading.used, 0);
+    assert.deepEqual(mixed.monthly.outbound, provisional.monthly.outbound);
     assert.deepEqual(mixed.provenance, {
       lastSettledAttemptAt: update,
+      pending: null,
+    });
+
+    await owner.query(
+      "UPDATE berth_oci_allowances.storage SET attempted_at = attempted_at - interval '1 hour' WHERE tenancy = $1",
+      [tenancy],
+    );
+    const latest = fixtureSlot(7);
+    assert.equal(await repository.claim(latest), true);
+    const beforeLateFinish = await repository.read();
+    await repository.finish(update, provisional);
+    assert.deepEqual(await repository.read(), beforeLateFinish);
+    const noOutboundUsage = {
+      gap: null,
+      reading: {
+        ...monthly.requests.reading,
+        sku: "B88327",
+        used: 0,
+        observedAt: latest,
+        respondedAt: latest,
+      },
+    } as const;
+    await repository.finish(latest, {
+      gap: "oci-unavailable",
+      reading: null,
+      monthly: {
+        requests: { gap: "oci-unavailable", reading: null },
+        outbound: noOutboundUsage,
+      },
+    });
+    const retained = await (await readSaved()).json();
+    assert.deepEqual(retained.monthly, {
+      requests: { gap: "oci-unavailable", reading: monthly.requests.reading },
+      outbound: noOutboundUsage,
+    });
+    assert.deepEqual(retained.provenance, {
+      lastSettledAttemptAt: latest,
       pending: null,
     });
   } finally {

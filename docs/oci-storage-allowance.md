@@ -87,10 +87,23 @@ conservative decimal 20 GB Always Free allowance and the warning band. The manag
   [Cost Analysis API][cost-analysis]
 - The saved contract supports a defensibly closed period-to-date cutoff with
   complete coverage. Synthetic fixtures exercise qualified amounts and warning
-  bands. A qualified reading expires within 24 hours of observation and at the
-  UTC month boundary at the latest. A failed refresh keeps the dated prior
-  reading Stale for that meter. One meter's failure leaves the other readings
-  usable when they independently qualify.
+  bands. A qualified reading can establish headroom once its UTC billing period
+  is current and both its observation time and accounting cutoff have arrived.
+  It expires within 24 hours of observation and at the next UTC month boundary
+  at the latest. A saved reading dated in the future can qualify when its time
+  arrives without another read. A failed refresh keeps the dated prior reading
+  Stale for that meter. One meter's failure leaves the other readings usable
+  when they independently qualify.
+- A fresh reading for a single applicable origin zone can show the fixed
+  advisory 10,000 GB outbound allowance. Remaining allowance stays Unknown
+  until the reading has a qualifying accounting cutoff. A missing, conflicting
+  or stale scope leaves the applicable allowance Unknown. An earlier zone and
+  its reported usage may still appear as a dated observation.
+- Collector submissions couple the SKU to its meter and allow a complete
+  reading with a cutoff, a provisional reading without a cutoff, or an
+  unavailable result. The saved response can carry an older reading alongside
+  a newer gap. PostgreSQL validates each submission and applies it only to the
+  latest matching claim.
 
 ## Collection provenance
 
@@ -104,13 +117,23 @@ their scheduled slot, so the deadline starts at the database claim.
 The panel labels retained evidence as the previous observation during a pending
 collection. A fresh and qualified previous observation may still show its
 remaining allowance and warning band. The observation keeps its original cutoff
-and expiry. A collection
-becomes overdue after ten seconds from claim. This covers the collector's
-four-second bound, one second for a new database connection, two queries of up
-to 1.5 seconds each during finish, and margin for dispatch and cleanup. Overdue
-status marks a retained reading Stale and suppresses headroom and warnings.
+and expiry. Each meter's retained gap is shown as a last settled result when
+its settled slot is available. An expired or rolled-over observation keeps its
+own freshness explanation. When the settled slot is unavailable, the panel
+leaves the outcome unattributed.
+
+A collection becomes overdue after ten seconds from claim. This covers the
+collector's four-second bound, one second for a new database connection, two
+queries of up to 1.5 seconds each during finish, and margin for dispatch and
+cleanup. Overdue status marks a retained reading Stale and suppresses headroom
+and warnings.
 A new claim that replaces an overdue or unknown-age claim keeps the previous
 observation Stale during collection. A finish can settle only its own latest claim.
+During an Infrastructure visit, a timer or saved read that observes expiry,
+rollover or an overdue deadline keeps that status for the retained observation
+or claim after a clock rollback. A timer that wakes before an unobserved
+deadline schedules another check. Clock transitions make no provider call or
+saved read.
 
 Earlier response shapes remain readable. A legacy row settled before upgrade
 has a known scheduled slot. A legacy unsettled row has an unknown claim time,

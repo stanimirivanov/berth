@@ -51,6 +51,8 @@ function monthlyReasonMessage(
       return "Saved OCI monthly evidence could not be read.";
     case "previous-period":
       return "Previous billing period.";
+    case "awaiting-observation":
+      return "The saved OCI observation time has not arrived.";
     case "expired":
       return "The saved OCI reading has expired.";
     case "account-unverified":
@@ -96,6 +98,9 @@ export class OciStorageAllowance {
   protected readonly reading = computed(() => this.snapshot()?.reading ?? null);
   protected readonly pending = computed(
     () => this.snapshot()?.provenance?.pending,
+  );
+  protected readonly lastSettledAt = computed(
+    () => this.snapshot()?.provenance?.lastSettledAttemptAt ?? null,
   );
   protected readonly collectionMessage = computed(() => {
     const collection = this.loading() ? null : this.collection();
@@ -190,10 +195,22 @@ export class OciStorageAllowance {
 
   protected readonly monthly = computed(() =>
     monthlyMeters.map((display) => {
-      const { reading, status, reason, remaining, warning } =
-        this.monthlyReadings()[display.meter];
+      const {
+        reading,
+        status,
+        reason,
+        applicableAllowance,
+        remaining,
+        warning,
+      } = this.monthlyReadings()[display.meter];
+      const lastSettledAt = this.pending() ? this.lastSettledAt() : null;
+      const gap = this.snapshot()?.monthly?.[display.meter].gap ?? null;
       return {
         ...display,
+        lastSettledAt,
+        lastSettledReason: lastSettledAt
+          ? monthlyReasonMessage(display.meter, gap)
+          : null,
         reading,
         status,
         reason: monthlyReasonMessage(display.meter, reason),
@@ -201,6 +218,10 @@ export class OciStorageAllowance {
           reading && reading.sku !== requestUsageSku
             ? outboundZones[reading.sku]
             : null,
+        applicableAllowance:
+          applicableAllowance === null
+            ? null
+            : applicableAllowance / display.divisor,
         remaining: remaining === null ? null : remaining / display.divisor,
         warning: warning === null ? null : warningMessage[warning],
       };

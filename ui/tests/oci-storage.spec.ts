@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import { inventoryPage, verified } from "./inventory-fixture";
+import { reportedOutboundSnapshot } from "./oci-allowance-fixture";
 
 const observedAt = "2026-11-28T14:12:00.000Z";
 const respondedAt = "2026-11-28T14:01:00.000Z";
@@ -396,22 +397,18 @@ test("a pending collection keeps its previous observation and becomes stale at i
   saved = {
     ...previous,
     attemptedAt,
-    provenance: {
-      ...provenance,
-      pending: { ...provenance.pending, overdueAt: "2026-11-28T14:18:00.000Z" },
-    },
-    gap: "accounting-cutoff-unverified",
+    provenance: { lastSettledAttemptAt: attemptedAt, pending: null },
     reading: {
       ...previous.reading,
       usedBytes: 19_000_000_000,
-      accountingCutoff: null,
+      observedAt: startedAt,
     },
   };
   await refreshAllowances(page).click();
-  await expect(collectionStatus(page)).toContainText("Collection pending.");
-  await expect(status.getByText("Unknown", { exact: true })).toBeVisible();
+  await expect(collectionStatus(page)).toHaveCount(0);
+  await expect(status.getByText("Current", { exact: true })).toBeVisible();
   await expect(storage.getByText("19 GB", { exact: true })).toBeVisible();
-  await expect(storage.getByText("Near limit")).toHaveCount(0);
+  await expect(storage.getByText("Near limit")).toBeVisible();
 });
 
 test("a new pending slot preserves the stale status of an overdue collection's previous observation", async ({
@@ -688,5 +685,361 @@ test("monthly OCI warnings and rollover are independent from storage and transfe
   await expect(requests).not.toContainText("threshold reached");
   await expect(storage.getByRole("status")).toContainText("Current");
   await expect(outbound.getByRole("status")).toContainText("Stale");
+  await expect(outbound).not.toContainText("threshold reached");
+});
+
+test("monthly OCI headroom waits for the billing month and observation without another read", async ({
+  page,
+}) => {
+  const november = "2026-11-30T23:59:55.000Z";
+  const december = "2026-12-01T00:00:00.000Z";
+  const decemberObservation = "2026-12-01T00:00:03.000Z";
+  const novemberObservation = "2026-11-30T23:59:57.000Z";
+  const fixture = {
+    ...storageReading(),
+    monthly: {
+      requests: {
+        gap: null,
+        reading: {
+          sku: "B91627",
+          used: 0,
+          source: "OCI Usage API",
+          coverage: "complete",
+          periodStart: december,
+          periodEnd: "2027-01-01T00:00:00.000Z",
+          observedAt: decemberObservation,
+          respondedAt: "2026-12-01T00:00:01.000Z",
+          reportedThrough: "2026-12-01T00:00:01.000Z",
+          accountingCutoff: "2026-12-01T00:00:01.000Z",
+          expiresAt: "2026-12-01T00:00:05.000Z",
+        },
+      },
+      outbound: {
+        gap: null,
+        reading: {
+          sku: "B88327",
+          used: 9_500_000,
+          source: "OCI Usage API",
+          coverage: "complete",
+          periodStart: "2026-11-01T00:00:00.000Z",
+          periodEnd: december,
+          observedAt: novemberObservation,
+          respondedAt: novemberObservation,
+          reportedThrough: "2026-11-30T23:59:56.000Z",
+          accountingCutoff: "2026-11-30T23:59:56.000Z",
+          expiresAt: december,
+        },
+      },
+    },
+  };
+  const requestsSent: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/inventory\/oci-storage|oraclecloud\.com/.test(request.url())) {
+      requestsSent.push(
+        `${request.method()} ${new URL(request.url()).pathname}`,
+      );
+    }
+  });
+  await page.clock.install({ time: new Date(Date.parse(november) - 30_000) });
+  await page.route(/\/api\/inventory\?/, (route) =>
+    route.fulfill({ json: inventoryPage([verified]) }),
+  );
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({ json: fixture }),
+  );
+  await page.goto("/");
+  await connect(page);
+
+  const requests = page.getByRole("region", {
+    name: "OCI Object Storage API requests",
+  });
+  const outbound = page.getByRole("region", { name: "OCI outbound transfer" });
+  await expect(
+    requests.getByText("OCI Usage API", { exact: true }),
+  ).toBeVisible();
+  await page.clock.pauseAt(new Date(november));
+  await expect(requests.getByRole("status")).toContainText("Unknown");
+  await expect(outbound.getByRole("status")).toContainText("Unknown");
+  await expect(outbound).not.toContainText("threshold reached");
+  // Chromium renders the timer's update on its next frame.
+  await page.clock.runFor(1_999);
+  await expect(outbound.getByRole("status")).toContainText("Unknown");
+  await page.clock.runFor(21);
+  await expect(outbound.getByRole("status")).toContainText("Current");
+  await expect(outbound).toContainText("95% threshold reached");
+  await page.clock.runFor(3_000);
+  await expect(outbound.getByRole("status")).toContainText(
+    "Previous billing period",
+  );
+  await expect(outbound).not.toContainText("threshold reached");
+  await expect(requests.getByRole("status")).toContainText("Unknown");
+  await page.clock.runFor(2_979);
+  await expect(requests.getByRole("status")).toContainText("Unknown");
+  await page.clock.runFor(21);
+  await expect(requests.getByRole("status")).toContainText("Current");
+  await expect(requests).toContainText("50,000 requests");
+  await page.clock.runFor(1_979);
+  await expect(requests.getByRole("status")).toContainText("Current");
+  await page.clock.runFor(21);
+  await expect(requests.getByRole("status")).toContainText("expired");
+  expect(requestsSent).toEqual(["GET /api/inventory/oci-storage"]);
+
+  await page.clock.setSystemTime(new Date(novemberObservation));
+  await page.clock.resume();
+  await refreshAllowances(page).click();
+  await expect(refreshAllowances(page)).toBeEnabled();
+  await expect(outbound.getByRole("status")).toContainText(
+    "Previous billing period",
+  );
+  await expect(outbound).not.toContainText("threshold reached");
+  expect(requestsSent).toEqual(Array(2).fill("GET /api/inventory/oci-storage"));
+});
+
+test("observed monthly expiry and collection overdue survive clock rollback and the same saved read", async ({
+  page,
+}) => {
+  const attemptedAt = "2026-11-28T14:12:02.000Z";
+  const requestExpiry = "2026-11-28T14:12:10.000Z";
+  const claimDeadline = "2026-11-28T14:12:12.000Z";
+  const outboundExpiry = "2026-11-28T14:12:18.000Z";
+  const complete = {
+    source: "OCI Usage API",
+    coverage: "complete",
+    periodStart: "2026-11-01T00:00:00.000Z",
+    periodEnd: "2026-12-01T00:00:00.000Z",
+    observedAt,
+    respondedAt,
+    reportedThrough: cutoffAt,
+    accountingCutoff: cutoffAt,
+  };
+  const pending = {
+    ...storageReading(),
+    attemptedAt,
+    provenance: {
+      lastSettledAttemptAt: observedAt,
+      pending: { startedAt: attemptedAt, overdueAt: claimDeadline },
+    },
+    monthly: {
+      requests: {
+        gap: null,
+        reading: {
+          ...complete,
+          sku: "B91627",
+          expiresAt: requestExpiry,
+          used: 49_000,
+        },
+      },
+      outbound: {
+        gap: null,
+        reading: {
+          ...complete,
+          sku: "B88327",
+          expiresAt: outboundExpiry,
+          used: 9_500_000,
+        },
+      },
+    },
+  };
+  let saved: unknown = pending;
+  const requestsSent: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/inventory\/oci-storage|oraclecloud\.com/.test(request.url())) {
+      requestsSent.push(
+        `${request.method()} ${new URL(request.url()).pathname}`,
+      );
+    }
+  });
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({ json: saved }),
+  );
+  await openInfrastructure(page);
+  await connect(page);
+  const requests = page.getByRole("region", {
+    name: "OCI Object Storage API requests",
+  });
+  const outbound = page.getByRole("region", { name: "OCI outbound transfer" });
+  await expect(requests).toContainText("95% threshold reached");
+  await expect(outbound).toContainText("95% threshold reached");
+  await expect(collectionStatus(page)).toContainText("Collection pending.");
+
+  await page.clock.pauseAt(new Date(attemptedAt));
+  await page.clock.runFor(8_020);
+  await expect(requests.getByRole("status")).toContainText("expired");
+  await expect(outbound).toContainText("95% threshold reached");
+  await page.clock.setSystemTime(new Date(attemptedAt));
+  // The claim's staggered timer fires early after rollback and must re-arm.
+  await page.clock.runFor(2_050);
+  await expect(collectionStatus(page)).toContainText("Collection pending.");
+  await expect(requests.getByRole("status")).toContainText("expired");
+  await expect(requests).not.toContainText("threshold reached");
+
+  await page.clock.runFor(8_000);
+  await expect(collectionStatus(page)).toContainText("Collection overdue.");
+  await expect(outbound).not.toContainText("threshold reached");
+  await page.clock.setSystemTime(new Date(attemptedAt));
+  await page.clock.runFor(6_050);
+  await expect(collectionStatus(page)).toContainText("Collection overdue.");
+  await expect(requests.getByRole("status")).toContainText("expired");
+  expect(requestsSent).toEqual(["GET /api/inventory/oci-storage"]);
+
+  await page.clock.resume();
+  await refreshAllowances(page).click();
+  await expect(refreshAllowances(page)).toBeEnabled();
+  await expect(collectionStatus(page)).toContainText("Collection overdue.");
+  await expect(requests.getByRole("status")).toContainText("expired");
+  await expect(requests).not.toContainText("threshold reached");
+  await expect(outbound).not.toContainText("threshold reached");
+  expect(requestsSent).toEqual(Array(2).fill("GET /api/inventory/oci-storage"));
+
+  const newObservation = "2026-11-28T14:12:06.000Z";
+  saved = {
+    ...pending,
+    gap: "oci-unavailable",
+    provenance: { lastSettledAttemptAt: attemptedAt, pending: null },
+    monthly: {
+      ...pending.monthly,
+      requests: {
+        gap: null,
+        reading: {
+          ...pending.monthly.requests.reading,
+          observedAt: newObservation,
+          expiresAt: "2026-11-28T14:12:11.000Z",
+        },
+      },
+      outbound: { ...pending.monthly.outbound, gap: "oci-unavailable" },
+    },
+  };
+  await refreshAllowances(page).click();
+  await expect(collectionStatus(page)).toHaveCount(0);
+  await expect(requests.getByRole("status")).toContainText("Current");
+  await expect(outbound.getByRole("status")).toContainText("Stale");
+});
+
+test("pending monthly evidence dates each last settled gap separately from the previous observation", async ({
+  page,
+}) => {
+  const latestSlot = "2026-11-28T14:12:02.000Z";
+  const lastSettledSlot = "2026-11-28T14:11:00.000Z";
+  const pending = {
+    startedAt: latestSlot,
+    overdueAt: "2026-11-28T14:12:12.000Z",
+  };
+  const fixture = {
+    ...storageReading(),
+    attemptedAt: latestSlot,
+    provenance: { lastSettledAttemptAt: lastSettledSlot, pending },
+    monthly: {
+      requests: {
+        gap: "oci-unavailable",
+        reading: {
+          sku: "B91627",
+          used: 40_000,
+          source: "OCI Usage API",
+          coverage: "complete",
+          periodStart: "2026-11-01T00:00:00.000Z",
+          periodEnd: "2026-12-01T00:00:00.000Z",
+          observedAt: respondedAt,
+          respondedAt,
+          reportedThrough: cutoffAt,
+          accountingCutoff: cutoffAt,
+          expiresAt: "2026-11-28T14:10:00.000Z",
+        },
+      },
+      outbound: { gap: "outbound-scope-unverified", reading: null },
+    },
+  };
+  let saved: unknown = fixture;
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({ json: saved }),
+  );
+  await openInfrastructure(page);
+  await connect(page);
+  const requests = page.getByRole("region", {
+    name: "OCI Object Storage API requests",
+  });
+  const outbound = page.getByRole("region", { name: "OCI outbound transfer" });
+  await expect(collectionStatus(page)).toContainText("Collection pending.");
+  await expect(requests.getByRole("status")).toContainText("expired");
+  await expect(requests).toContainText("Previous observation");
+  await expect(
+    requests.locator(`time[datetime="${respondedAt}"]`).first(),
+  ).toBeVisible();
+  await expect(requests).toContainText(
+    "Last settled result OCI could not provide a monthly usage reading.",
+  );
+  await expect(
+    requests.locator(`time[datetime="${lastSettledSlot}"]`),
+  ).toBeVisible();
+  await expect(outbound).toContainText(
+    "Last settled result OCI reported multiple outbound pricing zones.",
+  );
+  await expect(
+    outbound.locator(`time[datetime="${lastSettledSlot}"]`),
+  ).toBeVisible();
+  await expect(outbound.getByRole("status")).not.toContainText(
+    "multiple outbound pricing zones",
+  );
+
+  saved = {
+    ...fixture,
+    provenance: {
+      lastSettledAttemptAt: null,
+      pending: { startedAt: null, overdueAt: null },
+    },
+  };
+  await refreshAllowances(page).click();
+  await expect(collectionStatus(page)).toContainText(
+    "Collection outcome unknown.",
+  );
+  await expect(requests).not.toContainText("Last settled result");
+  await expect(outbound).not.toContainText("multiple outbound pricing zones");
+  await expect(requests.getByRole("status")).toContainText("expired");
+});
+
+test("an advisory outbound limit requires one applicable zone independently of the cutoff", async ({
+  page,
+}) => {
+  const reported = reportedOutboundSnapshot;
+  let saved: unknown = reported;
+  await page.route("**/api/inventory/oci-storage", (route) =>
+    route.fulfill({ json: saved }),
+  );
+  await openInfrastructure(page);
+  await connect(page);
+  const outbound = page.getByRole("region", { name: "OCI outbound transfer" });
+  const applicable = outbound
+    .locator("dt", { hasText: "Applicable outbound allowance" })
+    .locator("+ dd");
+  const remaining = outbound
+    .locator("dt", { hasText: "Remaining allowance" })
+    .locator("+ dd");
+  await expect(applicable).toHaveText("10,000 GB");
+  await expect(remaining).toHaveText("Unknown");
+  await expect(
+    outbound.locator("dt", { hasText: /^Origin zone$/ }).locator("+ dd"),
+  ).toHaveText("APAC, Japan and South America");
+  await expect(outbound).toContainText("9,876.543 GB");
+  await expect(outbound).not.toContainText("threshold reached");
+
+  saved = {
+    ...reported,
+    monthly: {
+      ...reported.monthly,
+      outbound: {
+        ...reported.monthly.outbound,
+        gap: "outbound-scope-unverified",
+      },
+    },
+  };
+  await refreshAllowances(page).click();
+  await expect(applicable).toHaveText("Unknown");
+  await expect(remaining).toHaveText("Unknown");
+  await expect(
+    outbound.locator("dt", { hasText: "Reported origin zone" }).locator("+ dd"),
+  ).toHaveText("APAC, Japan and South America");
+  await expect(outbound).toContainText("9,876.543 GB");
+  await expect(outbound.getByRole("status")).toContainText(
+    "multiple outbound pricing zones",
+  );
   await expect(outbound).not.toContainText("threshold reached");
 });
