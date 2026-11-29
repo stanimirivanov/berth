@@ -52,6 +52,10 @@ test("the read-only browser artifact opens retained reads without Retry provisio
   });
 
   await page.goto("/");
+  await expect(page.getByRole("banner")).toContainText("Read only");
+  await expect(page.getByRole("contentinfo")).toHaveText(
+    "No lifecycle controls. No provider requests. Historical evidence remains unchanged.",
+  );
   await expect(
     page.getByRole("heading", { name: "Infrastructure" }),
   ).toBeVisible();
@@ -117,6 +121,12 @@ test("the read-only browser artifact opens retained reads without Retry provisio
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Retry provisioning" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Check provider" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Approve proposal" }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("region", { name: "Attention reasons" }).getByRole("link", {

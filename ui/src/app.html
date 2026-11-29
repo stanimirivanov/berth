@@ -13,9 +13,9 @@
       Operation history
     </a>
   </nav>
-  <span class="readonly">Read only</span>
+  <span class="capability">{{ capabilities.label }}</span>
 </header>
 <main>
   <router-outlet />
 </main>
-<footer>No lifecycle controls. No provider requests. Historical evidence remains unchanged.</footer>
+<footer>{{ capabilities.description }}</footer>

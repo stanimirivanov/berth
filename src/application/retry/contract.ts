@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { validRetryTimestamp } from "../../../contracts/retry-timing.ts";
 import type { RetryObservation, RetryTarget } from "./observation.ts";
 
 /** Canonical UUID for Retry operation, proposal and Inventory links. */
@@ -9,10 +10,7 @@ export const retryId = Schema.String.check(
 );
 /** PostgreSQL timestamps with an explicit offset, preserving wire precision. */
 export const retryTimestamp = Schema.String.check(
-  Schema.isPattern(
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/,
-  ),
-  Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+  Schema.makeFilter(validRetryTimestamp),
 );
 /** Exact OCI target fields shared by claims and continuation proposals. */
 export const retryTargetFields = {

@@ -599,7 +599,9 @@ test("expired retry accounts for one read-only check, deduplicates, and preserve
         )
       ).rows[0]?.value;
     const agedSource = await owner.query(
-      "SELECT observed_at::text AS observed_at FROM berth_retry.reconciliations WHERE operation=$1",
+      `UPDATE berth_retry.reconciliations
+       SET observed_at=date_trunc('second',observed_at)-interval '0.876544 seconds'
+       WHERE operation=$1 RETURNING observed_at::text`,
       [candidate.operation],
     );
     await owner.query(
@@ -692,6 +694,11 @@ test("expired retry accounts for one read-only check, deduplicates, and preserve
     assert.equal(offered.limits.applicationCleanup, 12);
     assert.equal(offered.proposal, continuation);
     assert.equal(offered.binding, undefined);
+    assert.match(offered.evidence.observedAt, /\.123456(?:Z|[+-]\d{2}:\d{2})$/);
+    assert.deepEqual(
+      await openContinuation(candidate.operation, null),
+      offered,
+    );
     const approve = async (id: string = continuation) =>
       (
         await runtime.query(
@@ -732,6 +739,8 @@ test("expired retry accounts for one read-only check, deduplicates, and preserve
     assert.equal(lostAcknowledgement.status, 503);
     assert.equal(firstApproval.continuation, continuation);
     assert.equal(firstApproval.progress, "awaiting-activation");
+    assert.equal(firstApproval.startsAt, offered.startsAt);
+    assert.equal(firstApproval.expiresAt, offered.expiresAt);
     loseResponse = false;
     const recovered = await send(`${parentRoute}/continuation`, "GET", session);
     assert.deepEqual(await recovered.json(), firstApproval);

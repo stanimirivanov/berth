@@ -27,6 +27,7 @@ import {
 } from "@angular/material/list";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { ActivatedRoute, RouterLink } from "@angular/router";
+import { timestampCeilingMillis } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import { activeExpiry, attentionReasons, ownerProcedures } from "./attention";
@@ -177,9 +178,15 @@ export class OperationHistory {
   });
 
   protected readonly retryAccessLabel = RetryPanel.accessLabel;
-  protected readonly retryOriginalExpired = computed(() => {
+  private readonly retryOriginalDeadline = computed(() => {
     const detail = this.detail();
-    return detail !== null && Date.parse(detail.record.expiresAt) <= this.now();
+    return detail && this.retryAccessLabel
+      ? timestampCeilingMillis(detail.record.expiresAt)
+      : null;
+  });
+  protected readonly retryOriginalExpired = computed(() => {
+    const deadline = this.retryOriginalDeadline();
+    return deadline !== null && deadline <= this.now();
   });
 
   protected readonly recoveryLinks = computed(() => {
@@ -219,9 +226,10 @@ export class OperationHistory {
       const operations = this.store.list()?.items ?? [];
       const selected = this.store.detail()?.record;
       const visible = selected ? [...operations, selected] : operations;
-      const deadlines = visible
-        .map(activeExpiry)
-        .filter((expiry): expiry is number => expiry !== null && expiry > now);
+      const deadlines = [
+        ...visible.map(activeExpiry),
+        this.retryOriginalDeadline(),
+      ].filter((expiry): expiry is number => expiry !== null && expiry > now);
       this.now.set(now);
       if (deadlines.length) {
         // Recheck locally at the next expiry. Do not refresh the history API.

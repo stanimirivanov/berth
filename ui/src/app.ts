@@ -4,6 +4,7 @@ import {
   ViewEncapsulation,
 } from "@angular/core";
 import { RouterLink, RouterLinkActive, RouterOutlet } from "@angular/router";
+import { appCapabilities } from "./app-capabilities";
 import { createInventoryReader } from "./infrastructure/inventory-data-access";
 import { INVENTORY_READER } from "./infrastructure/inventory-reader";
 import { InventoryStore } from "./infrastructure/inventory-store";
@@ -41,4 +42,6 @@ import {
   styleUrl: "./app.css",
   encapsulation: ViewEncapsulation.None,
 })
-export class App {}
+export class App {
+  protected readonly capabilities = appCapabilities;
+}

@@ -1,13 +1,9 @@
 import * as Schema from "effect/Schema";
+import {
+  validApprovalChronology,
+  validProposalChronology,
+} from "../../../contracts/retry-timing.ts";
 import { retryId, retryTargetFields, retryTimestamp } from "./contract.ts";
-
-/** Preserve PostgreSQL's sub-millisecond digits when comparing decoded timestamps. */
-function timestampMicros(value: string) {
-  const remainder = /[.]\d{3}(\d{1,3})/.exec(value)?.[1];
-  return (
-    BigInt(Date.parse(value)) * 1000n + BigInt(remainder?.padEnd(3, "0") ?? "0")
-  );
-}
 
 const ownerProcedure = Schema.Literal(
   "https://github.com/stanimirivanov/berth/blob/main/docs/trial/retry-continuation.md",
@@ -80,17 +76,7 @@ const proposal = Schema.Union([
       Schema.Literal("verify-and-remove-fixture"),
     ]),
   }),
-]).check(
-  Schema.makeFilter(({ startsAt, creationCutoff, expiresAt, approveBy }) => {
-    const cutoff = timestampMicros(creationCutoff);
-    const expiry = timestampMicros(expiresAt);
-    return (
-      timestampMicros(startsAt) < cutoff &&
-      cutoff < expiry &&
-      timestampMicros(approveBy) <= cutoff
-    );
-  }),
-);
+]).check(Schema.makeFilter(validProposalChronology));
 const approvalFields = {
   operation: retryId,
   scope: Schema.Literal("after-expiry"),
@@ -125,14 +111,7 @@ const approval = Schema.Union([
       "execution-stopped",
     ]),
   }),
-]).check(
-  Schema.makeFilter(({ startsAt, expiresAt, approvedAt }) => {
-    const expiry = timestampMicros(expiresAt);
-    return (
-      timestampMicros(startsAt) < expiry && timestampMicros(approvedAt) < expiry
-    );
-  }),
-);
+]).check(Schema.makeFilter(validApprovalChronology));
 
 /** Decode a status read, keeping private retained and provider fields out of the UI. */
 export const decodeContinuation = Schema.decodeUnknownSync(

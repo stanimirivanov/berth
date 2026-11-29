@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { retryApi } from "../src/application/retry/api.ts";
-import { decodeContinuation } from "../src/application/retry/continuation.ts";
+import {
+  decodeApproval,
+  decodeContinuation,
+} from "../src/application/retry/continuation.ts";
 import type { RetryAction } from "../src/application/retry/contract.ts";
+import {
+  invalidRetryApprovals,
+  invalidRetryProposals,
+  preciseRetryApproval,
+  preciseRetryProposal,
+} from "./fixtures/retry-wire.ts";
 
 const credential = `berth-retry-owner-v1.${"x".repeat(43)}`;
 const operation = "62ebd914-6089-4e41-81a4-75081cb1cef3";
@@ -284,4 +293,23 @@ test("continuation decoding rejects inconsistent progress and unsafe proposal sh
     },
   ])
     assert.throws(() => decodeContinuation(invalid));
+});
+
+test("Retry decoders validate calendar dates and compare PostgreSQL instants at wire precision", () => {
+  assert.deepEqual(
+    decodeContinuation(preciseRetryProposal),
+    preciseRetryProposal,
+  );
+  assert.deepEqual(
+    decodeContinuation(preciseRetryApproval),
+    preciseRetryApproval,
+  );
+  assert.deepEqual(decodeApproval(preciseRetryApproval), preciseRetryApproval);
+  for (const [reason, body] of Object.entries(invalidRetryProposals)) {
+    assert.throws(() => decodeContinuation(body), reason);
+  }
+  for (const [reason, body] of Object.entries(invalidRetryApprovals)) {
+    assert.throws(() => decodeContinuation(body), reason);
+    assert.throws(() => decodeApproval(body), reason);
+  }
 });
