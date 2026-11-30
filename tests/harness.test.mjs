@@ -172,6 +172,7 @@ test("native D1 schedule composes only injected SQL and the application port", (
     [host, 'import "../providers/cloudflare/d1-management.ts";'],
     [host, 'import "../../tests/fixtures/d1-host.ts";'],
     [host, 'import "pg";'],
+    [schedule, 'import { d1Lifecycle } from "./lifecycle.ts";'],
     [schedule, 'import "../../storage/postgres/d1-lifecycle.ts";'],
     ["src/trial/live-index.ts", 'import "../managed-d1/host.ts";'],
   ])) {

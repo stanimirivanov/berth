@@ -179,20 +179,32 @@ async function nextOccurrence() {
   return stamp;
 }
 
-/** Verify that the schedule transaction read the row before its blocker released it. */
-async function waitForScheduleLock(pid: number, closesAt: string) {
+/** Observe each schedule claim waiting while the fixture owns the operation lock. */
+async function waitForScheduleLock(pid: number, closesAt: string, count = 1) {
   while (Date.now() < Date.parse(closesAt)) {
-    const { rowCount } = await administrator.query(
-      `SELECT pid FROM pg_stat_activity
+    const { rows } = await administrator.query<{ waiting: number }>(
+      `SELECT count(*)::integer AS waiting FROM pg_stat_activity
        WHERE usename = 'berth_d1_executor' AND state = 'active'
-         AND wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))
-         AND clock_timestamp() < $2::timestamptz`,
+         AND wait_event_type = 'Lock'
+         AND clock_timestamp() < $2::timestamptz
+       HAVING bool_or($1 = ANY(pg_blocking_pids(pid)))`,
       [pid, closesAt],
     );
-    if (rowCount === 1) return;
+    if (rows[0]?.waiting === count) return;
     await delay(10);
   }
-  assert.fail("The schedule claim did not block before the approval closed");
+  assert.fail(`Expected ${count} schedule claims waiting on the operation`);
+}
+
+/** Discard a fixture connection if its open transaction cannot be rolled back. */
+async function rollbackAndRelease(client: pg.PoolClient) {
+  let rolledBack = false;
+  try {
+    await client.query("ROLLBACK");
+    rolledBack = true;
+  } finally {
+    client.release(!rolledBack);
+  }
 }
 
 test("D1 native schedule scopes an attested delivery to one approved operation across concurrent hosts and restart", async () => {
@@ -335,12 +347,12 @@ test("D1 native scheduling checks expiry after the database lock and leaves inel
     provider,
   );
   const holder = await administrator.connect();
-  const {
-    rows: [session],
-  } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-  assert.ok(session);
   let pending: Promise<Response> | undefined;
   try {
+    const {
+      rows: [session],
+    } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    assert.ok(session);
     await holder.query("BEGIN");
     await holder.query(
       "SELECT id FROM berth_d1.operation WHERE id = $1 FOR UPDATE",
@@ -350,15 +362,87 @@ test("D1 native scheduling checks expiry after the database lock and leaves inel
     await waitForScheduleLock(session.pid, approval.closesAt);
     await delay(Math.max(0, Date.parse(approval.closesAt) - Date.now()) + 20);
   } finally {
-    await holder.query("ROLLBACK");
-    holder.release();
-    assert.equal((await pending)?.status, 204);
+    try {
+      await rollbackAndRelease(holder);
+    } finally {
+      await pending;
+    }
   }
+  assert.equal((await pending)?.status, 204);
   assert.deepEqual(requests, []);
   assert.deepEqual(await scheduledReceipts(), []);
   const history = await app.history(approval.id);
   assert.equal(history?.dispatchId, null);
   assert.deepEqual(history?.requests, []);
+});
+
+test("D1 native scheduling dispatches CREATE when contention consumes most of the approval window", async () => {
+  const approval = {
+    ...provision(),
+    closesAt: new Date(Date.now() + 2400).toISOString(),
+    requestLimit: 2,
+  };
+  const { provider, requests } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const scheduledAt = await nextOccurrence();
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    executor,
+    provider,
+  );
+  const holder = await administrator.connect();
+  const id = "contended-in-window-occurrence";
+  let pending: Promise<Response> | undefined;
+  try {
+    const {
+      rows: [session],
+    } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    assert.ok(session);
+    await holder.query("BEGIN");
+    await holder.query(
+      "SELECT id FROM berth_d1.operation WHERE id = $1 FOR UPDATE",
+      [approval.id],
+    );
+    pending = host.fetch(nativeDelivery(id, scheduledAt));
+    await waitForScheduleLock(session.pid, approval.closesAt);
+    await delay(Math.max(0, Date.parse(approval.closesAt) - Date.now() - 800));
+    const { rowCount } = await holder.query(
+      `SELECT pid FROM pg_stat_activity
+       WHERE usename = 'berth_d1_executor' AND wait_event_type = 'Lock'
+         AND $1 = ANY(pg_blocking_pids(pid))
+         AND $2::timestamptz - clock_timestamp()
+           BETWEEN interval '1 millisecond' AND clock_timestamp() - query_start`,
+      [session.pid, approval.closesAt],
+    );
+    assert.equal(rowCount, 1, "The lock wait must exceed the remaining window");
+  } finally {
+    try {
+      await rollbackAndRelease(holder);
+    } finally {
+      await pending;
+    }
+  }
+  assert.equal((await pending)?.status, 204);
+  assert.deepEqual(requests, [
+    `GET ${collection}?page=1&per_page=10`,
+    `POST ${collection}`,
+  ]);
+  const history = await app.history(approval.id);
+  assert.equal(history?.outcome, "succeeded");
+  assert.deepEqual(
+    history?.requests.map(({ kind }) => kind),
+    ["inventory", "create"],
+  );
+  assert.deepEqual(await scheduledReceipts(), [
+    {
+      delivery_hash: createHash("sha256").update(id).digest("hex"),
+      operation_id: approval.id,
+      scheduled_at: new Date(scheduledAt),
+    },
+  ]);
 });
 
 test("D1 leaves the receipt uncharged when the contended operation becomes ineligible", async () => {
@@ -393,10 +477,13 @@ test("D1 leaves the receipt uncharged when the contended operation becomes ineli
     );
     await holder.query("COMMIT");
   } finally {
-    await holder.query("ROLLBACK");
-    holder.release();
-    assert.equal((await pending)?.status, 204);
+    try {
+      await rollbackAndRelease(holder);
+    } finally {
+      await pending;
+    }
   }
+  assert.equal((await pending)?.status, 204);
   assert.deepEqual(requests, []);
   assert.deepEqual(await scheduledReceipts(), []);
   const history = await app.history(approval.id);
@@ -545,11 +632,41 @@ test("D1 SQL preserves a recorded epoch, request count, and terminal outcome", a
         label,
       );
     } finally {
-      await client.query("ROLLBACK");
-      client.release();
+      await rollbackAndRelease(client);
     }
   }
   assert.deepEqual(await app.history(approval.id), settled);
+});
+
+test("D1 receipt privileges allow only executor insertion and the operation projection", async () => {
+  assert.deepEqual(
+    (await executor.query("SELECT operation_id FROM berth_d1.schedule_receipt"))
+      .rows,
+    [],
+  );
+  for (const [role, query] of [
+    [executor, "SELECT delivery_hash FROM berth_d1.schedule_receipt"],
+    [executor, "SELECT scheduled_at FROM berth_d1.schedule_receipt"],
+    [executor, "UPDATE berth_d1.schedule_receipt SET scheduled_at = now()"],
+    [executor, "DELETE FROM berth_d1.schedule_receipt"],
+    [owner, "SELECT operation_id FROM berth_d1.schedule_receipt"],
+    [
+      owner,
+      "INSERT INTO berth_d1.schedule_receipt SELECT NULL, NULL, NULL WHERE false",
+    ],
+  ] as const) {
+    await assert.rejects(role.query(query), { code: "42501" }, query);
+  }
+  const { rows } = await administrator.query(`
+    SELECT privilege_type FROM information_schema.table_privileges
+    WHERE grantee = 'PUBLIC' AND table_schema = 'berth_d1'
+      AND table_name = 'schedule_receipt'
+    UNION ALL
+    SELECT privilege_type FROM information_schema.column_privileges
+    WHERE grantee = 'PUBLIC' AND table_schema = 'berth_d1'
+      AND table_name = 'schedule_receipt'
+  `);
+  assert.deepEqual(rows, []);
 });
 
 /** Teardown needs its own authorization and a dated fixture proof for the owned UUID. */
@@ -575,6 +692,8 @@ function teardown(instanceId: string) {
 test("D1 resumes only the final listing for a fresh native occurrence after a committed DELETE acknowledgment", async () => {
   const create = { ...provision(), requestLimit: 2 };
   const replacement = { name, uuid: "33333333-3333-4333-8333-333333333333" };
+  const listingStarted = Promise.withResolvers<void>();
+  const finalListing = Promise.withResolvers<Response>();
   let removed = false;
   const { provider, requests } = intercept((url, method) => {
     if (method === "POST") return success({ name, uuid });
@@ -583,7 +702,9 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
       return success(null);
     }
     if (url.endsWith(uuid)) return success({ name, uuid });
-    return listing(removed ? [replacement] : []);
+    if (!removed) return listing([]);
+    listingStarted.resolve();
+    return finalListing.promise;
   });
   const app = d1Lifecycle(ledger, provider);
   assert.equal(await app.approveProvisioning(create), true);
@@ -639,9 +760,10 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
     { instanceId: create.id, presence: "uncertain", target },
   ]);
 
-  const restarted = new pg.Pool({ ...config, user: "berth_d1_executor" });
   const freshId = "native-delete-next-occurrence";
   const freshAt = await nextOccurrence();
+  const restarted = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  let resumed: Promise<Response>[] = [];
   try {
     const host = hostedD1Schedule(binding, restarted, provider);
     assert.equal(
@@ -651,15 +773,68 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
     assert.deepEqual(await app.history(remove.id), acknowledged);
     assert.equal(requests.length, 4);
     assert.deepEqual(await scheduledReceipts(), [receipt(id, scheduledAt)]);
+    const holder = await administrator.connect();
+    try {
+      await holder.query("BEGIN");
+      const {
+        rows: [session],
+      } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      assert.ok(session);
+      await holder.query(
+        "SELECT id FROM berth_d1.operation WHERE id = $1 FOR UPDATE",
+        [remove.id],
+      );
+      resumed = [
+        host.fetch(nativeDelivery(freshId, freshAt)),
+        hostedD1Schedule(binding, executor, provider).fetch(
+          nativeDelivery(freshId, freshAt),
+        ),
+      ];
+      await waitForScheduleLock(
+        session.pid,
+        new Date(Date.now() + 1500).toISOString(),
+        2,
+      );
+    } finally {
+      await rollbackAndRelease(holder);
+    }
+    await Promise.race([
+      listingStarted.promise,
+      Promise.all(resumed).then(() => assert.fail("No resumed final listing")),
+    ]);
+    const duplicate = await Promise.race([
+      ...resumed,
+      delay(1500, null, { ref: false }),
+    ]);
     assert.equal(
-      (await host.fetch(nativeDelivery(freshId, freshAt))).status,
+      duplicate?.status,
       204,
+      "A duplicate returns while the listing is still in flight",
     );
+    assert.equal((await app.history(remove.id))?.settledAt, null);
+    assert.deepEqual(await scheduledReceipts(), [
+      receipt(id, scheduledAt),
+      receipt(freshId, freshAt),
+    ]);
   } finally {
-    await restarted.end();
+    finalListing.resolve(listing([replacement]));
+    try {
+      await Promise.all(resumed);
+    } finally {
+      await restarted.end();
+    }
   }
-  assert.equal(requests.length, 5);
-  assert.equal(requests[4], `GET ${collection}?page=1&per_page=10`);
+  for (const response of await Promise.all(resumed)) {
+    assert.equal(response.status, 204);
+    assert.equal(await response.text(), "");
+  }
+  assert.deepEqual(requests, [
+    `GET ${collection}?page=1&per_page=10`,
+    `POST ${collection}`,
+    `GET ${collection}/${uuid}`,
+    `DELETE ${collection}/${uuid}`,
+    `GET ${collection}?page=1&per_page=10`,
+  ]);
   assert.deepEqual(await scheduledReceipts(), [
     receipt(id, scheduledAt),
     receipt(freshId, freshAt),
@@ -1175,11 +1350,6 @@ test("D1 retains uncertainty when a CREATE never reaches the provider and the ac
 });
 
 test("D1 rejects a CREATE settlement that waits on the ledger past approval expiry", async () => {
-  const holder = await administrator.connect();
-  const {
-    rows: [holdingSession],
-  } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-  assert.ok(holdingSession);
   const approval = {
     ...provision(),
     closesAt: new Date(Date.now() + 1500).toISOString(),
@@ -1196,9 +1366,15 @@ test("D1 rejects a CREATE settlement that waits on the ledger past approval expi
     return success({ name, uuid });
   });
   const app = d1Lifecycle(ledger, provider);
-  assert.equal(await app.approveProvisioning(approval), true);
-  const delivery = app.deliver(approval.id);
+  const holder = await administrator.connect();
+  let delivery: Promise<void> | undefined;
   try {
+    const {
+      rows: [holdingSession],
+    } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    assert.ok(holdingSession);
+    assert.equal(await app.approveProvisioning(approval), true);
+    delivery = app.deliver(approval.id);
     await Promise.race([
       callback.promise,
       delivery.then(() => assert.fail("CREATE did not deliver a response")),
@@ -1224,9 +1400,11 @@ test("D1 rejects a CREATE settlement that waits on the ledger past approval expi
     );
     await delay(Math.max(0, expiresAt - Date.now()) + 20);
   } finally {
-    await holder.query("ROLLBACK");
-    holder.release();
-    await delivery;
+    try {
+      await rollbackAndRelease(holder);
+    } finally {
+      await delivery;
+    }
   }
   await app.deliver(approval.id);
   const history = await app.history(approval.id);

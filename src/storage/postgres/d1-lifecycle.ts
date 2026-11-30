@@ -188,12 +188,14 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
       >(
         // Read eligibility from the locked row version, which can differ from
         // the statement snapshot after waiting on the old version of the row.
+        // Return the statement-start budget because the caller subtracts the
+        // full query round trip, including the lock wait.
         `WITH locked AS MATERIALIZED (
            SELECT * FROM berth_d1.operation WHERE id = $1 FOR UPDATE
          ), decision AS MATERIALIZED (
            SELECT locked.*, clock_timestamp() AS checked_at FROM locked
          ), eligible AS MATERIALIZED (
-           SELECT d.id, d.checked_at, p.ownership AS provisioning_ownership
+           SELECT d.id, p.ownership AS provisioning_ownership
            FROM decision d LEFT JOIN berth_d1.operation p ON p.id = d.provisioning_id
            WHERE d.outcome = 'active' AND d.owner_evidence IS NULL
              AND d.checked_at >= d.opens_at AND d.checked_at <= d.closes_at - interval '1 millisecond'
@@ -213,9 +215,9 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
            UPDATE berth_d1.operation AS o SET dispatch_id = coalesce(o.dispatch_id, gen_random_uuid())
            FROM eligible LEFT JOIN receipt ON receipt.operation_id = eligible.id
            WHERE o.id = eligible.id AND ($2::text IS NULL OR receipt.operation_id IS NOT NULL)
-           RETURNING o.*, eligible.checked_at, eligible.provisioning_ownership
+           RETURNING o.*, eligible.provisioning_ownership
          )
-         SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - claim.checked_at)) * 1000)::integer AS remaining_ms
+         SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - statement_timestamp())) * 1000)::integer AS remaining_ms
          FROM claim`,
         [id, delivery?.hash ?? null, delivery?.scheduledAt ?? null],
       );

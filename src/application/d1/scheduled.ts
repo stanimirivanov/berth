@@ -3,6 +3,8 @@ import { boundedJson, requestBodySignal } from "../../http/bounded-json.ts";
 import type { D1ScheduledDelivery } from "./lifecycle.ts";
 import { isD1FixtureTimestamp, isD1Uuid } from "./validation.ts";
 
+const maxBodyBytes = 4096;
+
 /** Pin a single preapproved operation to its exact Neon trigger outside the request. */
 export interface D1ScheduleBinding {
   readonly operationId: string;
@@ -59,13 +61,20 @@ export function d1Schedule(
       const invocation = request.headers.get("x-neon-trigger-invocation-id");
       if (!invocation || invocation.length > 256 || invocation.includes(","))
         return new Response(null, { status: 401 });
-      if (request.headers.get("content-type") !== "application/json")
+      const mediaType = request.headers.get("content-type")?.split(";", 1)[0];
+      if (mediaType?.trim().toLowerCase() !== "application/json")
         return new Response(null, { status: 400 });
       let timestamp: string | undefined;
       try {
         const signal = requestBodySignal(request, 1000);
         timestamp = scheduledAt(
-          await boundedJson(request.body, signal, 4096),
+          await boundedJson(
+            request.body,
+            signal,
+            maxBodyBytes,
+            undefined,
+            maxBodyBytes + 128,
+          ),
           invocation,
           triggerId,
         );
