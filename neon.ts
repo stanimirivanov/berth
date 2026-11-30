@@ -113,3 +113,23 @@ export const managedBucketSchedule = {
   name: "berth-managed-bucket",
   schedule: { cron: "* * * * *" },
 };
+
+/** Package the D1 schedule executor with local fixture bindings only. */
+export const d1ScheduleFunction = {
+  slug: "berthd1schedule255",
+  name: "Berth D1 schedule fixture",
+  source: "./src/managed-d1/index.ts",
+  runtime: "nodejs24" as const,
+  bundler: "esbuild" as const,
+  env: {},
+};
+
+/** Neon delivers POST requests to this path after an explicitly enabled trigger fires. */
+export const d1ScheduleTrigger = {
+  type: "schedule" as const,
+  name: "berth-d1-schedule",
+  function_slug: d1ScheduleFunction.slug,
+  function_path: "/scheduled",
+  enabled: false,
+  schedule: { cron: "* * * * *" },
+};

@@ -84,7 +84,8 @@
     "test:bucket-provisioning-db": "pnpm run build && node dist/tests/integration/bucket-provisioning.test.js",
     "test:bucket-provisioning-browser": "pnpm run build && pnpm run build:ui && pnpm --dir ui exec playwright test --config playwright.bucket-provisioning.config.ts",
     "test:oci-storage-db": "pnpm run build && node --test dist/tests/integration/oci-storage.test.js",
-    "test:d1-lifecycle-db": "pnpm run build && node --test dist/tests/integration/d1-lifecycle.test.js"
+    "test:d1-lifecycle-db": "pnpm run build && node --test dist/tests/integration/d1-lifecycle.test.js",
+    "build:d1-schedule": "pnpm run build && node dist/scripts/build-d1-schedule.js"
   },
   "dependencies": {
     "@effect/platform-node": "4.1.4",

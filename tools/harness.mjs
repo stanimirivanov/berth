@@ -15,6 +15,7 @@ const runtimePackages = {
   "src/storage/postgres/d1-lifecycle.ts": ["pg"],
   "src/providers/cloudflare/d1-management.ts": ["node:https", "node:stream"],
   "src/managed-d1/host.ts": [],
+  "src/managed-d1/index.ts": ["node:http", "node:stream", "pg"],
   "src/application/bucket-provisioning/contract.ts": [],
   "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
   "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],
@@ -122,6 +123,11 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/d1/lifecycle.ts",
     "src/application/d1/scheduled.ts",
     "src/storage/postgres/d1-lifecycle.ts",
+  ],
+  "src/managed-d1/index.ts": [
+    "src/application/d1/validation.ts",
+    "src/managed-d1/host.ts",
+    "src/providers/cloudflare/d1-management.ts",
   ],
   "src/storage/postgres/d1-lifecycle.ts": [
     "src/application/d1/contract.ts",
