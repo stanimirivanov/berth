@@ -31,8 +31,8 @@ import {
 const accountId = "11111111111111111111111111111111";
 const listPath = "?page=1&per_page=10";
 const collection = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database`;
-const hostedToken = "synthetic-d1-executor";
-const ownerToken = "synthetic-d1-independent-owner";
+const hostedToken = "fixture";
+const ownerToken = "owner";
 
 /** Synthetic service token for the simulated Neon D1 reads. */
 export const d1FixtureReadToken = "d1-fixture-read-only".repeat(2);
