@@ -8,6 +8,8 @@ import ts from "typescript-ast";
 const runtimePackages = {
   "src/http/empty-control.ts": [],
   "src/http/bounded-json.ts": [],
+  "src/application/d1/contract.ts": [],
+  "src/providers/cloudflare/d1-management.ts": ["node:https", "node:stream"],
   "src/application/bucket-provisioning/contract.ts": [],
   "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
   "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],
@@ -102,6 +104,10 @@ const runtimePackages = {
 
 /** Application imports are explicit, including type-only dependencies across its capability interfaces. */
 const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
+  "src/providers/cloudflare/d1-management.ts": [
+    "src/application/d1/contract.ts",
+    "src/http/bounded-json.ts",
+  ],
   "src/managed-bucket/index.ts": ["src/managed-bucket/host.ts"],
   "src/managed-bucket/host.ts": [
     "contracts/bucket-review-path.ts",

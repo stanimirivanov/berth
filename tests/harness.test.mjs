@@ -51,6 +51,42 @@ test("architecture checks all module syntax and rejects runtime administrator ac
   );
 });
 
+test("D1 management implements only its application port and bounded HTTP boundary", () => {
+  const adapter = "src/providers/cloudflare/d1-management.ts";
+  const port = "src/application/d1/contract.ts";
+  const composition = [
+    'import { request } from "node:https";',
+    'import { Readable } from "node:stream";',
+    'import type { D1Management } from "../../application/d1/contract.ts";',
+    'import { boundedJson } from "../../http/bounded-json.ts";',
+  ].join("\n");
+  const files = {
+    [adapter]: composition,
+    [port]: "",
+    "src/http/bounded-json.ts": "",
+    "src/providers/oci/client.ts": "",
+    "src/trial/live-index.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, specifier] of /** @type {const} */ ([
+    [adapter, "@alchemy.run/cloudflare"],
+    [adapter, "node:fs"],
+    [adapter, "../oci/client.ts"],
+    [port, "../../providers/cloudflare/d1-management.ts"],
+    ["src/trial/live-index.ts", "../providers/cloudflare/d1-management.ts"],
+  ])) {
+    const findings = analyze({
+      ...files,
+      [file]: `${files[file]}\nimport ${JSON.stringify(specifier)};`,
+    });
+    assert.ok(
+      findings.some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+    );
+  }
+});
+
 test("managed teardown evidence validation has no administrator or network imports", () => {
   const evidence =
     "src/application/bucket-provisioning/owner-teardown-evidence.ts";

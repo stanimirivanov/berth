@@ -1,0 +1,60 @@
+# Fixture-only D1 management
+
+Issue [#245](https://github.com/stanimirivanov/berth/issues/245) qualifies the
+management boundary for one empty, unbound database with an intercepted
+Cloudflare transport. The D1 application owns the port and the caller retains
+the CREATE receipt. The adapter pins a single account and intended provider
+name. The existing OCI verdict and cleanup reserve are unchanged.
+
+## Provider selection
+
+In the pinned `@alchemy.run/cloudflare@2.0.0-beta.86`,
+`src/D1/Database.ts` implements a `read` path that can adopt by name when it
+has no output. Its `reconcile` path can fall back to a name after a cached UUID
+returns `DatabaseNotFound`, and can relist and adopt after an
+`InvalidProperty` create result. Its `delete` trusts the account and UUID in
+that output and suppresses `DatabaseNotFound`. The underlying Distilled D1
+operations also expose retry policy. An inventory guard alone leaves the
+name-adoption paths after a race or a lost response. Berth uses a narrow
+one-shot HTTP adapter for this capability.
+
+## Scope and evidence
+
+- CREATE takes the trusted caller's Free-plan finding for that account and
+  reads one unfiltered page sized to the Free-plan database limit. Exact
+  pagination counts and distinct, complete identities establish coverage
+  when the page has no continuation. Incomplete inventory, a collision or a
+  full account stops before CREATE.
+  The provider's explicit D1 quota refusal remains a separate outcome and
+  needs no cleanup request.
+- Successful CREATE evidence comes from the response to the pinned account
+  URL and includes the requested name and a valid UUID absent from the
+  preflight inventory. The API result has no required account echo. The
+  adapter checks any echo it receives and forbids redirects. A missing,
+  contradictory or malformed response leaves a possible dispatch uncertain.
+- GET and DELETE use only the UUID in a retained CREATE receipt within the
+  configured scope. The trusted caller's teardown evidence binds verified
+  emptiness and write exclusion to the same identity through deletion.
+  A fresh exact GET verifies the target before the DELETE dispatch. A
+  provider DELETE acknowledgment and exact-UUID absence are distinct
+  observations. A DELETE refusal after the identity preflight requires a
+  later observation to establish absence. Closing teardown with independent
+  provider evidence is part of the later durable slice.
+- A port call has a five-second deadline and follows any earlier caller
+  cancellation. CREATE and DELETE each allow at most one mutation dispatch.
+  The Node HTTPS client opens a direct connection for each request and
+  leaves redirects and HTTP 421 unresolved. The fixture suite counts writes
+  at the socket boundary. Each response body is bounded to 64 KiB and 128
+  chunks. Duplicate JSON members invalidate the reply. Outcomes carry fixed
+  labels for provider refusals, unknown reads and uncertain writes. The API
+  token and raw provider diagnostics stay within the transport.
+
+Durable approval, request reservation, proof collection and live account
+qualification belong to later work. This slice exercised only synthetic
+account, token and database identities.
+
+[Cloudflare D1 limits](https://developers.cloudflare.com/d1/platform/limits/) ·
+[D1 error codes](https://developers.cloudflare.com/d1/observability/debug-d1/#api-error-codes) ·
+[Inventory](https://developers.cloudflare.com/api/resources/d1/subresources/database/methods/list/) ·
+[Create](https://developers.cloudflare.com/api/resources/d1/subresources/database/methods/create/) ·
+[Delete](https://developers.cloudflare.com/api/resources/d1/subresources/database/methods/delete/)
