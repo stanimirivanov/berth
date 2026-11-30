@@ -185,6 +185,7 @@ function postgresD1Delivery(
         id,
         dispatchId: row.dispatch_id,
         remainingMilliseconds: row.remaining_ms,
+        scope: { accountId: row.account_id, name: row.name },
         action,
       };
     },

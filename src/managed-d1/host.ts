@@ -1,5 +1,8 @@
 import type { D1Management } from "../application/d1/contract.ts";
-import { d1Delivery } from "../application/d1/lifecycle.ts";
+import {
+  type D1ManagementForScope,
+  d1Delivery,
+} from "../application/d1/lifecycle.ts";
 import {
   type D1ScheduleBinding,
   d1Schedule,
@@ -10,7 +13,7 @@ import { postgresD1ScheduleLedger } from "../storage/postgres/d1-lifecycle.ts";
 export function hostedD1Schedule(
   binding: D1ScheduleBinding,
   sql: Parameters<typeof postgresD1ScheduleLedger>[0],
-  provider: D1Management,
+  provider: D1Management | D1ManagementForScope,
 ) {
   return d1Schedule(
     binding,

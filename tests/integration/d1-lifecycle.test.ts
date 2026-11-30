@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { after, before, beforeEach, test } from "node:test";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, beforeEach, type TestContext, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
+import { unzipSync } from "fflate";
 import pg from "pg";
+import { d1ScheduleFunction, d1ScheduleTrigger } from "../../neon.ts";
 import type { D1OwnedReceipt } from "../../src/application/d1/contract.ts";
 import {
   type D1OwnerRemovalEvidence,
@@ -187,6 +196,7 @@ function nativeDelivery(
     path?: string;
     header?: string | null;
     trigger?: string;
+    operationId?: string;
     rawBody?: string;
   } = {},
 ) {
@@ -208,6 +218,7 @@ function nativeDelivery(
           name: "d1-test",
         },
         data: { scheduled_at: scheduledAt },
+        ...(options.operationId && { operation_id: options.operationId }),
         previous_attempts: [],
         previous_attempts_omitted: 0,
       }),
@@ -232,6 +243,390 @@ async function nextOccurrence() {
   await delay(25);
   return stamp;
 }
+
+/** Apply runtime environment settings only for the fixture work that exercises them. */
+async function withEnvironment<T>(
+  settings: Record<string, string | undefined>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous = Object.entries(settings).map(([key, value]) => {
+    const saved = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    return [key, saved] as const;
+  });
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/** Build the supported artifact and load the unmodified entry under fresh runtime settings. */
+async function archiveHandler(t: TestContext) {
+  const buildReport: unknown = JSON.parse(
+    execFileSync(process.execPath, ["dist/scripts/build-d1-schedule.js"], {
+      encoding: "utf8",
+    }),
+  );
+  const archive = await readFile("dist/d1-schedule.zip");
+  assert.deepEqual(buildReport, {
+    bundle: "dist/d1-schedule.zip",
+    bytes: archive.length,
+    sha256: createHash("sha256").update(archive).digest("hex"),
+  });
+  const entries = unzipSync(archive);
+  assert.deepEqual(Object.keys(entries), ["index.mjs"]);
+  assert.ok(entries["index.mjs"]);
+  const directory = await mkdtemp(join(tmpdir(), "berth-d1-schedule-"));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const entry = join(directory, "index.mjs");
+  await writeFile(entry, entries["index.mjs"]);
+  return (settings: Record<string, string | undefined>) =>
+    withEnvironment(settings, async () => {
+      const location = pathToFileURL(entry);
+      location.searchParams.set("instance", randomUUID());
+      const {
+        default: handler,
+      }: { default: { fetch(request: Request): Promise<Response> } } =
+        await import(location.href);
+      return handler;
+    });
+}
+
+/** Reproduce the documented gateway strip on a public request before invoking the worker. */
+function stripPublicNeonHeaders(request: Request) {
+  const headers = new Headers(request.headers);
+  for (const key of [...headers.keys()]) {
+    if (key.startsWith("x-neon-")) headers.delete(key);
+  }
+  return new Request(request, { headers });
+}
+
+/** Point the archive at the disposable scheduler login and the designated HTTP recorder. */
+function archiveSettings(
+  operationId: string,
+  trigger: string,
+  httpPort: number,
+) {
+  return {
+    BERTH_D1_OPERATION_ID: operationId,
+    BERTH_D1_TRIGGER_ID: trigger,
+    BERTH_D1_FIXTURE_POSTGRES_PORT: String(port),
+    BERTH_D1_FIXTURE_POSTGRES_PASSWORD: schedulerConfig.password,
+    BERTH_D1_FIXTURE_HTTP_PORT: String(httpPort),
+    BERTH_D1_FIXTURE_ACCOUNT_ID: undefined,
+    BERTH_D1_FIXTURE_NAME: undefined,
+  };
+}
+
+/** Enforce the database and D1 recorder as the only socket destinations during delivery. */
+function observeBundleConnections(t: TestContext, httpPort: number) {
+  const attempted: number[] = [];
+  const rejected: { host: string | null; port: number | null }[] = [];
+  const connect = Socket.prototype.connect;
+  t.mock.method(
+    Socket.prototype,
+    "connect",
+    function (this: Socket, ...args: unknown[]) {
+      const [arg] = args;
+      const endpoint = Array.isArray(arg) ? arg[0] : arg;
+      const options =
+        typeof endpoint === "number"
+          ? { port: endpoint, host: args[1] }
+          : endpoint;
+      const target =
+        typeof options === "object" && options !== null ? options : {};
+      const host =
+        "host" in target && typeof target.host === "string"
+          ? target.host
+          : null;
+      const targetPort =
+        "port" in target && typeof target.port === "number"
+          ? target.port
+          : null;
+      if (
+        host !== "127.0.0.1" ||
+        (targetPort !== port && targetPort !== httpPort)
+      ) {
+        rejected.push({ host, port: targetPort });
+        throw Error("Unexpected archive socket destination");
+      }
+      attempted.push(targetPort);
+      return Reflect.apply(connect, this, args);
+    },
+  );
+  return { attempted, rejected };
+}
+
+test("the emitted Neon D1 archive dispatches the approved operation through the restricted login", async (t) => {
+  assert.equal(d1ScheduleFunction.slug, "berthd1schedule255");
+  assert.equal(d1ScheduleFunction.runtime, "nodejs24");
+  assert.deepEqual(d1ScheduleFunction.env, {});
+  assert.equal(d1ScheduleTrigger.enabled, false);
+  assert.equal(d1ScheduleTrigger.type, "schedule");
+  assert.equal(d1ScheduleTrigger.function_path, "/scheduled");
+  assert.equal(d1ScheduleTrigger.function_slug, d1ScheduleFunction.slug);
+  const load = await archiveHandler(t);
+
+  const requests: {
+    method: string;
+    path: string;
+    authorization: string | null;
+    body: string;
+  }[] = [];
+  const appeared = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fixture = createServer(async (request, res) => {
+    request.setEncoding("utf8");
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    requests.push({
+      method: request.method ?? "",
+      path: request.url ?? "",
+      authorization: request.headers.authorization ?? null,
+      body,
+    });
+    appeared.resolve();
+    await release.promise;
+    const response =
+      request.method === "GET" ? listing([]) : success({ name, uuid });
+    res.writeHead(response.status, { "content-type": "application/json" });
+    res.end(await response.text());
+  });
+  fixture.listen(0, "127.0.0.1");
+  t.after(() => {
+    fixture.close();
+  });
+  await once(fixture, "listening");
+  const address = fixture.address();
+  assert.ok(address && typeof address === "object");
+
+  const approval = provision();
+  const trigger = `trigger-${randomUUID()}`;
+  assert.equal(await ledger.authorizeProvisioning(approval), true);
+  const inheritedOwnerUrl = "postgresql://postgres@127.0.0.1:1/neondb";
+  for (const key of ["DATABASE_URL", "DATABASE_URL_UNPOOLED"]) {
+    const saved = process.env[key];
+    t.after(() => {
+      if (saved === undefined) delete process.env[key];
+      else process.env[key] = saved;
+    });
+    process.env[key] = inheritedOwnerUrl;
+  }
+  const settings = archiveSettings(approval.id, trigger, address.port);
+  const connections = observeBundleConnections(t, address.port);
+  const handler = await load(settings);
+  const occurrence = await nextOccurrence();
+  const invocation = "neon-native-fixture";
+  const deliver = (options: Parameters<typeof nativeDelivery>[2] = {}) =>
+    nativeDelivery(invocation, occurrence, {
+      path: d1ScheduleTrigger.function_path,
+      trigger,
+      ...options,
+    });
+  for (const [key, rejected] of [
+    ["BERTH_D1_TRIGGER_ID", undefined],
+    ["BERTH_D1_TRIGGER_ID", "invalid-trigger"],
+    ["BERTH_D1_OPERATION_ID", "not-a-uuid"],
+    ["BERTH_D1_FIXTURE_POSTGRES_PORT", "postgresql://fixture.invalid"],
+    ["BERTH_D1_FIXTURE_POSTGRES_PASSWORD", undefined],
+    ["BERTH_D1_FIXTURE_HTTP_PORT", "https://fixture.invalid"],
+  ] as const) {
+    const misconfigured = await load({ ...settings, [key]: rejected });
+    assert.equal((await misconfigured.fetch(deliver())).status, 503, key);
+  }
+  assert.equal((await handler.fetch(deliver({ path: "/other" }))).status, 404);
+  assert.equal(
+    (await handler.fetch(deliver({ trigger: `trigger-${randomUUID()}` })))
+      .status,
+    400,
+  );
+  assert.equal((await handler.fetch(deliver({ header: null }))).status, 401);
+  assert.equal(
+    (await handler.fetch(stripPublicNeonHeaders(deliver()))).status,
+    401,
+  );
+  assert.deepEqual(connections, { attempted: [], rejected: [] });
+
+  const badLogin = await load({
+    ...settings,
+    BERTH_D1_FIXTURE_POSTGRES_PASSWORD: "a".repeat(43),
+  });
+  const failure = await badLogin.fetch(deliver());
+  assert.equal(failure.status, 503);
+  assert.equal(await failure.text(), "");
+
+  const unknown = await load({
+    ...settings,
+    BERTH_D1_OPERATION_ID: randomUUID(),
+  });
+  assert.equal(
+    (await unknown.fetch(deliver({ operationId: approval.id }))).status,
+    204,
+  );
+  const stale = new Date(Date.parse(approval.opensAt) - 1).toISOString();
+  assert.equal(
+    (await handler.fetch(nativeDelivery("stale", stale, { trigger }))).status,
+    204,
+  );
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await scheduledReceipts(), []);
+
+  const pending = handler.fetch(deliver({ operationId: randomUUID() }));
+  try {
+    await Promise.race([
+      appeared.promise,
+      pending.then((response) =>
+        assert.fail(`No D1 dispatch (HTTP ${response.status})`),
+      ),
+    ]);
+    const { rows } = await administrator.query(`
+      SELECT usename, datname FROM pg_stat_activity
+      WHERE application_name = 'berth-d1-schedule-fixture'
+    `);
+    assert.deepEqual(rows, [
+      { usename: "berth_d1_scheduler", datname: "neondb" },
+    ]);
+  } finally {
+    release.resolve();
+    assert.equal((await pending).status, 204);
+  }
+  const restarted = await load(settings);
+  assert.equal((await restarted.fetch(deliver())).status, 204);
+  const path = new URL(collection).pathname;
+  const inventoryRequest = {
+    method: "GET",
+    path: `${path}?page=1&per_page=10`,
+    authorization: null,
+    body: "",
+  };
+  assert.deepEqual(requests, [
+    inventoryRequest,
+    {
+      method: "POST",
+      path,
+      authorization: null,
+      body: JSON.stringify({ name }),
+    },
+  ]);
+  assert.deepEqual(await scheduledReceipts(), [
+    {
+      delivery_hash: createHash("sha256").update(invocation).digest("hex"),
+      operation_id: approval.id,
+      scheduled_at: new Date(occurrence),
+    },
+  ]);
+  const history = await ledger.history(approval.id);
+  assert.equal(history?.outcome, "succeeded");
+  assert.deepEqual(
+    history.requests.map(({ kind }) => kind),
+    ["inventory", "create"],
+  );
+
+  const removal = teardown(approval.id);
+  assert.equal(await ledger.authorizeTeardown(removal), true);
+  const scheduled = postgresD1ScheduleLedger(scheduler);
+  const acknowledged = await scheduled.begin(removal.id, {
+    hash: "b".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  });
+  assert.ok(acknowledged);
+  assert.equal(await scheduled.reserve(acknowledged, "get"), true);
+  assert.equal(await scheduled.reserve(acknowledged, "delete"), true);
+  assert.equal(await scheduled.acknowledgeDelete(acknowledged), true);
+
+  const resumed = await load({
+    ...archiveSettings(removal.id, trigger, address.port),
+    BERTH_D1_FIXTURE_ACCOUNT_ID: "33333333333333333333333333333333",
+    BERTH_D1_FIXTURE_NAME: "foreign-fixture-d1",
+  });
+  const resumedAt = await nextOccurrence();
+  const resumedInvocation = "neon-resume-fixture";
+  const delivery = nativeDelivery(resumedInvocation, resumedAt, { trigger });
+  assert.equal((await resumed.fetch(delivery)).status, 204);
+  assert.deepEqual(requests.slice(2), [inventoryRequest]);
+  assert.deepEqual((await scheduledReceipts()).slice(-1), [
+    {
+      delivery_hash: createHash("sha256")
+        .update(resumedInvocation)
+        .digest("hex"),
+      operation_id: removal.id,
+      scheduled_at: new Date(resumedAt),
+    },
+  ]);
+  const removalHistory = await ledger.history(removal.id);
+  assert.equal(removalHistory?.outcome, "succeeded");
+  assert.equal(removalHistory.reason, "verified-removal");
+  assert.deepEqual(
+    removalHistory.requests.map(({ kind }) => kind),
+    ["get", "delete", "inventory"],
+  );
+  assert.deepEqual(connections.rejected, []);
+  assert.equal(
+    connections.attempted.filter((targetPort) => targetPort === address.port)
+      .length,
+    requests.length,
+  );
+});
+
+test("the emitted Neon D1 archive stops at a redirect from the D1 fixture", async (t) => {
+  const load = await archiveHandler(t);
+  const requests: string[] = [];
+  const fixture = createServer((request, res) => {
+    requests.push(request.url ?? "");
+    res
+      .writeHead(307, {
+        location: "http://d1-redirect.invalid/must-not-follow",
+      })
+      .end();
+  });
+  fixture.listen(0, "127.0.0.1");
+  t.after(() => {
+    fixture.close();
+  });
+  await once(fixture, "listening");
+  const address = fixture.address();
+  assert.ok(address && typeof address === "object");
+  const approval = provision();
+  const trigger = `trigger-${randomUUID()}`;
+  assert.equal(await ledger.authorizeProvisioning(approval), true);
+  const connections = observeBundleConnections(t, address.port);
+  const startup = {
+    PGSSLNEGOTIATION: "direct",
+    PGOPTIONS: "-c fixture_invalid_startup=reject",
+    PGREPLICATION: "true",
+  };
+  const handler = await load({
+    ...archiveSettings(approval.id, trigger, address.port),
+    ...startup,
+  });
+  const delivery = nativeDelivery(
+    "neon-redirect-fixture",
+    await nextOccurrence(),
+    {
+      trigger,
+    },
+  );
+  const result = await withEnvironment(startup, () => handler.fetch(delivery));
+  assert.equal(result.status, 204);
+  assert.deepEqual(connections, {
+    attempted: [port, address.port],
+    rejected: [],
+  });
+  assert.deepEqual(requests, [
+    `${new URL(collection).pathname}?page=1&per_page=10`,
+  ]);
+  const history = await ledger.history(approval.id);
+  assert.equal(history?.outcome, "failed");
+  assert.deepEqual(
+    history.requests.map(({ kind }) => kind),
+    ["inventory"],
+  );
+});
 
 /** Observe each schedule claim waiting while the fixture owns the operation lock. */
 async function waitForScheduleLock(pid: number, closesAt: string, count = 1) {

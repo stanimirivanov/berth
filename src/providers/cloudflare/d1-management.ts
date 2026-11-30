@@ -10,6 +10,7 @@ import type {
   D1Rejected,
   D1RequestKind,
   D1ReserveRequest,
+  D1Scope,
   D1Unknown,
 } from "../../application/d1/contract.ts";
 import {
@@ -37,12 +38,13 @@ interface D1Request {
 /** Response metadata and stream needed to validate the scoped reply. */
 type D1Response = Pick<Response, "status" | "url" | "redirected" | "body">;
 
-/** Trusted composition pins the account and name and can intercept dispatch in fixtures. */
-interface D1Connection {
-  readonly accountId: string;
-  readonly name: string;
+/** Transport receives the exact endpoint, method, body and deadline selected by the adapter. */
+type D1Transport = (url: string, init: D1Request) => Promise<D1Response>;
+
+/** The direct adapter supports authentication and interception by trusted callers. */
+interface D1Connection extends D1Scope {
   readonly token: string;
-  readonly send?: (url: string, init: D1Request) => Promise<D1Response>;
+  readonly send?: D1Transport;
 }
 
 /** Send one HTTPS request on a fresh direct connection and stream its response. */
@@ -244,9 +246,11 @@ async function reserveBeforeDeadline(
   }
 }
 
-/** Pin all traffic to the configured account and use a single direct request per dispatch. */
-export function d1Management(connection: D1Connection): D1Management {
-  const { accountId, name, token, send = sendOnce } = connection;
+/** Pin D1 management requests to the configured account and explicit transport. */
+export function d1ManagementWithTransport(
+  { accountId, name }: D1Scope,
+  send: D1Transport,
+): D1Management {
   const validScope = isD1AccountId(accountId) && isD1Name(name);
   const collection = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database`;
 
@@ -272,12 +276,7 @@ export function d1Management(connection: D1Connection): D1Management {
         return send(url, {
           method,
           headers:
-            method === "POST"
-              ? {
-                  Authorization: `Bearer ${token}`,
-                  "Content-Type": "application/json",
-                }
-              : { Authorization: `Bearer ${token}` },
+            method === "POST" ? { "Content-Type": "application/json" } : {},
           ...(method === "POST" && { body: JSON.stringify({ name }) }),
           signal,
         });
@@ -470,4 +469,19 @@ export function d1Management(connection: D1Connection): D1Management {
       return { kind: "delete-acknowledged" };
     },
   };
+}
+
+/** Attach the caller's bearer before sending one direct or intercepted management request. */
+export function d1Management({
+  accountId,
+  name,
+  token,
+  send = sendOnce,
+}: D1Connection): D1Management {
+  return d1ManagementWithTransport({ accountId, name }, (url, init) =>
+    send(url, {
+      ...init,
+      headers: { Authorization: `Bearer ${token}`, ...init.headers },
+    }),
+  );
 }
