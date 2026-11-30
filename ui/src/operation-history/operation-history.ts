@@ -29,6 +29,7 @@ import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { ActivatedRoute, RouterLink } from "@angular/router";
 import { bucketTeardownLimit } from "../../contracts/bucket-teardown";
 import type { BucketProvisioningState } from "../../contracts/history-fields";
+import { D1FixturePanel } from "../d1-fixture/d1-fixture-panel";
 import { timestampCeilingMillis } from "../observation-time";
 import { isOperationId } from "../operation-id";
 import { OWNER_SESSION } from "../owner-access/owner-session";
@@ -42,6 +43,7 @@ import { RetryPanel } from "./retry/retry-panel";
 @Component({
   selector: "berth-operation-history",
   imports: [
+    D1FixturePanel,
     DatePipe,
     RouterLink,
     MatButtonModule,

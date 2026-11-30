@@ -86,6 +86,36 @@ listing provenance and write exclusion are trusted fixture inputs. Live
 Audit correlation, write exclusion and account qualification require separate
 evidence.
 
+## Local owner journey
+
+Run `BERTH_TEST_POSTGRES_PORT=<loopback-port> pnpm test:d1-fixture-browser`
+with fresh disposable PostgreSQL and the pinned Chromium installation. The
+suite stages and checks both release variants and a separate D1 fixture
+artifact under `ui/dist/d1-fixture/ui`. The fixture uses the existing Owner
+access session and saves D1 selections as `/operations?d1=<operation-id>`.
+Two separately reviewed approvals produce distinct History links. The local
+test actor closes Chromium before delivering each approval and replay to
+simulated Neon, then opens the saved link in a fresh Chromium instance. Both
+loopback listeners and the disposable ledger span those browser launches.
+Normal release builds omit the D1 controls and route.
+
+In the successful path, the intercepted hosted executor sends five requests
+including one CREATE and one DELETE. In the failure path it sends four,
+including one CREATE and one failed DELETE. A second fixture identity sends
+three independent owner requests, including one DELETE, for that failure
+path. Each final listing includes a different UUID with the same name.
+Inventory removes the original instance only after verified absence of its
+UUID. The independent cleanup path preserves the hosted outcome and its
+two charged teardown requests.
+
+From `ui/dist/d1-fixture/ui`, compile the fixture-only Pages Functions with
+the [read-only Wrangler pin](read-only-release.md#prepare-the-candidate).
+The `browser/` assets carry generated static CSP hashes. The staged D1
+handler requires an injected transport, which the Chromium harness maps
+onto a second loopback listener. It has no default upstream. The owner
+evidence login and native schedule simulation stay outside Pages and the
+browser.
+
 [Cloudflare D1 limits](https://developers.cloudflare.com/d1/platform/limits/) ·
 [D1 error codes](https://developers.cloudflare.com/d1/observability/debug-d1/#api-error-codes) ·
 [Inventory](https://developers.cloudflare.com/api/resources/d1/subresources/database/methods/list/) ·

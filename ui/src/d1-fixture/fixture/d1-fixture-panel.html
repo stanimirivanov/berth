@@ -1,0 +1,93 @@
+@if (store.visible()) {
+  @if (mode() === "inventory") {
+    <section aria-label="D1 fixture Inventory" [attr.aria-busy]="store.busy()">
+      <mat-card appearance="outlined">
+        <h2>D1 fixture Inventory</h2>
+        @if (store.inventory(); as row) {
+          <h3>{{ row.name }}</h3>
+          <dl>
+            <div><dt>Database UUID</dt><dd>{{ row.uuid ?? "Awaiting evidence" }}</dd></div>
+            <div><dt>Presence</dt><dd>{{ row.presence === "verified" ? "Verified" : "Uncertain" }}</dd></div>
+          </dl>
+          <a href="/operations?d1={{ row.id }}" routerLink="/operations" [queryParams]="{ d1: row.id }">Open D1 provisioning in Operation history</a>
+          @if (row.presence === "verified" && !store.approved() && !store.plan()) {
+            <button mat-stroked-button type="button" (click)="store.review(row)" [disabled]="store.busy()">Review D1 teardown</button>
+          }
+        } @else if (store.inventory() === null) {
+          <p>No known D1 instances</p>
+          @if (!store.approved() && !store.plan()) {
+            <button mat-stroked-button type="button" (click)="store.review()" [disabled]="store.busy()">Review D1 provisioning</button>
+          }
+        }
+        @if (store.plan(); as review) {
+          <section aria-label="D1 fixture review">
+            <h3>{{ review.action === "create" ? "Provision an empty, unbound database" : "Remove the empty, unbound database" }}</h3>
+            <dl>
+              <div><dt>Database name</dt><dd>{{ review.name }}</dd></div>
+              @if (review.uuid) {
+                <div><dt>Database UUID</dt><dd>{{ review.uuid }}</dd></div>
+              }
+              <div><dt>Provider request limit</dt><dd>{{ review.limit }}</dd></div>
+              <div><dt>Execution deadline</dt><dd><time [attr.datetime]="review.closesAt">{{ review.closesAt | date: 'medium' : 'UTC' }} UTC</time></dd></div>
+            </dl>
+            <button mat-flat-button type="button" (click)="store.approve(review)" [disabled]="store.busy()">
+              {{ review.action === "create" ? "Approve D1 provisioning" : "Approve D1 teardown" }}
+            </button>
+          </section>
+        }
+        @if (store.approved(); as decision) {
+          <p role="status">Approval saved for scheduled execution.</p>
+          <a href="/operations?d1={{ decision.id }}" routerLink="/operations" [queryParams]="{ d1: decision.id }">
+            {{ decision.action === "create" ? "Open D1 provisioning in Operation history" : "Open D1 teardown in Operation history" }}
+          </a>
+        }
+        <button mat-button type="button" (click)="store.refresh()" [disabled]="store.busy()">Refresh D1 Inventory</button>
+        @if (store.notice()) {
+          <p role="alert">{{ store.notice() }}</p>
+        }
+      </mat-card>
+    </section>
+  } @else {
+    <section aria-label="Selected D1 operation" [attr.aria-busy]="store.busy()">
+      <mat-card appearance="outlined">
+        <h2>D1 fixture operation details</h2>
+        @if (store.history(); as record) {
+          <h3>{{ record.action === "create" ? "D1 provisioning" : "D1 teardown" }}</h3>
+          <dl>
+            <div><dt>Operation</dt><dd>{{ record.id }}</dd></div>
+            <div><dt>Database name</dt><dd>{{ record.name }}</dd></div>
+            @if (record.uuid) {
+              <div><dt>Database UUID</dt><dd>{{ record.uuid }}</dd></div>
+            }
+            <div><dt>Approved at</dt><dd><time [attr.datetime]="record.authorizedAt">{{ record.authorizedAt | date: 'medium' : 'UTC' }} UTC</time></dd></div>
+            <div><dt>Hosted outcome</dt><dd>{{ record.outcome }}</dd></div>
+            <div><dt>Hosted requests</dt><dd>{{ record.used }} / {{ record.limit }}</dd></div>
+            @if (record.presenceAt) {
+              <div><dt>D1 presence verified</dt><dd><time data-evidence="presence" [attr.datetime]="record.presenceAt">{{ record.presenceAt | date: 'medium' : 'UTC' }} UTC</time></dd></div>
+            }
+            @if (record.removalAt) {
+              <div><dt>D1 removal verified</dt><dd><time data-evidence="removal" [attr.datetime]="record.removalAt">{{ record.removalAt | date: 'medium' : 'UTC' }} UTC</time></dd></div>
+            }
+            @if (record.ownerDeleteAt) {
+              <div><dt>Independent owner deletion acknowledged</dt><dd><time data-evidence="owner-delete" [attr.datetime]="record.ownerDeleteAt">{{ record.ownerDeleteAt | date: 'medium' : 'UTC' }} UTC</time></dd></div>
+            }
+            @if (record.ownerAbsenceAt) {
+              <div><dt>Independent owner absence verified</dt><dd><time data-evidence="owner-absence" [attr.datetime]="record.ownerAbsenceAt">{{ record.ownerAbsenceAt | date: 'medium' : 'UTC' }} UTC</time></dd></div>
+            }
+          </dl>
+          @if (record.needsAttention) {
+            <p role="status">Needs attention</p>
+          }
+          @if (record.related) {
+            <a href="/operations?d1={{ record.related }}" routerLink="/operations" [queryParams]="{ d1: record.related }">
+              {{ record.action === "create" ? "Open D1 teardown" : "Open D1 provisioning" }}
+            </a>
+          }
+        }
+        @if (store.notice()) {
+          <p role="alert">{{ store.notice() }}</p>
+        }
+      </mat-card>
+    </section>
+  }
+}

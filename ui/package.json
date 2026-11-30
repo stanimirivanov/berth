@@ -9,6 +9,7 @@
     "pnpm": "12.16.1"
   },
   "scripts": {
+    "build:d1-fixture": "ng build --configuration production,d1-fixture && node ../tools/build-ui-csp.mjs d1-fixture-build && node ../tools/stage-d1-fixture-pages.mjs",
     "start": "ng serve --host 127.0.0.1",
     "build": "ng build && node ../tools/build-ui-csp.mjs",
     "build:managed": "pnpm build && node ../tools/stage-managed-pages.mjs",

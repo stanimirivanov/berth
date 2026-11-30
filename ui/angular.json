@@ -78,6 +78,51 @@
                   "with": "src/operation-history/read-only/retry-panel.ts"
                 }
               ]
+            },
+            "d1-fixture": {
+              "outputPath": "dist/d1-fixture-build",
+              "fileReplacements": [
+                {
+                  "replace": "src/app-capabilities.ts",
+                  "with": "src/read-only/app-capabilities.ts"
+                },
+                {
+                  "replace": "src/owner-access/owner-evidence-path.ts",
+                  "with": "src/owner-access/read-only/owner-evidence-path.ts"
+                },
+                {
+                  "replace": "src/owner-access/bucket-review-path.ts",
+                  "with": "src/owner-access/read-only/bucket-review-path.ts"
+                },
+                {
+                  "replace": "src/infrastructure/bucket-review/bucket-review-panel.ts",
+                  "with": "src/infrastructure/read-only/bucket-review-panel.ts"
+                },
+                {
+                  "replace": "src/infrastructure/bucket-teardown/bucket-teardown-panel.ts",
+                  "with": "src/infrastructure/read-only/bucket-teardown-panel.ts"
+                },
+                {
+                  "replace": "src/infrastructure/components/verify-bucket-button.ts",
+                  "with": "src/infrastructure/read-only/verify-bucket-button.ts"
+                },
+                {
+                  "replace": "src/operation-history/components/cancel-provisioning-button.ts",
+                  "with": "src/operation-history/read-only/cancel-provisioning-button.ts"
+                },
+                {
+                  "replace": "src/operation-history/retry/retry-panel.ts",
+                  "with": "src/operation-history/read-only/retry-panel.ts"
+                },
+                {
+                  "replace": "src/d1-fixture/d1-fixture-panel.ts",
+                  "with": "src/d1-fixture/fixture/d1-fixture-panel.ts"
+                },
+                {
+                  "replace": "src/owner-access/d1-fixture-path.ts",
+                  "with": "src/owner-access/fixture/d1-fixture-path.ts"
+                }
+              ]
             }
           },
           "defaultConfiguration": "production"

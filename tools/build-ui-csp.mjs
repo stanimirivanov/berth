@@ -216,7 +216,7 @@ export function renderUsageTarget(html, fingerprint) {
 function finalizeBrowserBuild() {
   const ui = fileURLToPath(new URL("../ui/", import.meta.url));
   const target = process.argv[2] ?? "history";
-  if (target !== "history" && target !== "read-only") {
+  if (!["history", "read-only", "d1-fixture-build"].includes(target)) {
     throw new Error("Unknown Angular browser build.");
   }
   const directory = resolve(ui, "dist", target, "browser");

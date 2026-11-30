@@ -1,0 +1,22 @@
+berth-d1-fixture-panel mat-card {
+  display: grid;
+  gap: 1rem;
+  justify-items: start;
+  padding: 1.25rem;
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+
+berth-d1-fixture-panel dl {
+  display: grid;
+  gap: 0.75rem;
+  margin-block: 0;
+}
+
+berth-d1-fixture-panel dt {
+  font-weight: 600;
+}
+
+berth-d1-fixture-panel dd {
+  margin-inline-start: 0;
+}
