@@ -244,6 +244,27 @@ async function nextOccurrence() {
   return stamp;
 }
 
+/** Apply runtime environment settings only for the fixture work that exercises them. */
+async function withEnvironment<T>(
+  settings: Record<string, string | undefined>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous = Object.entries(settings).map(([key, value]) => {
+    const saved = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    return [key, saved] as const;
+  });
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 /** Build the supported artifact and load the unmodified entry under fresh runtime settings. */
 async function archiveHandler(t: TestContext) {
   const buildReport: unknown = JSON.parse(
@@ -264,14 +285,8 @@ async function archiveHandler(t: TestContext) {
   t.after(() => rm(directory, { force: true, recursive: true }));
   const entry = join(directory, "index.mjs");
   await writeFile(entry, entries["index.mjs"]);
-  return async (settings: Record<string, string | undefined>) => {
-    const previous = Object.entries(settings).map(([key, value]) => {
-      const saved = process.env[key];
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-      return [key, saved] as const;
-    });
-    try {
+  return (settings: Record<string, string | undefined>) =>
+    withEnvironment(settings, async () => {
       const location = pathToFileURL(entry);
       location.searchParams.set("instance", randomUUID());
       const {
@@ -279,13 +294,7 @@ async function archiveHandler(t: TestContext) {
       }: { default: { fetch(request: Request): Promise<Response> } } =
         await import(location.href);
       return handler;
-    } finally {
-      for (const [key, value] of previous) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
-  };
+    });
 }
 
 /** Reproduce the documented gateway strip on a public request before invoking the worker. */
@@ -309,14 +318,15 @@ function archiveSettings(
     BERTH_D1_FIXTURE_POSTGRES_PORT: String(port),
     BERTH_D1_FIXTURE_POSTGRES_PASSWORD: schedulerConfig.password,
     BERTH_D1_FIXTURE_HTTP_PORT: String(httpPort),
-    BERTH_D1_FIXTURE_ACCOUNT_ID: accountId,
-    BERTH_D1_FIXTURE_NAME: name,
+    BERTH_D1_FIXTURE_ACCOUNT_ID: undefined,
+    BERTH_D1_FIXTURE_NAME: undefined,
   };
 }
 
 /** Enforce the database and D1 recorder as the only socket destinations during delivery. */
 function observeBundleConnections(t: TestContext, httpPort: number) {
   const attempted: number[] = [];
+  const rejected: { host: string | null; port: number | null }[] = [];
   const connect = Socket.prototype.connect;
   t.mock.method(
     Socket.prototype,
@@ -324,23 +334,32 @@ function observeBundleConnections(t: TestContext, httpPort: number) {
     function (this: Socket, ...args: unknown[]) {
       const [arg] = args;
       const endpoint = Array.isArray(arg) ? arg[0] : arg;
-      const options: unknown =
+      const options =
         typeof endpoint === "number"
           ? { port: endpoint, host: args[1] }
           : endpoint;
-      assert.ok(
-        options &&
-          typeof options === "object" &&
-          "port" in options &&
-          typeof options.port === "number",
-      );
-      attempted.push(options.port);
-      assert.ok("host" in options && options.host === "127.0.0.1");
-      assert.ok(options.port === port || options.port === httpPort);
+      const target =
+        typeof options === "object" && options !== null ? options : {};
+      const host =
+        "host" in target && typeof target.host === "string"
+          ? target.host
+          : null;
+      const targetPort =
+        "port" in target && typeof target.port === "number"
+          ? target.port
+          : null;
+      if (
+        host !== "127.0.0.1" ||
+        (targetPort !== port && targetPort !== httpPort)
+      ) {
+        rejected.push({ host, port: targetPort });
+        throw Error("Unexpected archive socket destination");
+      }
+      attempted.push(targetPort);
       return Reflect.apply(connect, this, args);
     },
   );
-  return attempted;
+  return { attempted, rejected };
 }
 
 test("the emitted Neon D1 archive dispatches the approved operation through the restricted login", async (t) => {
@@ -431,7 +450,15 @@ test("the emitted Neon D1 archive dispatches the approved operation through the 
     (await handler.fetch(stripPublicNeonHeaders(deliver()))).status,
     401,
   );
-  assert.deepEqual(connections, []);
+  assert.deepEqual(connections, { attempted: [], rejected: [] });
+
+  const badLogin = await load({
+    ...settings,
+    BERTH_D1_FIXTURE_POSTGRES_PASSWORD: "a".repeat(43),
+  });
+  const failure = await badLogin.fetch(deliver());
+  assert.equal(failure.status, 503);
+  assert.equal(await failure.text(), "");
 
   const unknown = await load({
     ...settings,
@@ -471,13 +498,14 @@ test("the emitted Neon D1 archive dispatches the approved operation through the 
   const restarted = await load(settings);
   assert.equal((await restarted.fetch(deliver())).status, 204);
   const path = new URL(collection).pathname;
+  const inventoryRequest = {
+    method: "GET",
+    path: `${path}?page=1&per_page=10`,
+    authorization: null,
+    body: "",
+  };
   assert.deepEqual(requests, [
-    {
-      method: "GET",
-      path: `${path}?page=1&per_page=10`,
-      authorization: null,
-      body: "",
-    },
+    inventoryRequest,
     {
       method: "POST",
       path,
@@ -498,6 +526,51 @@ test("the emitted Neon D1 archive dispatches the approved operation through the 
     history.requests.map(({ kind }) => kind),
     ["inventory", "create"],
   );
+
+  const removal = teardown(approval.id);
+  assert.equal(await ledger.authorizeTeardown(removal), true);
+  const scheduled = postgresD1ScheduleLedger(scheduler);
+  const acknowledged = await scheduled.begin(removal.id, {
+    hash: "b".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  });
+  assert.ok(acknowledged);
+  assert.equal(await scheduled.reserve(acknowledged, "get"), true);
+  assert.equal(await scheduled.reserve(acknowledged, "delete"), true);
+  assert.equal(await scheduled.acknowledgeDelete(acknowledged), true);
+
+  const resumed = await load({
+    ...archiveSettings(removal.id, trigger, address.port),
+    BERTH_D1_FIXTURE_ACCOUNT_ID: "33333333333333333333333333333333",
+    BERTH_D1_FIXTURE_NAME: "foreign-fixture-d1",
+  });
+  const resumedAt = await nextOccurrence();
+  const resumedInvocation = "neon-resume-fixture";
+  const delivery = nativeDelivery(resumedInvocation, resumedAt, { trigger });
+  assert.equal((await resumed.fetch(delivery)).status, 204);
+  assert.deepEqual(requests.slice(2), [inventoryRequest]);
+  assert.deepEqual((await scheduledReceipts()).slice(-1), [
+    {
+      delivery_hash: createHash("sha256")
+        .update(resumedInvocation)
+        .digest("hex"),
+      operation_id: removal.id,
+      scheduled_at: new Date(resumedAt),
+    },
+  ]);
+  const removalHistory = await ledger.history(removal.id);
+  assert.equal(removalHistory?.outcome, "succeeded");
+  assert.equal(removalHistory.reason, "verified-removal");
+  assert.deepEqual(
+    removalHistory.requests.map(({ kind }) => kind),
+    ["get", "delete", "inventory"],
+  );
+  assert.deepEqual(connections.rejected, []);
+  assert.equal(
+    connections.attempted.filter((targetPort) => targetPort === address.port)
+      .length,
+    requests.length,
+  );
 });
 
 test("the emitted Neon D1 archive stops at a redirect from the D1 fixture", async (t) => {
@@ -505,7 +578,11 @@ test("the emitted Neon D1 archive stops at a redirect from the D1 fixture", asyn
   const requests: string[] = [];
   const fixture = createServer((request, res) => {
     requests.push(request.url ?? "");
-    res.writeHead(307, { location: "/must-not-follow" }).end();
+    res
+      .writeHead(307, {
+        location: "http://d1-redirect.invalid/must-not-follow",
+      })
+      .end();
   });
   fixture.listen(0, "127.0.0.1");
   t.after(() => {
@@ -517,16 +594,29 @@ test("the emitted Neon D1 archive stops at a redirect from the D1 fixture", asyn
   const approval = provision();
   const trigger = `trigger-${randomUUID()}`;
   assert.equal(await ledger.authorizeProvisioning(approval), true);
-  observeBundleConnections(t, address.port);
-  const handler = await load(
-    archiveSettings(approval.id, trigger, address.port),
-  );
-  const result = await handler.fetch(
-    nativeDelivery("neon-redirect-fixture", await nextOccurrence(), {
+  const connections = observeBundleConnections(t, address.port);
+  const startup = {
+    PGSSLNEGOTIATION: "direct",
+    PGOPTIONS: "-c fixture_invalid_startup=reject",
+    PGREPLICATION: "true",
+  };
+  const handler = await load({
+    ...archiveSettings(approval.id, trigger, address.port),
+    ...startup,
+  });
+  const delivery = nativeDelivery(
+    "neon-redirect-fixture",
+    await nextOccurrence(),
+    {
       trigger,
-    }),
+    },
   );
+  const result = await withEnvironment(startup, () => handler.fetch(delivery));
   assert.equal(result.status, 204);
+  assert.deepEqual(connections, {
+    attempted: [port, address.port],
+    rejected: [],
+  });
   assert.deepEqual(requests, [
     `${new URL(collection).pathname}?page=1&per_page=10`,
   ]);

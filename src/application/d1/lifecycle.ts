@@ -5,6 +5,7 @@ import type {
   D1Management,
   D1OwnedReceipt,
   D1RequestKind,
+  D1Scope,
 } from "./contract.ts";
 import { isD1FixtureTimestamp, isD1Uuid } from "./validation.ts";
 
@@ -50,6 +51,7 @@ export interface D1Claim {
   readonly id: string;
   readonly dispatchId: string;
   readonly remainingMilliseconds: number;
+  readonly scope: D1Scope;
   readonly action:
     | { kind: "create"; allowance: D1Allowance }
     | { kind: "delete"; ownership: D1OwnedReceipt; proof: D1FixtureEmptiness }
@@ -243,8 +245,14 @@ export function d1Lifecycle(
   };
 }
 
+/** Bind a provider to the account and name returned by an approved operation claim. */
+export type D1ManagementForScope = (scope: D1Scope) => D1Management;
+
 /** Use only the execution capability to retain every possible send before dispatch. */
-export function d1Delivery(ledger: D1DeliveryLedger, provider: D1Management) {
+export function d1Delivery(
+  ledger: D1DeliveryLedger,
+  management: D1Management | D1ManagementForScope,
+) {
   return {
     /** Claim the operation before invoking the provider and using its original request budget. */
     async deliver(id: string, delivery?: D1ScheduledDelivery): Promise<void> {
@@ -257,6 +265,8 @@ export function d1Delivery(ledger: D1DeliveryLedger, provider: D1Management) {
 
       const signal = AbortSignal.timeout(remaining);
       const deadline = performance.now() + remaining;
+      const provider =
+        typeof management === "function" ? management(claim.scope) : management;
       const reserve = async (kind: D1RequestKind) =>
         performance.now() < deadline &&
         (await ledger.reserve(claim, kind)) &&

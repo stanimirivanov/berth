@@ -86,6 +86,32 @@ test("D1 issues a serializable receipt from one exact CREATE after a complete ad
   assert.deepEqual(requests, [readInventory, writeCreate]);
 });
 
+test("D1 accepts management scope exposed through accessors", async () => {
+  const requests: string[] = [];
+  class Connection {
+    get accountId() {
+      return accountId;
+    }
+
+    get name() {
+      return name;
+    }
+
+    readonly token = "d1-fixture-credential";
+
+    async send(url: string) {
+      requests.push(url);
+      return url === inventoryUrl ? listing([]) : success(owned);
+    }
+  }
+  const port = d1Management(new Connection());
+  assert.deepEqual(await port.create(allowance, new AbortController().signal), {
+    kind: "created",
+    receipt,
+  });
+  assert.deepEqual(requests, [inventoryUrl, collection]);
+});
+
 test("D1 requires verified Free allowance and a complete count with room for one database", async () => {
   const full = Array.from({ length: 10 }, (_, index) => ({
     uuid: `11111111-1111-4111-8111-11111111111${index}`,

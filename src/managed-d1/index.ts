@@ -1,11 +1,7 @@
 import { request as httpRequest } from "node:http";
 import { Readable } from "node:stream";
 import pg from "pg";
-import {
-  isD1AccountId,
-  isD1Name,
-  isD1Uuid,
-} from "../application/d1/validation.ts";
+import { isD1Uuid } from "../application/d1/validation.ts";
 import { d1ManagementWithTransport } from "../providers/cloudflare/d1-management.ts";
 import { hostedD1Schedule } from "./host.ts";
 
@@ -25,8 +21,6 @@ function fixturePort(value: string | undefined) {
 function fixtureBinding(env: NodeJS.ProcessEnv) {
   const operationId = env.BERTH_D1_OPERATION_ID;
   const triggerId = env.BERTH_D1_TRIGGER_ID;
-  const accountId = env.BERTH_D1_FIXTURE_ACCOUNT_ID;
-  const name = env.BERTH_D1_FIXTURE_NAME;
   const password = env.BERTH_D1_FIXTURE_POSTGRES_PASSWORD;
   const postgresPort = fixturePort(env.BERTH_D1_FIXTURE_POSTGRES_PORT);
   const httpPort = fixturePort(env.BERTH_D1_FIXTURE_HTTP_PORT);
@@ -34,8 +28,6 @@ function fixtureBinding(env: NodeJS.ProcessEnv) {
     !isD1Uuid(operationId) ||
     !triggerId?.startsWith("trigger-") ||
     !isD1Uuid(triggerId.slice("trigger-".length)) ||
-    !isD1AccountId(accountId) ||
-    !isD1Name(name) ||
     !password ||
     !/^[A-Za-z0-9_-]{43}$/.test(password) ||
     !postgresPort ||
@@ -45,8 +37,6 @@ function fixtureBinding(env: NodeJS.ProcessEnv) {
   return {
     operationId,
     triggerId,
-    accountId,
-    name,
     password,
     postgresPort,
     httpPort,
@@ -54,8 +44,11 @@ function fixtureBinding(env: NodeJS.ProcessEnv) {
 }
 
 /** Send the D1 request path and method to the fixture with a fresh direct loopback socket. */
-function fixtureProvider(accountId: string, name: string, port: number) {
-  return d1ManagementWithTransport({ accountId, name }, (url, init) => {
+function fixtureProvider(
+  scope: Parameters<typeof d1ManagementWithTransport>[0],
+  port: number,
+) {
+  return d1ManagementWithTransport(scope, (url, init) => {
     const { pathname, search } = new URL(url);
     return new Promise((resolve, reject) => {
       const request = httpRequest(
@@ -91,7 +84,8 @@ export default {
   /** Scope a lazy PostgreSQL pool to one delivery using the scheduler login. */
   async fetch(request: Request): Promise<Response> {
     if (!binding) return new Response(null, { status: 503 });
-    const pool = new pg.Pool({
+    // pg accepts the replication startup parameter even though PoolConfig omits it.
+    const config: pg.PoolConfig & { replication: "false" } = {
       host: "127.0.0.1",
       port: binding.postgresPort,
       database: "neondb",
@@ -99,18 +93,20 @@ export default {
       password: binding.password,
       application_name: "berth-d1-schedule-fixture",
       ssl: false,
+      sslnegotiation: "postgres",
+      options: "-c search_path=pg_catalog",
+      replication: "false",
       max: 1,
       connectionTimeoutMillis: 1500,
       statement_timeout: 1500,
       query_timeout: 2000,
-    });
+    };
+    const pool = new pg.Pool(config);
     // A disconnected idle client is discarded by the pool.
     pool.on("error", () => {});
     try {
-      return await hostedD1Schedule(
-        binding,
-        pool,
-        fixtureProvider(binding.accountId, binding.name, binding.httpPort),
+      return await hostedD1Schedule(binding, pool, (scope) =>
+        fixtureProvider(scope, binding.httpPort),
       ).fetch(request);
     } finally {
       await pool.end();

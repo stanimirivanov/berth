@@ -1,7 +1,11 @@
-/** An identity in a scoped Cloudflare D1 reading. */
-export interface D1DatabaseIdentity {
+/** The approved account and database name for D1 management. */
+export interface D1Scope {
   readonly accountId: string;
   readonly name: string;
+}
+
+/** An identity in a scoped Cloudflare D1 reading. */
+export interface D1DatabaseIdentity extends D1Scope {
   readonly uuid: string;
 }
 

@@ -10,6 +10,7 @@ import type {
   D1Rejected,
   D1RequestKind,
   D1ReserveRequest,
+  D1Scope,
   D1Unknown,
 } from "../../application/d1/contract.ts";
 import {
@@ -36,12 +37,6 @@ interface D1Request {
 
 /** Response metadata and stream needed to validate the scoped reply. */
 type D1Response = Pick<Response, "status" | "url" | "redirected" | "body">;
-
-/** Trusted composition pins the account and intended database name. */
-interface D1Scope {
-  readonly accountId: string;
-  readonly name: string;
-}
 
 /** Transport receives the exact endpoint, method, body and deadline selected by the adapter. */
 type D1Transport = (url: string, init: D1Request) => Promise<D1Response>;
@@ -478,11 +473,12 @@ export function d1ManagementWithTransport(
 
 /** Attach the caller's bearer before sending one direct or intercepted management request. */
 export function d1Management({
+  accountId,
+  name,
   token,
   send = sendOnce,
-  ...scope
 }: D1Connection): D1Management {
-  return d1ManagementWithTransport(scope, (url, init) =>
+  return d1ManagementWithTransport({ accountId, name }, (url, init) =>
     send(url, {
       ...init,
       headers: { Authorization: `Bearer ${token}`, ...init.headers },

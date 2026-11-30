@@ -23,11 +23,13 @@ The lifecycle suite builds the archive through the same command implementation,
 checks its reported hash and imports the exact `index.mjs` from the ZIP. It
 installs the D1 schema and scheduler grants and opens a fresh scheduler login
 with a generated fixture password. The loopback HTTP recorder observes the
-D1 inventory and CREATE wire requests, and PostgreSQL retains the receipt
-digest, fixed operation ID, scheduled time, and request evidence. The test
-checks the scheduler session identity during dispatch. It also checks missing
-or invalid bindings, a wrong route and trigger, a caller-supplied operation ID,
-stale delivery, replay across worker instances, and a fixture redirect.
+D1 inventory and CREATE wire requests and the final inventory read after a
+committed DELETE acknowledgment. PostgreSQL retains the receipt digest, fixed
+operation ID, scheduled time, and request evidence. The test checks the
+scheduler session identity, redacted failure on invalid login, and the approved
+scope of the resumed read. It also checks missing or invalid bindings, a wrong
+route and trigger, a caller-supplied operation ID, stale delivery, replay across
+worker instances, and zero connection attempts to the off-loopback redirect.
 
 The fixture supplies these runtime environment variables.
 
@@ -38,11 +40,12 @@ The fixture supplies these runtime environment variables.
 | `BERTH_D1_FIXTURE_POSTGRES_PORT` | Disposable PostgreSQL loopback port |
 | `BERTH_D1_FIXTURE_POSTGRES_PASSWORD` | Generated 32-byte scheduler password encoded as unpadded base64url |
 | `BERTH_D1_FIXTURE_HTTP_PORT` | Local D1 recorder port |
-| `BERTH_D1_FIXTURE_ACCOUNT_ID`, `BERTH_D1_FIXTURE_NAME` | Synthetic target matching the local approval |
 
 The worker pins PostgreSQL to `127.0.0.1`, database `neondb` and role
-`berth_d1_scheduler`. It ignores the injected `DATABASE_URL` and
-`DATABASE_URL_UNPOOLED`. The D1 transport sends only to the loopback recorder,
+`berth_d1_scheduler`. It pins the PostgreSQL startup settings and ignores
+injected owner database URLs. The worker takes the D1 account and database name
+from the approved operation claim, including when a fresh occurrence resumes
+verification after DELETE. The D1 transport sends only to the loopback recorder,
 with no bearer or redirect handling. The descriptor contains no environment
 values.
 
