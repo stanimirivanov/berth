@@ -1,0 +1,337 @@
+import type {
+  D1Allowance,
+  D1CreateReceipt,
+  D1DatabaseIdentity,
+  D1Management,
+  D1OwnedReceipt,
+  D1RequestKind,
+} from "./contract.ts";
+
+/** Validate canonical IDs before invoking any provider or persistence port. */
+export function d1FixtureUuid(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+/** Fixture observations and approval dates use canonical UTC milliseconds. */
+export function d1FixtureTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+
+/** One owner decision for the fixture, with a fixed execution window and request budget. */
+interface Approval {
+  readonly id: string;
+  readonly opensAt: string;
+  readonly closesAt: string;
+  readonly requestLimit: number;
+}
+
+/** Approve CREATE for one intended account and name with a reviewed Free-plan finding. */
+export interface D1ProvisioningApproval extends Approval {
+  readonly accountId: string;
+  readonly name: string;
+  readonly allowance: D1Allowance;
+}
+
+/** An auditable check that the exact unbound database is empty and remains write-excluded. */
+export interface D1FixtureEmptiness {
+  readonly source: "synthetic-fixture";
+  readonly target: D1DatabaseIdentity;
+  readonly observedAt: string;
+  readonly writeExcludedUntil: string;
+  readonly empty: true;
+  readonly writeExcluded: true;
+}
+
+/** Authorize teardown separately from CREATE and bind it to the saved instance and owned UUID. */
+export interface D1TeardownApproval extends Approval {
+  readonly instanceId: string;
+  readonly proof: D1FixtureEmptiness;
+}
+
+/** A durable execution epoch issued from the database clock before the adapter is invoked. */
+export interface D1Claim {
+  readonly id: string;
+  readonly dispatchId: string;
+  readonly remainingMilliseconds: number;
+  readonly action:
+    | { kind: "create"; allowance: D1Allowance }
+    | { kind: "delete"; ownership: D1OwnedReceipt; proof: D1FixtureEmptiness };
+}
+
+/** Each entry represents one charged possible send, including a lost response. */
+export interface D1ReservedRequest {
+  readonly kind: D1RequestKind | "reconcile-get";
+  readonly reservedAt: string;
+}
+
+/** Positive independent confirmation sourced exclusively from the synthetic fixture. */
+export interface D1CorrelatedCreation {
+  readonly source: "synthetic-correlated-create";
+  readonly operationId: string;
+  readonly dispatchId: string;
+  readonly evidenceId: string;
+  readonly observedAt: string;
+  readonly target: D1DatabaseIdentity;
+}
+
+/** A separately authenticated fixture source supplies dispatch correlation. Cloudflare Audit is unqualified. */
+interface D1FixtureCreateCorrelation {
+  read(operation: {
+    readonly id: string;
+    readonly dispatchId: string;
+    readonly accountId: string;
+    readonly name: string;
+  }): Promise<unknown>;
+}
+
+/** The independent fixture owner has an acknowledgment and a later authenticated complete account listing. */
+export interface D1OwnerRemovalEvidence {
+  readonly source: "synthetic-owner-cleanup";
+  readonly teardownId: string;
+  readonly instanceId: string;
+  readonly ownerApproval: Approval & { readonly proof: D1FixtureEmptiness };
+  readonly acknowledgment: {
+    readonly kind: "owner-delete-acknowledged";
+    readonly id: string;
+    readonly observedAt: string;
+    readonly target: D1DatabaseIdentity;
+  };
+  readonly listing: {
+    readonly kind: "complete";
+    readonly scope: "unfiltered-account";
+    readonly authenticated: true;
+    readonly accountId: string;
+    readonly observedAt: string;
+    readonly databases: readonly D1DatabaseIdentity[];
+  };
+}
+
+/** Independent intake accepts only a removal evidence submission through its separate database capability. */
+export interface D1OwnerEvidenceIntake {
+  recordRemoval(
+    evidence: unknown,
+  ): Promise<"recorded" | "already-recorded" | "rejected">;
+}
+
+/** The hosted result can survive independent evidence that resolves Inventory. */
+type Outcome = "active" | "succeeded" | "failed" | "needs-reconciliation";
+
+/** Operation History keeps the separate approvals, their outcomes and dated evidence. */
+export interface D1History {
+  readonly id: string;
+  readonly instanceId: string;
+  readonly action: "create" | "delete";
+  readonly accountId: string;
+  readonly name: string;
+  readonly opensAt: string;
+  readonly closesAt: string;
+  readonly requestLimit: number;
+  readonly requests: readonly D1ReservedRequest[];
+  readonly authorizedAt: string;
+  readonly dispatchId: string | null;
+  readonly outcome: Outcome;
+  readonly reason: string | null;
+  readonly needsAttention: boolean;
+  readonly settledAt: string | null;
+  readonly hostedDeletionAcknowledgedAt: string | null;
+  readonly ownership: D1OwnedReceipt | null;
+  readonly createEvidence: D1CorrelatedCreation | null;
+  readonly emptiness: D1FixtureEmptiness | null;
+  readonly ownerRemoval: D1OwnerRemovalEvidence | null;
+}
+
+/** Inventory follows the stable instance even before an unresolved CREATE has an owned UUID. */
+export interface D1InventoryEntry {
+  readonly instanceId: string;
+  readonly presence: "verified" | "uncertain";
+  readonly target: Omit<D1DatabaseIdentity, "uuid"> & {
+    readonly uuid: string | null;
+  };
+}
+
+/** Only the owning use case may request a hosted settlement for its current epoch. */
+export interface D1Settlement {
+  readonly outcome: Exclude<Outcome, "active">;
+  readonly reason: string;
+  readonly ownership?: D1CreateReceipt;
+}
+
+/** The application owns permission to open an operation, charge requests, and read its projections. */
+export interface D1LifecycleLedger {
+  authorizeProvisioning(approval: D1ProvisioningApproval): Promise<boolean>;
+  authorizeTeardown(approval: D1TeardownApproval): Promise<boolean>;
+  begin(id: string): Promise<D1Claim | null>;
+  reserve(
+    claim: Pick<D1Claim, "id" | "dispatchId">,
+    kind: D1ReservedRequest["kind"],
+  ): Promise<boolean>;
+  confirmCreation(proof: D1CorrelatedCreation): Promise<boolean>;
+  acknowledgeDelete(claim: D1Claim): Promise<boolean>;
+  settle(claim: D1Claim, result: D1Settlement): Promise<void>;
+  history(id: string): Promise<D1History | null>;
+  inventory(): Promise<readonly D1InventoryEntry[]>;
+}
+
+/** Compose the fixture lifecycle using a scoped provider and a durable application ledger. */
+export function d1Lifecycle(
+  ledger: D1LifecycleLedger,
+  provider: D1Management,
+  correlation?: D1FixtureCreateCorrelation,
+) {
+  return {
+    approveProvisioning: (approval: D1ProvisioningApproval) =>
+      ledger.authorizeProvisioning(approval),
+    approveTeardown: (approval: D1TeardownApproval) =>
+      ledger.authorizeTeardown(approval),
+    history: (id: string) => ledger.history(id),
+    inventory: () => ledger.inventory(),
+
+    /** Resolve possible CREATE using independent positive correlation and a charged exact-UUID GET. */
+    async reconcileCreation(id: string): Promise<boolean> {
+      if (!correlation) return false;
+      const history = await ledger.history(id);
+      if (
+        history?.action !== "create" ||
+        history.outcome !== "needs-reconciliation" ||
+        !history.dispatchId ||
+        history.requests.length >= history.requestLimit
+      )
+        return false;
+
+      const dispatch = {
+        id,
+        dispatchId: history.dispatchId,
+        accountId: history.accountId,
+        name: history.name,
+      };
+      const reservedAt = history.requests.find(
+        ({ kind }) => kind === "create",
+      )?.reservedAt;
+      if (!reservedAt) return false;
+      const proof = decodeCorrelatedCreation(
+        await correlation.read(dispatch),
+        dispatch,
+        reservedAt,
+      );
+      if (!proof) return false;
+
+      const reading = await provider.get(
+        { ...proof.target, source: proof.source },
+        AbortSignal.timeout(5000),
+        (kind) =>
+          kind === "get"
+            ? ledger.reserve(dispatch, "reconcile-get")
+            : Promise.resolve(false),
+      );
+      return reading.kind === "present" && ledger.confirmCreation(proof);
+    },
+
+    /** Claim a schedule delivery once, retaining every possible send before it reaches the transport. */
+    async deliver(id: string): Promise<void> {
+      const startedAt = performance.now();
+      const claim = await ledger.begin(id);
+      if (!claim) return;
+      const remaining =
+        claim.remainingMilliseconds - Math.ceil(performance.now() - startedAt);
+      if (remaining <= 0) return;
+
+      const signal = AbortSignal.timeout(remaining);
+      const deadline = performance.now() + remaining;
+      const reserve = async (kind: D1RequestKind) =>
+        performance.now() < deadline &&
+        (await ledger.reserve(claim, kind)) &&
+        performance.now() < deadline;
+      if (claim.action.kind === "create") {
+        const result = await provider.create(
+          claim.action.allowance,
+          signal,
+          reserve,
+        );
+        await ledger.settle(
+          claim,
+          result.kind === "created"
+            ? {
+                outcome: "succeeded",
+                reason: result.kind,
+                ownership: result.receipt,
+              }
+            : {
+                outcome:
+                  result.kind === "uncertain"
+                    ? "needs-reconciliation"
+                    : "failed",
+                reason: result.reason,
+              },
+        );
+        return;
+      }
+
+      const { ownership, proof } = claim.action;
+      const removal = await provider.remove(ownership, proof, signal, reserve);
+      if (removal.kind !== "delete-acknowledged") {
+        await ledger.settle(claim, {
+          outcome: "needs-reconciliation",
+          reason: "reason" in removal ? removal.reason : removal.kind,
+        });
+        return;
+      }
+      if (!(await ledger.acknowledgeDelete(claim))) return;
+      const reading = await provider.inventory(signal, reserve);
+      const verified =
+        reading.kind === "complete" &&
+        reading.accountId === ownership.accountId &&
+        reading.databases.every(
+          (database) =>
+            database.accountId === ownership.accountId &&
+            database.uuid !== ownership.uuid,
+        );
+      await ledger.settle(
+        claim,
+        verified
+          ? { outcome: "succeeded", reason: "verified-removal" }
+          : { outcome: "needs-reconciliation", reason: "removal-unverified" },
+      );
+    },
+  };
+}
+
+/** Treat malformed, stale, foreign and inconclusive fixture evidence as an unresolved CREATE. */
+function decodeCorrelatedCreation(
+  value: unknown,
+  dispatch: Parameters<D1FixtureCreateCorrelation["read"]>[0],
+  reservedAt: string,
+): D1CorrelatedCreation | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { source, operationId, dispatchId, evidenceId, observedAt, target } =
+    value as Partial<D1CorrelatedCreation>;
+  if (
+    source !== "synthetic-correlated-create" ||
+    operationId !== dispatch.id ||
+    dispatchId !== dispatch.dispatchId ||
+    !d1FixtureUuid(evidenceId) ||
+    !d1FixtureTimestamp(observedAt) ||
+    observedAt < reservedAt ||
+    Date.parse(observedAt) > Date.now() ||
+    target?.accountId !== dispatch.accountId ||
+    target.name !== dispatch.name ||
+    !d1FixtureUuid(target.uuid)
+  )
+    return undefined;
+  return {
+    source,
+    operationId,
+    dispatchId,
+    evidenceId,
+    observedAt,
+    target: {
+      accountId: target.accountId,
+      name: target.name,
+      uuid: target.uuid,
+    },
+  };
+}

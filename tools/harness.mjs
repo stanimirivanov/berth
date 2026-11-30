@@ -9,6 +9,8 @@ const runtimePackages = {
   "src/http/empty-control.ts": [],
   "src/http/bounded-json.ts": [],
   "src/application/d1/contract.ts": [],
+  "src/application/d1/lifecycle.ts": [],
+  "src/storage/postgres/d1-lifecycle.ts": ["pg"],
   "src/providers/cloudflare/d1-management.ts": ["node:https", "node:stream"],
   "src/application/bucket-provisioning/contract.ts": [],
   "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
@@ -104,6 +106,11 @@ const runtimePackages = {
 
 /** Application imports are explicit, including type-only dependencies across its capability interfaces. */
 const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
+  "src/application/d1/lifecycle.ts": ["src/application/d1/contract.ts"],
+  "src/storage/postgres/d1-lifecycle.ts": [
+    "src/application/d1/contract.ts",
+    "src/application/d1/lifecycle.ts",
+  ],
   "src/providers/cloudflare/d1-management.ts": [
     "src/application/d1/contract.ts",
     "src/http/bounded-json.ts",

@@ -10,10 +10,22 @@ export interface D1CreateReceipt extends D1DatabaseIdentity {
   readonly source: "create-response";
 }
 
-/** The trusted caller's Free-plan finding for the configured account. */
+/** Ownership admitted from the direct response or a distinctly labelled fixture correlation. */
+export type D1OwnedReceipt =
+  | D1CreateReceipt
+  | (D1DatabaseIdentity & { readonly source: "synthetic-correlated-create" });
+
+/** Each charge covers one specific outgoing Cloudflare request. */
+export type D1RequestKind = "inventory" | "get" | "create" | "delete";
+
+/** Authorize and durably charge one outgoing request immediately before transport. */
+export type D1ReserveRequest = (kind: D1RequestKind) => Promise<boolean>;
+
+/** The trusted Free-plan finding and optional approved name for the configured account. */
 export interface D1Allowance {
   readonly accountId: string;
   readonly plan: "free" | "paid" | "unknown";
+  readonly expectedName?: string;
 }
 
 /**
@@ -89,12 +101,16 @@ export type D1Removal =
 /** Operations for a bounded, empty and unbound D1 database. */
 export interface D1Management {
   /** Read the configured account's inventory using one bounded request. */
-  inventory(signal: AbortSignal): Promise<D1Inventory>;
+  inventory(
+    signal: AbortSignal,
+    reserve?: D1ReserveRequest,
+  ): Promise<D1Inventory>;
 
   /** Dispatch CREATE once after verifying the account inventory. */
   create(
     allowance: D1Allowance,
     signal: AbortSignal,
+    reserve?: D1ReserveRequest,
   ): Promise<
     | { kind: "created"; receipt: D1CreateReceipt }
     | D1Blocked
@@ -103,13 +119,18 @@ export interface D1Management {
     | D1Uncertain
   >;
 
-  /** Observe the exact UUID held in a trusted, retained CREATE receipt. */
-  get(receipt: D1CreateReceipt, signal: AbortSignal): Promise<D1Presence>;
+  /** Observe the exact UUID held in retained ownership evidence. */
+  get(
+    receipt: D1OwnedReceipt,
+    signal: AbortSignal,
+    reserve?: D1ReserveRequest,
+  ): Promise<D1Presence>;
 
   /** Dispatch DELETE once for the exact receipt after caller attestation and identity verification. */
   remove(
-    receipt: D1CreateReceipt,
+    receipt: D1OwnedReceipt,
     proof: D1TeardownProof,
     signal: AbortSignal,
+    reserve?: D1ReserveRequest,
   ): Promise<D1Removal>;
 }

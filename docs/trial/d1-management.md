@@ -49,9 +49,30 @@ one-shot HTTP adapter for this capability.
   labels for provider refusals, unknown reads and uncertain writes. The API
   token and raw provider diagnostics stay within the transport.
 
-Durable approval, request reservation, proof collection and live account
-qualification belong to later work. This slice exercised only synthetic
-account, token and database identities.
+## Disposable lifecycle ledger
+
+Issue [#247](https://github.com/stanimirivanov/berth/issues/247) runs the
+application against a fresh loopback PostgreSQL service with the actual
+management adapter and intercepted requests. Provisioning and teardown have
+separate approval IDs, fixed windows and request budgets. Each scheduled
+approval gets one durable execution epoch. Every possible provider request
+has a committed reservation, and settlement checks the epoch and database
+clock. The reconciliation path can spend one remaining request on an exact
+UUID lookup after positive synthetic correlation ties that UUID to the
+original CREATE dispatch.
+
+Teardown retains scoped emptiness and write exclusion evidence. An
+independent fixture owner uses a separate authorization window and provider
+identity, then submits an exact DELETE acknowledgment and a later complete,
+authenticated account listing through an evidence-only PostgreSQL login.
+Intake keeps the scheduler's dated outcome and request accounting. Inventory
+stays visible until coverage establishes removal of the exact UUID.
+
+Run `BERTH_TEST_POSTGRES_PORT=<loopback-port> pnpm test:d1-lifecycle-db` with
+fresh disposable PostgreSQL and the standard fixture credentials. The SQL
+fixture lives in `sql/d1-lifecycle.sql`. Synthetic correlation and write
+exclusion are fixture inputs. Live Audit correlation, write exclusion and
+account qualification require separate evidence.
 
 [Cloudflare D1 limits](https://developers.cloudflare.com/d1/platform/limits/) ·
 [D1 error codes](https://developers.cloudflare.com/d1/observability/debug-d1/#api-error-codes) ·

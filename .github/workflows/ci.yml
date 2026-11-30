@@ -115,6 +115,9 @@ jobs:
       - run: pnpm run test:bucket-provisioning-browser
         env:
           BERTH_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+      - run: pnpm run test:d1-lifecycle-db
+        env:
+          BERTH_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
       - run: pnpm run test:oci-storage-db
         env:
           BERTH_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
