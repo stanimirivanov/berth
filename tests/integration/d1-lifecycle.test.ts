@@ -15,6 +15,7 @@ import { d1Management } from "../../src/providers/cloudflare/d1-management.ts";
 import {
   postgresD1Ledger,
   postgresD1OwnerEvidence,
+  postgresD1ScheduleLedger,
 } from "../../src/storage/postgres/d1-lifecycle.ts";
 
 const accountId = "11111111111111111111111111111111";
@@ -64,6 +65,9 @@ before(async () => {
   );
   const existingApproval = provision();
   assert.equal(await ledger.authorizeProvisioning(existingApproval), true);
+  const existingClaim = await ledger.begin(existingApproval.id);
+  assert.ok(existingClaim);
+  assert.equal(await ledger.reserve(existingClaim, "inventory"), true);
   const existingOccurrence = await nextOccurrence();
   await executor.query(
     "INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at) VALUES ($1, $2, $3)",
@@ -337,6 +341,30 @@ test("D1 native delivery closes the scheduler path after approval or owner privi
   const deliver = () =>
     host.fetch(nativeDelivery("native-privilege-drift", at));
   for (const [grant, revoke] of [
+    [
+      "GRANT UPDATE (request_limit, closes_at) ON berth_d1.schedule_operation TO berth_d1_scheduler",
+      "REVOKE UPDATE (request_limit, closes_at) ON berth_d1.schedule_operation FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT DELETE, TRUNCATE ON berth_d1.schedule_receipt TO berth_d1_scheduler",
+      "REVOKE DELETE, TRUNCATE ON berth_d1.schedule_receipt FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT CREATE ON SCHEMA public TO berth_d1_scheduler",
+      "REVOKE CREATE ON SCHEMA public FROM berth_d1_scheduler",
+    ],
+    [
+      "ALTER ROLE berth_d1_scheduler CREATEROLE",
+      "ALTER ROLE berth_d1_scheduler NOCREATEROLE",
+    ],
+    [
+      "GRANT pg_read_all_stats TO berth_d1_scheduler",
+      "REVOKE pg_read_all_stats FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT TRIGGER ON berth_d1.operation TO berth_d1_scheduler",
+      "REVOKE TRIGGER ON berth_d1.operation FROM berth_d1_scheduler",
+    ],
     [
       "GRANT berth_d1_executor TO berth_d1_scheduler",
       "REVOKE berth_d1_executor FROM berth_d1_scheduler",
@@ -910,9 +938,14 @@ test("D1 scheduler SQL grants expose only execution of a preapproved operation",
       ["UPDATE berth_d1.schedule_operation SET emptiness = '{}'", "42501"],
       [
         "UPDATE berth_d1.schedule_operation SET ownership = jsonb_set(ownership, '{uuid}', to_jsonb(gen_random_uuid()))",
-        "23514",
+        "42501",
       ],
       ["DELETE FROM berth_d1.schedule_operation", "42501"],
+      [
+        `INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at)
+         SELECT repeat('a', 64), gen_random_uuid(), now() WHERE false`,
+        "42501",
+      ],
       ["UPDATE berth_d1.schedule_receipt SET scheduled_at = now()", "42501"],
       ["DELETE FROM berth_d1.schedule_receipt", "42501"],
       [
@@ -925,6 +958,7 @@ test("D1 scheduler SQL grants expose only execution of a preapproved operation",
       ["SELECT owner_evidence FROM berth_d1.operation", "42501"],
       ["UPDATE berth_d1.operation SET owner_evidence = '{}'", "42501"],
       ["SELECT berth_d1.record_owner_removal('{}'::jsonb)", "42501"],
+      ["SELECT berth_d1.lock_schedule_operation(gen_random_uuid())", "42501"],
       ["SET ROLE berth_d1_executor", "42501"],
       ["SET ROLE berth_d1_owner_evidence", "42501"],
       ["CREATE SCHEMA berth_d1_other", "42501"],
@@ -965,6 +999,148 @@ function teardown(instanceId: string) {
     } as const,
   };
 }
+
+test("D1 scheduler SQL cannot append unapproved or expired request evidence", async () => {
+  const approval = provision();
+  const authorized = postgresD1ScheduleLedger(scheduler);
+  const recordRequest = () =>
+    scheduler.query(
+      `INSERT INTO berth_d1.request (operation_id, ordinal, kind, reserved_at)
+       VALUES ($1, 3, 'create', now())`,
+      [approval.id],
+    );
+  await assert.rejects(recordRequest(), { code: "42501" });
+  assert.equal(
+    await authorized.reserve(
+      { id: approval.id, dispatchId: randomUUID() },
+      "inventory",
+    ),
+    false,
+  );
+  assert.equal(await ledger.authorizeProvisioning(approval), true);
+  const claim = await authorized.begin(approval.id, {
+    hash: "b".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  });
+  assert.ok(claim);
+  assert.equal(await authorized.reserve(claim, "create"), false);
+  assert.equal(await authorized.reserve(claim, "inventory"), true);
+  const receipts = await scheduledReceipts();
+  await administrator.query(
+    `UPDATE berth_d1.operation SET opens_at = now() - interval '1 minute',
+      closes_at = now() - interval '1 second' WHERE id = $1`,
+    [approval.id],
+  );
+  await assert.rejects(recordRequest(), { code: "42501" });
+  assert.equal(await authorized.reserve(claim, "create"), false);
+  assert.deepEqual(
+    (await ledger.history(approval.id))?.requests.map(({ kind }) => kind),
+    ["inventory"],
+  );
+  assert.deepEqual(await scheduledReceipts(), receipts);
+});
+
+test("D1 scheduler SQL cannot forge teardown settlement before reserving its requests", async () => {
+  const create = { ...provision(), requestLimit: 2 };
+  const { provider } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(create), true);
+  await app.deliver(create.id);
+  const remove = teardown(create.id);
+  assert.equal(await app.approveTeardown(remove), true);
+  const before = await app.history(remove.id);
+  await assert.rejects(
+    scheduler.query(
+      `UPDATE berth_d1.schedule_operation
+       SET outcome = 'succeeded', acknowledged_at = now(), settled_at = now() WHERE id = $1`,
+      [remove.id],
+    ),
+    { code: "42501" },
+  );
+  assert.deepEqual(await app.history(remove.id), before);
+  assert.deepEqual(await app.inventory(), [
+    { instanceId: create.id, presence: "verified", target },
+  ]);
+
+  const scheduled = postgresD1ScheduleLedger(scheduler);
+  const claim = await scheduled.begin(remove.id, {
+    hash: "c".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  });
+  assert.ok(claim);
+  const verified = {
+    outcome: "succeeded",
+    reason: "verified-removal",
+  } as const;
+  assert.equal(await scheduled.acknowledgeDelete(claim), false);
+  assert.equal(await scheduled.reserve(claim, "inventory"), false);
+  assert.equal(await scheduled.reserve(claim, "get"), true);
+  assert.equal(await scheduled.acknowledgeDelete(claim), false);
+  assert.equal(await scheduled.reserve(claim, "delete"), true);
+  assert.equal(await scheduled.reserve(claim, "inventory"), false);
+  await scheduled.settle(claim, verified);
+  assert.equal((await app.history(remove.id))?.settledAt, null);
+  assert.equal(await scheduled.acknowledgeDelete(claim), true);
+  assert.equal(await scheduled.acknowledgeDelete(claim), false);
+  await scheduled.settle(claim, verified);
+  assert.equal((await app.history(remove.id))?.settledAt, null);
+  assert.equal(await scheduled.reserve(claim, "inventory"), true);
+  assert.equal(await scheduled.reserve(claim, "inventory"), false);
+  await scheduled.settle(claim, {
+    ...verified,
+    ownership: { ...target, source: "create-response" },
+  });
+  assert.equal((await app.history(remove.id))?.settledAt, null);
+  assert.deepEqual(await app.inventory(), [
+    { instanceId: create.id, presence: "uncertain", target },
+  ]);
+});
+
+test("D1 scheduled writes recheck the effective login and grants on a later pooled call", async () => {
+  const approval = provision();
+  assert.equal(await ledger.authorizeProvisioning(approval), true);
+  const claim = await postgresD1ScheduleLedger(scheduler).begin(approval.id, {
+    hash: "d".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  });
+  assert.ok(claim);
+
+  const switched = await administrator.connect();
+  try {
+    await switched.query("BEGIN; SET LOCAL ROLE berth_d1_scheduler");
+    assert.equal(
+      await postgresD1ScheduleLedger(switched).reserve(claim, "inventory"),
+      false,
+    );
+  } finally {
+    await rollbackAndRelease(switched);
+  }
+
+  const laterPool = new pg.Pool(schedulerConfig);
+  try {
+    const later = postgresD1ScheduleLedger(laterPool);
+    await administrator.query(
+      "GRANT UPDATE (request_limit) ON berth_d1.operation TO berth_d1_scheduler",
+    );
+    try {
+      assert.equal(await later.reserve(claim, "inventory"), false);
+      assert.deepEqual((await ledger.history(approval.id))?.requests, []);
+    } finally {
+      await administrator.query(
+        "REVOKE UPDATE (request_limit) ON berth_d1.operation FROM berth_d1_scheduler",
+      );
+    }
+    assert.equal(await later.reserve(claim, "inventory"), true);
+  } finally {
+    await laterPool.end();
+  }
+  assert.deepEqual(
+    (await ledger.history(approval.id))?.requests.map(({ kind }) => kind),
+    ["inventory"],
+  );
+});
 
 test("D1 resumes only the final listing for a fresh native occurrence after a committed DELETE acknowledgment", async () => {
   const create = { ...provision(), requestLimit: 2 };
@@ -1019,6 +1195,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
       IF NEW.ordinal = 3 THEN RAISE EXCEPTION 'fixture interruption'; END IF;
       RETURN NEW;
     END; $$;
+    REVOKE ALL ON FUNCTION berth_d1.fixture_interrupt_listing() FROM PUBLIC;
     CREATE TRIGGER fixture_interrupt_listing BEFORE INSERT ON berth_d1.request
     FOR EACH ROW EXECUTE FUNCTION berth_d1.fixture_interrupt_listing()
   `);
@@ -1041,7 +1218,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
       "UPDATE berth_d1.schedule_operation SET acknowledged_at = NULL WHERE id = $1",
       [remove.id],
     ),
-    { code: "23514" },
+    { code: "42501" },
   );
   assert.equal(acknowledged.settledAt, null);
   assert.deepEqual(

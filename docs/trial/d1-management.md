@@ -115,16 +115,22 @@ enables LOGIN with a generated credential for the lifetime of the test. The
 fixture executor still approves and reads operations. The independent evidence
 login still submits cleanup proof through its own routine.
 
-The native candidate must connect as `berth_d1_scheduler`. The claim checks
-both `current_user` and `session_user` in the same statement that locks the
-operation, appends the receipt and issues the epoch. Membership in either
-fixture role, direct access to the underlying approval rows, approval insertion
-privileges or access to the owner intake routine also closes the claim path.
-The scheduler can read the approval and the presence of owner removal evidence,
-update execution progress and append reservations and receipts. PostgreSQL
-preserves the approved target and a recorded ownership receipt and DELETE
-acknowledgment. The ledger adapter enforces request order, epoch and expiry
-for legitimate execution progress.
+The native candidate connects as `berth_d1_scheduler`. Every database write
+runs through one of four owner-installed routines for claim, reservation,
+DELETE acknowledgment or settlement. Each routine checks the session login,
+role switching and effective grants before locking and updating the ledger.
+Role membership, administrator attributes, permanent schema creation and
+grants outside the scheduler's allowlist on Berth tables, views or routines
+close the write path. The scheduler's direct grants are read-only and expose
+operation IDs and whether independent owner removal evidence exists.
+
+The routines bind each reservation and settlement to the active epoch and
+approval window. They charge requests in order, record the first acknowledgment
+after a DELETE reservation, and require three teardown reservations and the
+acknowledgment before settling verified removal. A successful CREATE settlement
+requires a reserved CREATE and an ownership receipt matching the approved account
+and name. The provider adapter supplies the result of each external request.
+PostgreSQL validates the retained evidence and lifecycle progress.
 
 Any future deployment needs a separately provisioned secret for a direct
 scheduler login and a separate, qualified provider transport. The existing
