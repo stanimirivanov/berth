@@ -95,6 +95,7 @@ export interface BucketProvider {
     configuration: typeof privateStandardBucket,
     signal: AbortSignal,
     dispatch: string,
+    creationDeadline?: number,
   ): Promise<BucketObservation>;
   get(target: BucketTarget, signal: AbortSignal): Promise<BucketObservation>;
   inspect?(

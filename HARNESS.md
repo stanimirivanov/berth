@@ -278,9 +278,10 @@ and reviewed branch rules are the authority. The hook never stages or changes fi
 ## Local bucket provisioning
 
 Set `BERTH_TEST_POSTGRES_PORT` to the disposable loopback PostgreSQL service
-and run `pnpm test:bucket-provisioning-db` and
-`pnpm test:bucket-provisioning-browser`. Only these suites install the managed
-bucket fixture ledger and compose owner approval with the synthetic provider.
+and run `pnpm test:bucket-provisioning-db`, `pnpm test:managed-bucket-db`
+and `pnpm test:bucket-provisioning-browser`. The managed hosting suite installs
+the restricted login migration and intercepts requests from the signed OCI SDK.
+See the [managed hosting guide](docs/trial/managed-bucket-hosting.md).
 The browser suite closes the signed-in context, delivers the native schedule
 envelopes from the test process, then signs in again to read Infrastructure and
 History. The staged read-only release has no bucket approval route or controls.

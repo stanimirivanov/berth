@@ -1,0 +1,129 @@
+# Managed bucket hosting candidate
+
+[#241](https://github.com/stanimirivanov/berth/issues/241) packages the managed
+application for local qualification. The historical Partial / no-go trial
+verdict remains in effect. [#210](https://github.com/stanimirivanov/berth/issues/210)
+requires a separate release decision and live qualification.
+
+## Local entry points
+
+| Command | Output or boundary |
+| --- | --- |
+| `pnpm build:managed-bucket` | `dist/managed-bucket.zip` and its SHA-256. The Neon Function definition is `managedBucketFunction` in `neon.ts`. |
+| `pnpm build:ui:managed` | `ui/dist/managed/ui` contains the Pages `browser/` and `functions/` directories. The enclosing staged tree carries their fixed source dependencies. |
+| `pnpm test:managed-bucket-db` | Real handlers with restricted logins on disposable PostgreSQL. The fixture checks OCI signatures and intercepts the transport before its network boundary. |
+| `pnpm test:bucket-provisioning-browser` | Local workflow checks, including the managed Pages boundary and schedule delivery with the owner browser closed. |
+| `pnpm build:ui:read-only` | Separate rollback artifact at `ui/dist/read-only`. See the [read-only release and rollback procedure](read-only-release.md). |
+
+Set `BERTH_TEST_POSTGRES_PORT` to the disposable loopback service for both
+lifecycle test commands. CI runs the dedicated database checks before the
+allowance integration suite, which retains its fixture schema for the rest of
+the job. Record the exact candidate commit and zip hash, the staged Pages
+artifact digest and the Wrangler version when recording a qualification.
+
+From `ui/dist/managed/ui`, compile the staged Pages Functions with the same
+Wrangler pin as the [read-only qualification](read-only-release.md#prepare-the-candidate).
+
+```sh
+scratch=$(mktemp -d)
+pnpm dlx wrangler@4.168.0 pages functions build functions \
+  --outdir "$scratch/worker" --output-routes-path "$scratch/routes.json" \
+  --compatibility-date 2024-11-11
+```
+
+The managed artifact serves static assets with the generated CSP and exposes
+only the approved same-origin API routes. The scheduled path is a native Neon
+invocation and has no Pages route.
+
+## Private bindings and roles
+
+Use versions 014 through 023 of the migrations relevant to this application, in
+order. The separate OCI allowance collector and owner evidence writer retain
+their existing access. Migration `023_managed_bucket_access.sql` creates the
+managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
+individual logins and arrange private passwords. Use direct `neondb` connections
+on the same Neon endpoint with `sslmode=verify-full&channel_binding=require`.
+The runtime checks the effective role, membership, ownership and mutation grants
+on connection. If Neon supplies `DATABASE_URL` or `DATABASE_URL_UNPOOLED`, either
+must match the validated writer binding.
+
+| Neon binding | Capability |
+| --- | --- |
+| `BERTH_MANAGED_READ_DATABASE_URL` | `berth_bucket_reader` projects read-only History and Inventory. |
+| `BERTH_MANAGED_WRITE_DATABASE_URL` | `berth_bucket_writer` records reviews, approvals, cancellations, observations, claims and request reservations. |
+| `BERTH_MANAGED_SETTLEMENT_DATABASE_URL` | `berth_bucket_settlement` finalizes hosted teardown and its receipts. |
+| `BERTH_MANAGED_ALLOWANCE_DATABASE_URL` | `berth_bucket_allowance_reader` executes the retained snapshot reader. |
+| `BERTH_MANAGED_READ_TOKEN`, `BERTH_MANAGED_ACTION_TOKEN` | Distinct service tokens for read and action requests. |
+| `BERTH_MANAGED_RETRY_OWNER_CREDENTIAL` | Existing owner Retry credential that opens a short-lived reconciliation session. |
+| `BERTH_MANAGED_TRIGGER_ID` | Exact native Neon schedule trigger ID. `managedBucketSchedule` is defined disabled. |
+| `BERTH_OCI_TENANCY`, `BERTH_OCI_NAMESPACE`, `BERTH_OCI_REGION`, `BERTH_OCI_COMPARTMENT` | Exact tenancy, namespace, home region and managed compartment. |
+| `BERTH_OCI_USER`, `BERTH_OCI_KEY`, `BERTH_OCI_FINGERPRINT` | Scoped service signer with matching RSA key and fingerprint. |
+| `BERTH_OCI_FREE_PLAN_EVIDENCE` | Dated account evidence with `tenancy`, `region`, `plan` (`always-free-only`) and `observedAt`. |
+| `BERTH_MANAGED_NAME_EVIDENCE`, `BERTH_MANAGED_REQUEST_ACTIVITY` | Dated, complete name and request-accounting evidence for this scope. |
+
+The name binding records the saved `scope`, the authenticated `discovery` receipt
+for the full compartment list including the tenancy root, and `pages` with one
+terminal authenticated ListBuckets receipt per compartment. Discovery carries
+`compartments`. Each page carries tenancy, region, namespace, compartment and
+`names`. A receipt carries `source` (`oci-list-compartments` or
+`oci-list-buckets`), `requestId`, `observedAt`, `status` (200), `coverage`
+(`complete`) and `nextPage` (null). Use canonical UTC timestamps. Provide all
+compartments and their complete listings for the namespace. Any gaps, stale
+observations, continuation tokens or scope mismatches block name qualification.
+
+The request activity binding uses the `retained-tenant-ledgers` source, tenancy,
+`coverage` (`complete`), `observedAt`, UTC `periodStart`, and `dispatches` and
+`activeReserves` for activity from other retained ledgers. The application adds
+its own saved activity, including unresolved requests and active reserves,
+against the period and cutoff on the retained allowance snapshot. See the
+[allowance evidence contract](../oci-storage-allowance.md).
+
+Bind `BERTH_HISTORY_SITE_ORIGIN` to the canonical Pages origin and
+`BERTH_BUCKET_NEON_ORIGIN` to the managed Function's HTTPS origin. Match
+`BERTH_BUCKET_READ_UPSTREAM_TOKEN` and `BERTH_BUCKET_ACTION_UPSTREAM_TOKEN` to the
+distinct Neon service tokens. Use a separate `BERTH_BUCKET_ACCESS_TOKEN` for the
+owner's existing sign-in flow. The allowance panel and allowance evidence intake
+use their dedicated Function and existing private upstream bindings. Keep all
+service tokens, connection URLs, key material and raw evidence server-side.
+
+## Independent owner intake
+
+Follow the [independent OCI cleanup procedure](../managed-bucket-teardown.md#independent-owner-cleanup).
+The independent command reads three absolute owner-only file paths outside the
+checkout. Use a JSON scope file containing `tenancy`, `namespace`, `region` and
+`compartment`, a URL file for `berth_bucket_owner_evidence`, and a JSON receipt
+with `target`, `teardown`, `providerId`, `observedAt`, `presence`, `deletion`
+and `absence`. The deletion carries the condition's `revision`, `status` 204,
+`requestId`, `acknowledgedAt` and `kind` `conditional-delete`. The absence
+includes the exact `scope`, `status` 200, a separate `requestId` and `kind`
+`complete-authenticated-listing`. Set `presence` to `verified-absent` only for a
+qualified receipt.
+
+```sh
+pnpm managed-bucket:record-owner \
+  --scope-file "$scope_file" --database-url-file "$owner_url_file" \
+  --receipt-file "$receipt_file"
+```
+
+Keep that login off both hosts. The command can record a confirmed removal and
+report `recorded`, `already-recorded` or `rejected`. The original hosted outcome,
+leases and accounting remain separate. Preserve the private receipt and reconcile
+before retrying if acknowledgement is uncertain.
+
+## Release gates and fallback
+
+Keep the trigger disabled until an authorized exercise establishes the actual
+gateway attestation, confirms all scoped database and OCI access, and supplies
+fresh qualified account, name, storage and request evidence. The local candidate
+takes saved name and retained activity bindings. Qualification still needs a
+reviewed way to obtain and refresh complete evidence in the actual tenancy, plus
+current hosting headroom and independent owner access. Review the gateway's
+treatment of the schedule attestation header before allowing real dispatch.
+Qualify one provision and a separately approved teardown with the owner computer
+offline throughout each hosted operation. Keep the 160 normal and 40 protected
+request bounds and the seven-request teardown cap.
+
+If qualification cannot proceed or hosted results become uncertain, keep or
+restore the separately staged read-only artifact, keep the managed trigger
+disabled and retain the saved operation evidence. Reconcile any possible writes
+through Retry or the independently authorized OCI cleanup path.

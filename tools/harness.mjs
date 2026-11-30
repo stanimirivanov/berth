@@ -19,6 +19,12 @@ const runtimePackages = {
   "src/storage/postgres/bucket-retry.ts": [],
   "src/storage/postgres/bucket-verification.ts": [],
   "src/storage/postgres/bucket-teardown.ts": [],
+  "src/storage/postgres/managed-bucket-database.ts": [],
+  "src/managed-bucket/bindings.ts": [],
+  "src/managed-bucket/evidence.ts": [],
+  "src/managed-bucket/host.ts": [],
+  "src/managed-bucket/index.ts": [],
+  "src/managed-bucket/owner-intake.ts": [],
   "src/application/bucket-review/api.ts": ["node:crypto"],
   "src/application/bucket-review/contract.ts": [],
   "src/application/bucket-review/review.ts": [],
@@ -74,6 +80,7 @@ const runtimePackages = {
   "src/providers/oci/bucket.ts": ["alchemy", "effect"],
   "src/providers/oci/client.ts": ["oci-common", "oci-objectstorage"],
   "src/providers/oci/managed-teardown.ts": [],
+  "src/providers/oci/managed-bucket.ts": [],
   "src/trial/ledger.ts": [],
   "src/trial/checkpoint-index.ts": ["node:crypto", "pg"],
   "src/trial/checkpoint-handler.ts": ["node:crypto"],
@@ -94,6 +101,58 @@ const runtimePackages = {
 
 /** Application imports are explicit, including type-only dependencies across its capability interfaces. */
 const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
+  "src/managed-bucket/index.ts": ["src/managed-bucket/host.ts"],
+  "src/managed-bucket/host.ts": [
+    "contracts/bucket-review-path.ts",
+    "contracts/bucket-teardown.ts",
+    "src/application/bucket-provisioning/provisioning.ts",
+    "src/application/bucket-provisioning/retry.ts",
+    "src/application/bucket-provisioning/scheduled.ts",
+    "src/application/bucket-provisioning/verification.ts",
+    "src/application/bucket-review/api.ts",
+    "src/application/history/api.ts",
+    "src/application/inventory/api.ts",
+    "src/application/retained-trial-ledger/hosted-postgres.ts",
+    "src/application/retry/api.ts",
+    "src/managed-bucket/bindings.ts",
+    "src/managed-bucket/evidence.ts",
+    "src/providers/oci/client.ts",
+    "src/providers/oci/managed-bucket.ts",
+    "src/providers/oci/managed-teardown.ts",
+    "src/providers/oci/storage-evidence.ts",
+    "src/storage/postgres/bucket-provisioning.ts",
+    "src/storage/postgres/managed-bucket-database.ts",
+  ],
+  "src/managed-bucket/bindings.ts": [
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/oci-storage/contract.ts",
+  ],
+  "src/managed-bucket/evidence.ts": [
+    "contracts/bucket-review-path.ts",
+    "contracts/oci-storage.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/application/bucket-provisioning/owner-teardown-evidence.ts",
+    "src/application/bucket-review/contract.ts",
+    "src/providers/oci/client.ts",
+  ],
+  "src/managed-bucket/owner-intake.ts": [
+    "src/application/retained-trial-ledger/hosted-postgres.ts",
+    "src/managed-bucket/bindings.ts",
+    "src/storage/postgres/bucket-provisioning.ts",
+    "src/storage/postgres/managed-bucket-database.ts",
+  ],
+  "src/storage/postgres/managed-bucket-database.ts": [
+    "src/application/retained-trial-ledger/hosted-postgres.ts",
+    "src/storage/postgres/bucket-retry.ts",
+  ],
+  "src/providers/oci/managed-bucket.ts": [
+    "contracts/bucket-review-path.ts",
+    "contracts/bucket-teardown.ts",
+    "contracts/history-fields.ts",
+    "src/application/bucket-provisioning/contract.ts",
+    "src/providers/oci/bucket-evidence.ts",
+    "src/providers/oci/client.ts",
+  ],
   "src/application/bucket-provisioning/contract.ts": [
     "contracts/bucket-review.ts",
     "contracts/inventory.ts",
@@ -818,6 +877,8 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           !(
             (file === "scripts/hosting-usage.ts" &&
               resolved === hostingUsageContract) ||
+            (file === "scripts/managed-bucket-owner-receipt.ts" &&
+              resolved === "src/managed-bucket/owner-intake.ts") ||
             resolved.startsWith("scripts/") ||
             resolved === "neon.ts" ||
             resolved === "src/trial/deployment.ts"
@@ -826,7 +887,7 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           fail(
             node,
             "architecture",
-            "Scripts may compose scripts, the approved shared usage contract, deployment configuration and the environment allowlist only.",
+            "Scripts may compose scripts, reviewed owner adapters, shared usage contracts, deployment configuration and the environment allowlist only.",
           );
         if (!typeOnly) graph.get(file)?.push(resolved);
       } else if (file === bucketReviewFixture) {

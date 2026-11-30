@@ -9,6 +9,7 @@ export default {
     ".": {
       entry: [
         "src/application/**/index.ts",
+        "src/managed-bucket/index.ts",
         "src/trial/{index,checkpoint-index,live-index}.ts",
         "scripts/*.ts",
         "tests/**/*.{ts,mjs}",

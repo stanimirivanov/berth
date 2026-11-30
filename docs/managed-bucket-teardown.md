@@ -40,8 +40,8 @@ Retain the provider request references privately for both the exact-revision
 conditional `DeleteBucket` success (204) and the later complete, authenticated
 `ListBuckets` success (200) at the saved scope. Record both provider observation
 times. Bind this receipt to the saved teardown, managed instance, and original
-provider bucket ID. Submit it through the managed ledger's
-`recordOwnerTeardownEvidence` adapter in the local application composition.
+provider bucket ID. Use the private-file
+[owner receipt command](trial/managed-bucket-hosting.md#independent-owner-intake).
 Replaying an identical receipt returns **Already recorded**. Conflicting
 evidence preserves the existing result. The disposable PostgreSQL composition
 gives this adapter a separate database login that can record evidence fields

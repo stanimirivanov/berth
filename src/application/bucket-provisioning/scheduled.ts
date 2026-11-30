@@ -126,6 +126,7 @@ export function bucketProvisioningSchedule(
                     privateStandardBucket,
                     signal,
                     reserved.id,
+                    started + reserved.remainingMs,
                   )
                 : provider.get(reserved.target, signal);
             });
