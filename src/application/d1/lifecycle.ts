@@ -55,7 +55,12 @@ export interface D1Claim {
   readonly action:
     | { kind: "create"; allowance: D1Allowance }
     | { kind: "delete"; ownership: D1OwnedReceipt; proof: D1FixtureEmptiness }
-    | { kind: "verify-delete"; ownership: D1OwnedReceipt };
+    | {
+        kind: "verify-delete";
+        instanceId: string;
+        ownership: D1OwnedReceipt;
+        proof: D1FixtureEmptiness;
+      };
 }
 
 /** Each entry represents one charged possible send, including a lost response. */

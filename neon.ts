@@ -133,3 +133,23 @@ export const d1ScheduleTrigger = {
   enabled: false,
   schedule: { cron: "* * * * *" },
 };
+
+/** The hosted qualification archive can only verify a synthetic teardown. */
+export const d1QualificationFunction = {
+  slug: "berthd1qualify257",
+  name: "Berth D1 Neon qualification",
+  source: "./src/managed-d1/qualification.ts",
+  runtime: "nodejs24" as const,
+  bundler: "esbuild" as const,
+  env: {
+    DATABASE_URL: "berth-d1-disabled",
+    DATABASE_URL_UNPOOLED: "berth-d1-disabled",
+  },
+};
+
+/** A separate owner action is required before this trigger can fire. */
+export const d1QualificationTrigger = {
+  ...d1ScheduleTrigger,
+  name: "berth-d1-neon-qualification",
+  function_slug: d1QualificationFunction.slug,
+};

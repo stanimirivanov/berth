@@ -174,7 +174,12 @@ function postgresD1Delivery(
       if (row.provisioning_id !== null) {
         if (!row.emptiness || !row.provisioning_ownership) return null;
         action = row.acknowledged_at
-          ? { kind: "verify-delete", ownership: row.provisioning_ownership }
+          ? {
+              kind: "verify-delete",
+              instanceId: row.provisioning_id,
+              ownership: row.provisioning_ownership,
+              proof: row.emptiness,
+            }
           : {
               kind: "delete",
               ownership: row.provisioning_ownership,
