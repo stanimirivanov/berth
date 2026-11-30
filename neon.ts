@@ -97,3 +97,18 @@ export const ociStorageSchedule = {
   function_slug: ociStorageFunction.slug,
   schedule: { cron: "0 * * * *" },
 };
+
+/** Managed application source bundle built locally for a separate, owner-authorized qualification. */
+export const managedBucketFunction = {
+  ...probeFunction,
+  slug: "berthmanagedbucket241",
+  name: "Berth managed bucket application",
+  source: "./src/managed-bucket/index.ts",
+};
+
+/** Leave native delivery disabled so qualifying the bundle cannot start hosted work. */
+export const managedBucketSchedule = {
+  ...executorSchedule,
+  function_slug: managedBucketFunction.slug,
+  schedule: { cron: "* * * * *" },
+};

@@ -90,11 +90,13 @@ export type BucketCheck =
 
 /** Operations issue single sends and may use an independently bounded reconciliation read. */
 export interface BucketProvider {
+  /** When supplied, creationDeadline is an absolute performance.now() cutoff in milliseconds for starting a provider write. */
   create(
     target: BucketTarget,
     configuration: typeof privateStandardBucket,
     signal: AbortSignal,
     dispatch: string,
+    creationDeadline?: number,
   ): Promise<BucketObservation>;
   get(target: BucketTarget, signal: AbortSignal): Promise<BucketObservation>;
   inspect?(

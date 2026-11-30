@@ -26,3 +26,7 @@ bounded Neon project read and accepts private Console inputs. It may import
 the dependency-free versioned usage contract under Infrastructure. Only validated
 summaries are exported for browser import. See
 [Hosting usage and Free-plan headroom](../docs/trial/hosting-usage.md).
+
+`managed-bucket-owner-receipt.ts` is a standalone administrator command. It alone
+may import `src/managed-bucket/owner-intake.ts` to construct intake with the
+private owner database login. Production modules may not import the command.

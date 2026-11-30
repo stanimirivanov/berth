@@ -141,6 +141,9 @@ by the proxy tests. The Angular compiler erases these bindings in browser code.
 History and Retry composition imports their retained adapters for typed
 operations. The package allowlist grants the PostgreSQL driver to the adapters.
 They own credentials, role checks and connection lifetimes.
+The standalone `scripts/managed-bucket-owner-receipt.ts` command alone may import
+`src/managed-bucket/owner-intake.ts` to construct the independent owner capability.
+The import gate rejects production imports of the command itself.
 
 The web graph covers `ui/src/`, `ui/edge/` and `ui/functions/`. The harness
 prefers an exact source file, then uses TypeScript's bundler rules, including
@@ -278,9 +281,10 @@ and reviewed branch rules are the authority. The hook never stages or changes fi
 ## Local bucket provisioning
 
 Set `BERTH_TEST_POSTGRES_PORT` to the disposable loopback PostgreSQL service
-and run `pnpm test:bucket-provisioning-db` and
-`pnpm test:bucket-provisioning-browser`. Only these suites install the managed
-bucket fixture ledger and compose owner approval with the synthetic provider.
+and run `pnpm test:bucket-provisioning-db`, `pnpm test:managed-bucket-db`
+and `pnpm test:bucket-provisioning-browser`. The managed hosting suite installs
+the restricted login migration and intercepts requests from the signed OCI SDK.
+See the [managed hosting guide](docs/trial/managed-bucket-hosting.md).
 The browser suite closes the signed-in context, delivers the native schedule
 envelopes from the test process, then signs in again to read Infrastructure and
 History. The staged read-only release has no bucket approval route or controls.
