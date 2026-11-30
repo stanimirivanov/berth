@@ -9,7 +9,7 @@ requires a separate release decision and live qualification.
 
 | Command | Output or boundary |
 | --- | --- |
-| `pnpm build:managed-bucket` | `dist/managed-bucket.zip` and its SHA-256. The Neon Function definition is `managedBucketFunction` in `neon.ts`. |
+| `pnpm build:managed-bucket` | `dist/managed-bucket.zip` and its SHA-256. The Neon Function is `berthbucket241`, defined by `managedBucketFunction` in `neon.ts`. |
 | `pnpm build:ui:managed` | `ui/dist/managed/ui` contains the Pages `browser/` and `functions/` directories. The enclosing staged tree carries their fixed source dependencies. |
 | `pnpm test:managed-bucket-db` | Real handlers with restricted logins on disposable PostgreSQL. The fixture checks OCI signatures and intercepts the transport before its network boundary. |
 | `pnpm test:bucket-provisioning-browser` | Local workflow checks, including the managed Pages boundary and schedule delivery with the owner browser closed. |
@@ -56,7 +56,7 @@ must match the validated writer binding.
 | `BERTH_MANAGED_ALLOWANCE_DATABASE_URL` | `berth_bucket_allowance_reader` executes the retained snapshot reader. |
 | `BERTH_MANAGED_READ_TOKEN`, `BERTH_MANAGED_ACTION_TOKEN` | Distinct service tokens for read and action requests. |
 | `BERTH_MANAGED_RETRY_OWNER_CREDENTIAL` | Existing owner Retry credential that opens a short-lived reconciliation session. |
-| `BERTH_MANAGED_TRIGGER_ID` | Exact native Neon schedule trigger ID. `managedBucketSchedule` is defined disabled. |
+| `BERTH_MANAGED_TRIGGER_ID` | Exact native Neon schedule trigger ID. `managedBucketSchedule` defines the `berth-managed-bucket` trigger as disabled. |
 | `BERTH_OCI_TENANCY`, `BERTH_OCI_NAMESPACE`, `BERTH_OCI_REGION`, `BERTH_OCI_COMPARTMENT` | Exact tenancy, namespace, home region and managed compartment. |
 | `BERTH_OCI_USER`, `BERTH_OCI_KEY`, `BERTH_OCI_FINGERPRINT` | Scoped service signer with matching RSA key and fingerprint. |
 | `BERTH_OCI_FREE_PLAN_EVIDENCE` | Dated account evidence with `tenancy`, `region`, `plan` (`always-free-only`) and `observedAt`. |

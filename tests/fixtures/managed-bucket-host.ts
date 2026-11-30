@@ -25,7 +25,7 @@ import { managedBucketRoles } from "../../src/storage/postgres/managed-bucket-da
 import { fixtureRetryOwner } from "./bucket-provisioning.ts";
 
 export const managedFixtureOrigin =
-  "https://berthmanagedbucket241.compute.aws.neon.tech";
+  "https://berthbucket241.compute.aws.neon.tech";
 export const managedFixtureRead = "managed-read-fixture-only".repeat(2);
 export const managedFixtureAction = "managed-action-fixture-only".repeat(2);
 export const managedFixtureTrigger = "managed-schedule-fixture";
