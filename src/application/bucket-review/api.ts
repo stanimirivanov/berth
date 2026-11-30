@@ -11,6 +11,12 @@ import {
   bucketVerificationPath,
   readBucketReviewName,
 } from "../../../contracts/bucket-review-path.ts";
+import {
+  type BucketTeardownPlan,
+  bucketTeardownApprovalPath,
+  bucketTeardownReviewPath,
+  decodeBucketTeardownPlan,
+} from "../../../contracts/bucket-teardown.ts";
 import { isOperationId } from "../../../contracts/history-fields.ts";
 import {
   type BucketVerificationResult,
@@ -28,6 +34,10 @@ export function bucketReviewApi(
   approve?: (id: string) => Promise<BucketApproval | null>,
   cancel?: (operation: string) => Promise<boolean>,
   verify?: (instance: string) => Promise<BucketVerificationResult | null>,
+  teardown?: {
+    review(instance: string): Promise<BucketTeardownPlan | null>;
+    approve(id: string): Promise<BucketApproval | null>;
+  },
 ) {
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const expected = digest(`Bearer ${token}`);
@@ -47,23 +57,35 @@ export function bucketReviewApi(
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
       const action =
-        url.pathname === bucketApprovalPath && approve
-          ? { field: "plan", run: approve }
-          : url.pathname === bucketCancellationPath && cancel
-            ? {
-                field: "operation",
-                run: async (id: string) =>
-                  (await cancel(id)) ? { kind: "cancelled" } : null,
-              }
-            : url.pathname === bucketVerificationPath && verify
-              ? {
-                  field: "instance",
-                  run: async (instance: string) => {
-                    const result = await verify(instance);
-                    return result && decodeBucketVerification(result, instance);
-                  },
-                }
-              : undefined;
+        teardown && url.pathname === bucketTeardownReviewPath
+          ? {
+              field: "instance",
+              run: async (id: string) => {
+                const plan = await teardown.review(id);
+                return plan && decodeBucketTeardownPlan(plan, id);
+              },
+            }
+          : teardown && url.pathname === bucketTeardownApprovalPath
+            ? { field: "plan", run: teardown.approve }
+            : url.pathname === bucketApprovalPath && approve
+              ? { field: "plan", run: approve }
+              : url.pathname === bucketCancellationPath && cancel
+                ? {
+                    field: "operation",
+                    run: async (id: string) =>
+                      (await cancel(id)) ? { kind: "cancelled" } : null,
+                  }
+                : url.pathname === bucketVerificationPath && verify
+                  ? {
+                      field: "instance",
+                      run: async (instance: string) => {
+                        const result = await verify(instance);
+                        return (
+                          result && decodeBucketVerification(result, instance)
+                        );
+                      },
+                    }
+                  : undefined;
       if (url.pathname !== bucketReviewPath && !action)
         return reply({ error: "not-found" }, 404);
       const method = action ? "POST" : "GET";

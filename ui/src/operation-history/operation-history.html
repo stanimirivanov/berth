@@ -133,7 +133,7 @@
             @if (detail(); as detail) {
               @let selected = detail.record;
               @let managedRetry = selected.kind === "bucket-provisioning";
-              @let showRetry = retryAccessLabel && !selected.bucketVerifiedAt && (!managedRetry || selected.outcome === "needs-reconciliation" || selected.unresolved.mutations > 0 || (selected.outcome === "active" && selected.phase === "bucket" && retryOriginalExpired()));
+              @let showRetry = selected.kind !== "bucket-teardown" && retryAccessLabel && !selected.bucketVerifiedAt && (!managedRetry || selected.outcome === "needs-reconciliation" || selected.unresolved.mutations > 0 || (selected.outcome === "active" && selected.phase === "bucket" && retryOriginalExpired()));
               @if (reasons().length || showRetry) {
                 <section [class.attention-reasons]="reasons().length > 0" [attr.aria-label]="reasons().length ? 'Attention reasons' : retryAccessLabel">
                   @if (reasons().length) {
@@ -143,7 +143,7 @@
                         <li>{{ reason.message }}</li>
                       }
                     </ul>
-                    @if (selected.kind !== "bucket-provisioning") {
+                    @if (selected.kind === undefined) {
                     <div class="owner-procedures">
                       @for (link of recoveryLinks(); track link.url) {
                         <a href="{{ link.url }}" rel="noreferrer">{{ link.label }}</a>
@@ -171,7 +171,7 @@
                 <dd>{{ selected.outcome }}</dd>
                 <dt>Phase</dt>
                 <dd>{{ selected.phase ?? 'Not recorded' }}</dd>
-                @if (selected.kind !== "bucket-provisioning") {
+                @if (selected.kind === undefined) {
                 <dt>Cleanup requested</dt>
                 <dd>{{ selected.cleanupRequested ? 'Yes' : 'No' }}</dd>
                 <dt>Upload unresolved</dt>
@@ -180,6 +180,23 @@
                 <dd>{{ selected.objectRemoved ? 'Yes' : 'No' }}</dd>
                 }
               </dl>
+              @if (selected.teardown; as teardown) {
+                <h3>Bucket teardown</h3>
+                <p>{{ teardown.name }}</p>
+                <p role="status">{{ teardownLabels[teardown.state] }}</p>
+                <p>Recorded at <time [attr.datetime]="teardown.changedAt">{{ teardown.changedAt | date: 'medium' : 'UTC' }} UTC</time>.</p>
+                @if (teardown.ownerRemovedAt; as ownerRemovedAt) {
+                  <p>Independent owner removal verified at <time [attr.datetime]="ownerRemovedAt">{{ ownerRemovedAt | date: 'medium' : 'UTC' }} UTC</time>.</p>
+                }
+                <p><a href="/operations" [routerLink]="['/operations', teardown.provisioning]">Open provisioning operation</a></p>
+                @if (!teardown.removedAt && !teardown.ownerRemovedAt && selected.outcome !== "active") {
+                  @if (teardownLimit > teardown.cleanupRemaining) {
+                    <p>The protected cleanup reserve has {{ teardown.cleanupRemaining }} requests remaining. Hosted teardown requires {{ teardownLimit }}.</p>
+                  }
+                  <p><a href="/" routerLink="/" [queryParams]="{ instance: teardown.instance }">Review the bucket in Infrastructure</a></p>
+                  <p><a href="https://github.com/stanimirivanov/berth/blob/main/docs/managed-bucket-teardown.md#independent-owner-cleanup" rel="noreferrer">Independent owner cleanup</a></p>
+                }
+              }
               @if (selectedProvisioningState(); as state) {
                 <p [attr.role]="confirmedCancellation() ? null : 'status'">{{ provisioningLabels[state] }}.</p>
                 @if (state === "waiting") {
@@ -224,8 +241,10 @@
               <dl>
                 @for (meter of meters; track meter.key) {
                   @if (selected.budgets[meter.key]; as budget) {
-                    <dt>{{ meter.label }}</dt>
-                    <dd>{{ budget.used }} / {{ budget.limit }}</dd>
+                    @if (budget.limit) {
+                      <dt>{{ meter.label }}</dt>
+                      <dd>{{ budget.used }} / {{ budget.limit }}</dd>
+                    }
                   }
                 }
               </dl>

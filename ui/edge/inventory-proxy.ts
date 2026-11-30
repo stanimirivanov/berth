@@ -1,4 +1,7 @@
-import { decodeInventoryPage } from "../contracts/inventory.js";
+import {
+  decodeInventoryFocus,
+  decodeInventoryPage,
+} from "../contracts/inventory.js";
 import {
   type OwnerEvidenceBindings,
   ownerEvidenceCredentials,
@@ -33,12 +36,16 @@ export function inventoryProxy(
       actionToken: ownerEvidenceCredentials(env)?.browser,
       upstreamToken:
         token === env.BERTH_HISTORY_UPSTREAM_TOKEN ? undefined : token,
-      project: (value, query) =>
-        decodeInventoryPage(
-          value,
-          query.get("after"),
-          Number(query.get("limit") ?? 20),
-        ),
+      project: (value, query) => {
+        const instance = query.get("instance");
+        return instance
+          ? decodeInventoryFocus(value, instance)
+          : decodeInventoryPage(
+              value,
+              query.get("after"),
+              Number(query.get("limit") ?? 20),
+            );
+      },
     },
     upstream,
   );

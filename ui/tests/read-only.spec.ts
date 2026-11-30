@@ -218,6 +218,9 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     expect(bundle).not.toContain("Cancel provisioning");
     expect(bundle).not.toContain("/api/inventory/verify-bucket");
     expect(bundle).not.toContain("Verify bucket");
+    expect(bundle).not.toContain("/api/inventory/teardown-review");
+    expect(bundle).not.toContain("/api/inventory/teardown-approval");
+    expect(bundle).not.toContain("Approve bucket teardown");
   }
 });
 

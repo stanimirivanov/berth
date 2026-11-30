@@ -23,12 +23,14 @@ type ReadKind = "refresh" | "more";
 interface Read {
   kind: ReadKind;
   after: string | null;
+  instance?: string;
 }
 
 /** Keep successful data available independently of the next read's outcome. */
 interface State {
   snapshot: Snapshot | null;
   match: InventoryInstance | null;
+  focused: InventoryInstance | null;
   loading: ReadKind | null;
   failure: Read | null;
   verifying: string | null;
@@ -38,6 +40,7 @@ interface State {
 const initial: State = {
   snapshot: null,
   match: null,
+  focused: null,
   loading: null,
   failure: null,
   verifying: null,
@@ -106,13 +109,17 @@ function merge(
 /** Keep read progress and retained browser snapshots private to Infrastructure. */
 export const InventoryStore = signalStore(
   withState(initial),
-  withComputed(({ snapshot, match }) => ({
+  withComputed(({ snapshot, match, focused }) => ({
     rows: computed(() => {
       const value = snapshot();
-      const reviewed = match();
       const rows = value ? [...value.items, ...value.unrefreshed] : [];
-      if (reviewed && !rows.some((row) => row.instance === reviewed.instance)) {
-        rows.push(reviewed);
+      for (const retained of [focused(), match()]) {
+        if (
+          retained &&
+          !rows.some((row) => row.instance === retained.instance)
+        ) {
+          rows.push(retained);
+        }
       }
       return rows.sort(compare);
     }),
@@ -142,13 +149,20 @@ export const InventoryStore = signalStore(
       active = true;
       const isCurrent = () => current === job;
       const match = store.match();
+      const focused = store.focused();
       try {
-        const result = await reader.page(job.after, isCurrent);
+        const result = await (job.instance
+          ? reader.focus(job.instance, isCurrent)
+          : reader.page(job.after, isCurrent));
         if (!isCurrent() || result.kind === "discarded") {
           return;
         }
         if (result.kind === "success") {
           const page = result.value;
+          if (job.instance) {
+            applyFocus(job.instance, page.items[0] ?? null);
+            return;
+          }
           patchState(store, {
             snapshot: merge(store.snapshot(), page, job),
             ...(match &&
@@ -160,6 +174,11 @@ export const InventoryStore = signalStore(
                     null,
                 }
               : {}),
+            ...(focused &&
+            focused === store.focused() &&
+            covers(page, job.after, focused.instance)
+              ? { focused: null }
+              : {}),
           });
         } else {
           patchState(store, { failure: job });
@@ -169,6 +188,7 @@ export const InventoryStore = signalStore(
           patchState(store, { failure: job });
         }
       } finally {
+        const initializePage = isCurrent() && job.instance && !store.snapshot();
         if (isCurrent()) {
           current = null;
           patchState(store, { loading: null });
@@ -178,13 +198,40 @@ export const InventoryStore = signalStore(
         pending = null;
         if (next) {
           void read(next);
+        } else if (initializePage) {
+          start({ kind: "refresh", after: null });
         }
       }
     }
 
+    /** Update just the linked instance without discarding the retained page or cursor. */
+    function applyFocus(id: string, row: InventoryInstance | null) {
+      const snapshot = store.snapshot();
+      const replace = (items: InventoryInstance[]) =>
+        items.flatMap((item) =>
+          item.instance === id ? (row ? [row] : []) : [item],
+        );
+      patchState(store, {
+        focused: row,
+        ...(store.match()?.instance === id ? { match: row } : {}),
+        ...(snapshot
+          ? {
+              snapshot: {
+                ...snapshot,
+                items: replace(snapshot.items),
+                unrefreshed: replace(snapshot.unrefreshed),
+              },
+            }
+          : {}),
+      });
+    }
+
     /** Issue one explicit read for the authorized session. */
     function start(job: Read) {
-      if (!owner.canRead() || store.loading() || store.verifying()) {
+      if (
+        !owner.canRead() ||
+        (!job.instance && (store.loading() || store.verifying()))
+      ) {
         return;
       }
       current = job;
@@ -235,6 +282,9 @@ export const InventoryStore = signalStore(
             ...(store.match()?.instance === updated.instance
               ? { match: updated }
               : {}),
+            ...(store.focused()?.instance === updated.instance
+              ? { focused: updated }
+              : {}),
             ...(snapshot
               ? {
                   snapshot: {
@@ -261,6 +311,9 @@ export const InventoryStore = signalStore(
           start({ kind: "refresh", after: null });
         }
       },
+      /** A History recovery link supersedes a stale retained observation for its saved identity. */
+      refreshInstance: (instance: string) =>
+        start({ kind: "refresh", after: null, instance }),
       refresh: () => start({ kind: "refresh", after: null }),
       more() {
         const after = store.snapshot()?.next;

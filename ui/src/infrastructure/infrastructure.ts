@@ -8,14 +8,17 @@ import {
   untracked,
   ViewEncapsulation,
 } from "@angular/core";
+import { toSignal } from "@angular/core/rxjs-interop";
 import { MatButtonModule } from "@angular/material/button";
 import { MatCard } from "@angular/material/card";
 import { MatFormFieldModule } from "@angular/material/form-field";
 import { MatInputModule } from "@angular/material/input";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
-import { RouterLink } from "@angular/router";
+import { ActivatedRoute, RouterLink } from "@angular/router";
+import { isInventoryCursor } from "../../contracts/inventory";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import { BucketReviewPanel } from "./bucket-review/bucket-review-panel";
+import { BucketTeardownPanel } from "./bucket-teardown/bucket-teardown-panel";
 import { offerings } from "./catalog";
 import { HostingUsage } from "./components/hosting-usage/hosting-usage";
 import { InventoryInstance } from "./components/inventory-instance/inventory-instance";
@@ -30,6 +33,7 @@ import { UsageStore } from "./usage-store";
   selector: "berth-infrastructure",
   imports: [
     BucketReviewPanel,
+    BucketTeardownPanel,
     DatePipe,
     HostingUsage,
     InventoryInstance,
@@ -53,14 +57,27 @@ export class Infrastructure {
   protected readonly store = inject(InventoryStore);
   protected readonly usage = inject(UsageStore);
   protected readonly storage = inject(OciStorageStore);
+  private readonly route = inject(ActivatedRoute);
   protected readonly offerings = offerings;
   protected readonly token = signal("");
+  private readonly query = toSignal(this.route.queryParamMap);
   constructor() {
     effect(() => {
       if (this.owner.canRead()) {
         untracked(() => {
-          this.store.open();
           void this.storage.refresh();
+        });
+      }
+    });
+    effect(() => {
+      const instance = this.query()?.get("instance");
+      if (this.owner.canRead()) {
+        untracked(() => {
+          if (isInventoryCursor(instance)) {
+            this.store.refreshInstance(instance);
+          } else {
+            this.store.open();
+          }
         });
       }
     });

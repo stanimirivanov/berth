@@ -8,6 +8,11 @@ import {
   bucketReviewPath,
   bucketVerificationPath,
 } from "../contracts/bucket-review-path.ts";
+import {
+  type BucketTeardownPlan,
+  bucketTeardownApprovalPath,
+  bucketTeardownReviewPath,
+} from "../contracts/bucket-teardown.ts";
 import type {
   BucketVerificationResult,
   InventoryInstance,
@@ -233,6 +238,10 @@ interface BucketWorkflow {
   verify(instance: string): Promise<BucketVerificationResult | null>;
   history: HistoryRead;
   inventory: InventoryReader;
+  teardown: {
+    review(instance: string): Promise<BucketTeardownPlan | null>;
+    approve(id: string): Promise<BucketApproval | null>;
+  };
 }
 
 /** Serve the same-origin application routes with synthetic evidence. */
@@ -247,6 +256,7 @@ export function bucketReviewFixtureApi(
     workflow?.approve,
     workflow?.cancel,
     workflow?.verify,
+    workflow?.teardown,
   );
   const records = [record(provisioning), record(managed)];
   const historyRead: HistoryRead = {
@@ -285,6 +295,22 @@ export function bucketReviewFixtureApi(
   };
   const history = historyApi(fixtureOwner, historyRead);
   const inventoryRead: InventoryReader = {
+    async focus(id) {
+      const row = [managed, provisioning].find((item) => item.instance === id);
+      return row
+        ? {
+            items: [row],
+            next: null,
+            coverage: "complete",
+            offering: "oci-object-storage-bucket",
+          }
+        : ((await workflow?.inventory.focus?.(id)) ?? {
+            items: [],
+            next: null,
+            coverage: "complete",
+            offering: "oci-object-storage-bucket",
+          });
+    },
     async page(after, limit = 20) {
       const retained = [managed, provisioning].filter(
         (row) => after == null || after < row.instance,
@@ -313,7 +339,10 @@ export function bucketReviewFixtureApi(
       if (
         path === bucketReviewPath ||
         path === bucketApprovalPath ||
-        ((path === bucketCancellationPath || path === bucketVerificationPath) &&
+        ((path === bucketCancellationPath ||
+          path === bucketVerificationPath ||
+          path === bucketTeardownReviewPath ||
+          path === bucketTeardownApprovalPath) &&
           workflow)
       )
         return review.fetch(request);

@@ -1,0 +1,15 @@
+berth-bucket-teardown-panel {
+  display: block;
+  margin-block: 0.5rem;
+}
+
+berth-bucket-teardown-panel dl {
+  display: grid;
+  gap: 0.25rem 1rem;
+  grid-template-columns: fit-content(10rem) minmax(0, 1fr);
+}
+
+berth-bucket-teardown-panel dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

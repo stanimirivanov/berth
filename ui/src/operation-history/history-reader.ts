@@ -1,11 +1,13 @@
 import { InjectionToken } from "@angular/core";
+import type { BucketTeardownHistory } from "../../contracts/bucket-teardown";
 import type { BucketProvisioningState } from "../../contracts/history-fields";
 import type { OwnerRead } from "../owner-access/owner-session";
 
 /** Browser-only allowlist; app counters are never provider allowances. */
 export interface Operation {
   operation: string;
-  kind?: "bucket-provisioning";
+  kind?: "bucket-provisioning" | "bucket-teardown";
+  teardown?: BucketTeardownHistory;
   provisioning?: { state: BucketProvisioningState; changedAt: string };
   bucketVerifiedAt?: string;
   startedAt: string;

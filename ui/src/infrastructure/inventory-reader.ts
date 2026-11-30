@@ -9,6 +9,11 @@ export interface InventoryReader {
     after: string | null,
     isCurrent: () => boolean,
   ): Promise<OwnerRead<InventoryPage>>;
+  /** Refresh exactly one retained projection without touching the provider. */
+  focus(
+    instance: string,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<InventoryPage>>;
   /** Request a provider read for only the selected saved identity. */
   verify(
     instance: string,

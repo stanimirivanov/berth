@@ -5,6 +5,8 @@ import {
   bucketApprovalPath,
   bucketCancellationPath,
   bucketReviewPath,
+  bucketTeardownApprovalPath,
+  bucketTeardownReviewPath,
   bucketVerificationPath,
   readBucketReviewName,
 } from "./bucket-review-path";
@@ -254,6 +256,49 @@ export function createOwnerSession(
     );
   }
 
+  const canTeardownBucket = computed(
+    () =>
+      bucketTeardownReviewPath !== null &&
+      bucketTeardownApprovalPath !== null &&
+      status() === "verified",
+  );
+
+  /** Request a plan for one exact instance in the existing verified owner session. */
+  function reviewTeardown<T>(
+    instance: string,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return bucketTeardownReviewPath !== null &&
+      canTeardownBucket() &&
+      isOperationId(instance)
+      ? protectedRequest(
+          bucketTeardownReviewPath,
+          JSON.stringify({ instance }),
+          decode,
+          isCurrent,
+        )
+      : Promise.resolve({ kind: "unavailable" });
+  }
+
+  /** Authorize the saved plan through the fixed same-origin route. */
+  function approveTeardown<T>(
+    plan: string,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return bucketTeardownApprovalPath !== null &&
+      canTeardownBucket() &&
+      isOperationId(plan)
+      ? protectedRequest(
+          bucketTeardownApprovalPath,
+          JSON.stringify({ plan }),
+          decode,
+          isCurrent,
+        )
+      : Promise.resolve({ kind: "unavailable" });
+  }
+
   return {
     status,
     canRead,
@@ -267,6 +312,9 @@ export function createOwnerSession(
     cancelBucket,
     canVerifyBucket,
     verifyBucket,
+    canTeardownBucket,
+    reviewTeardown,
+    approveTeardown,
   };
 }
 

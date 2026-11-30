@@ -14,3 +14,7 @@ export const bucketCancellationPath: string | null = null;
 
 /** Release builds omit managed bucket verification. */
 export const bucketVerificationPath: string | null = null;
+
+/** Release builds omit both teardown actions. */
+export const bucketTeardownReviewPath: string | null = null;
+export const bucketTeardownApprovalPath: string | null = null;

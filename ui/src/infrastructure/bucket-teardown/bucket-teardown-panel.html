@@ -1,0 +1,29 @@
+@if (!store.plan()) {
+  <button mat-stroked-button type="button" [attr.aria-label]="'Review teardown for ' + instance().displayName"
+    [disabled]="!!store.pending()" [disabledInteractive]="true" (click)="store.review(instance())">Review teardown</button>
+}
+<p role="status" [hidden]="!store.pending() && !store.notice()">
+  {{ store.pending() === "review" ? "Preparing teardown review…" : store.pending() === "approve" ? "Saving teardown approval…" : store.notice() }}
+</p>
+@if (store.plan(); as selected) {
+  <section aria-label="Bucket teardown review">
+    <h4>Bucket teardown review</h4>
+    <p>Berth checks the saved bucket identity, current objects, retained versions and unfinished uploads before it requests deletion.</p>
+    <dl>
+      <dt>Bucket</dt><dd>{{ selected.name }}</dd>
+      <dt>Namespace</dt><dd>{{ selected.namespace }}</dd>
+      <dt>Region</dt><dd>{{ selected.region }}</dd>
+      <dt>Instance</dt><dd>{{ selected.instance }}</dd>
+      <dt>Approve by</dt><dd><time [attr.datetime]="selected.approvalExpiresAt">{{ selected.approvalExpiresAt | date: 'medium' : 'UTC' }} UTC</time></dd>
+      <dt>Execution deadline</dt><dd><time [attr.datetime]="selected.executionExpiresAt">{{ selected.executionExpiresAt | date: 'medium' : 'UTC' }} UTC</time></dd>
+      <dt>Teardown request limit</dt><dd>{{ selected.requestLimit }} requests</dd>
+      <dt>Protected cleanup reserve</dt><dd>{{ selected.cleanupRemaining }} of {{ protectedCleanupLimit }} requests remaining</dd>
+    </dl>
+    @if (store.operation(); as id) {
+      <a href="/operations" [routerLink]="['/operations', id]">Open teardown in Operation history</a>
+    } @else {
+      <button mat-flat-button type="button" [disabled]="!!store.pending()" [disabledInteractive]="true" (click)="store.approve(selected)">Approve bucket teardown</button>
+      <button mat-button type="button" [disabled]="!!store.pending()" (click)="store.close()">Close review</button>
+    }
+  </section>
+}

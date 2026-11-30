@@ -27,6 +27,7 @@ import {
 } from "@angular/material/list";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { ActivatedRoute, RouterLink } from "@angular/router";
+import { bucketTeardownLimit } from "../../contracts/bucket-teardown";
 import type { BucketProvisioningState } from "../../contracts/history-fields";
 import { timestampCeilingMillis } from "../observation-time";
 import { isOperationId } from "../operation-id";
@@ -213,6 +214,31 @@ export class OperationHistory {
       (state === "queued" || state === "waiting")
     );
   });
+
+  protected readonly teardownLimit = bucketTeardownLimit;
+  protected readonly teardownLabels = {
+    queued: "Teardown queued",
+    checking: "Checking bucket identity and contents",
+    deleting: "Conditional deletion requested",
+    verifying: "Verifying removal",
+    removed: "Bucket removal verified",
+    "objects-present":
+      "Teardown blocked by current objects. Clear the objects in OCI and approve a fresh review.",
+    "versions-present":
+      "Teardown blocked by retained versions or delete markers. Clear the retained versions in OCI and approve a fresh review.",
+    "uploads-present":
+      "Teardown blocked by unfinished multipart uploads. Resolve the uploads in OCI and approve a fresh review.",
+    "inspection-inconclusive":
+      "The bucket checks could not finish. Resolve access or listing coverage and approve a fresh review.",
+    "identity-changed":
+      "The bucket identity or revision changed. Verify the saved instance and approve a fresh review.",
+    "provider-rejected":
+      "OCI rejected deletion. Review any remaining contents or provider restrictions in OCI and approve a fresh review.",
+    "removal-unconfirmed":
+      "Bucket removal remains unconfirmed. Use independent owner cleanup to resolve the outcome.",
+    expired:
+      "Teardown approval expired. Review the bucket again to authorize teardown.",
+  } as const;
 
   protected readonly retryAccessLabel = RetryPanel.accessLabel;
   private readonly retryOriginalDeadline = computed(() => {

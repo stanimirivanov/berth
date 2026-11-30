@@ -4,6 +4,10 @@
 under [ADR 0007](../adr/0007-serve-managed-inventory-from-retained-evidence.md).
 Use optional `after` from the previous page and `limit` from 1 to 50 (default 20).
 The cursor is an opaque canonical UUID. A null `next` ends pagination.
+The managed lifecycle adapter also accepts `?instance=<canonical UUID>` for a
+History recovery link. It returns a terminal complete page with zero or one
+matching row. The instance parameter is exclusive with pagination options.
+The retained trial adapter supports the regular paginated read.
 
 A successful page returns `offering`, `coverage`, `items` and `next`. Each item
 contains `instance`, `displayName`, `region`, `operation`, `presence`,

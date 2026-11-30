@@ -78,6 +78,13 @@ export async function matches(actual: string, expected: string) {
 /** Allow a UUID cursor and limit from 1 to 50 on list requests. */
 function validQuery(url: URL, detail: boolean, kind: ReadKind): boolean {
   if (kind === "oci-storage") return !url.search;
+  if (kind === "inventory" && url.searchParams.has("instance")) {
+    return (
+      url.search.length <= 256 &&
+      url.searchParams.size === 1 &&
+      isInventoryCursor(url.searchParams.get("instance"))
+    );
+  }
   const cursor = kind === "history" ? "before" : "after";
   if (url.search.length > 256 || (detail && url.search)) return false;
   const seen = new Set<string>();

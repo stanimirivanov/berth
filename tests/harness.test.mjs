@@ -51,6 +51,36 @@ test("architecture checks all module syntax and rejects runtime administrator ac
   );
 });
 
+test("managed teardown evidence validation has no administrator or network imports", () => {
+  const evidence =
+    "src/application/bucket-provisioning/owner-teardown-evidence.ts";
+  const valid =
+    'import { validTimestamp } from "../../../contracts/history-fields.ts";';
+  const files = {
+    [evidence]: valid,
+    "contracts/history-fields.ts": "",
+    "scripts/oci-files.ts": "",
+    "src/providers/oci/client.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const invalid of [
+    'import "../../../scripts/oci-files.ts";',
+    'import "../../providers/oci/client.ts";',
+    'import "oci-common";',
+  ]) {
+    assert.ok(
+      analyze({
+        ...files,
+        [evidence]: `${valid}
+${invalid}`,
+      }).some(
+        (finding) =>
+          finding.file === evidence && finding.rule === "architecture",
+      ),
+    );
+  }
+});
+
 test("History preview composes its read API and runtime without private-file helpers", () => {
   const preview = "scripts/history-server.ts";
   const composition = [

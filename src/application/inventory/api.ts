@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  decodeInventoryFocus,
   decodeInventoryPage,
   type InventoryReader,
   isInventoryCursor,
@@ -38,22 +39,33 @@ export function inventoryApi(token: string, reader: InventoryReader) {
         )
       )
         return reply({ error: "unauthorized" }, 401);
-      const after = url.searchParams.get("after"),
+      const instance = url.searchParams.get("instance"),
+        after = url.searchParams.get("after"),
         rawLimit = url.searchParams.get("limit"),
         limit = rawLimit === null ? 20 : Number(rawLimit);
       if (
         url.search.length > 256 ||
         [...url.searchParams.keys()].some(
           (key) =>
-            !["after", "limit"].includes(key) ||
+            !["after", "limit", "instance"].includes(key) ||
             url.searchParams.getAll(key).length !== 1,
         ) ||
+        (instance !== null &&
+          (!isInventoryCursor(instance) ||
+            after !== null ||
+            rawLimit !== null)) ||
         (after !== null && !isInventoryCursor(after)) ||
         (rawLimit !== null && !/^[1-9][0-9]?$/.test(rawLimit)) ||
         limit > 50
       )
         return reply({ error: "invalid-inventory-request" }, 400);
       try {
+        if (instance !== null) {
+          if (!reader.focus) return unavailable();
+          return reply(
+            decodeInventoryFocus(await reader.focus(instance), instance),
+          );
+        }
         const result = await reader.page(after, limit);
         return reply(decodeInventoryPage(result, after, limit));
       } catch {

@@ -13,6 +13,7 @@ import type { HistoryRead } from "../history/contract.ts";
 import type { InventoryReader } from "../inventory/contract.ts";
 import type { RetryContinuation } from "../retry/continuation.ts";
 import type { RetrySession, RetryStatus } from "../retry/contract.ts";
+import type { BucketTeardownLedger } from "./teardown.ts";
 
 /** The server-owned Object Storage connection scope. */
 export interface BucketScope {
@@ -244,8 +245,13 @@ export interface ProvisioningStore {
     observation: BucketObservation | null,
   ): Promise<boolean>;
   recordVerifiedRemoval(evidence: VerifiedBucketRemoval): Promise<boolean>;
+  /** Admit a private provider receipt tied to one completed or unresolved teardown attempt. */
+  recordOwnerTeardownEvidence(
+    evidence: unknown,
+  ): Promise<"recorded" | "already-recorded" | "rejected">;
   retry: BucketRetryLedger;
   verification: BucketVerificationLedger;
+  teardown: BucketTeardownLedger;
   history: HistoryRead;
   inventory: InventoryReader;
 }

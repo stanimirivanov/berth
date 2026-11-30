@@ -50,7 +50,7 @@
         <p role="alert">
           @if (failure.kind === "more") {
             More instances could not be loaded.
-          } @else if (store.snapshot()) {
+          } @else if (store.snapshot() || rows.length) {
             Inventory refresh failed. The displayed inventory may be out of date.
           } @else {
             Inventory unavailable.
@@ -75,6 +75,9 @@
           @for (row of rows; track row.instance) {
             <li>
               <berth-inventory-instance [instance]="row" [id]="'instance-' + row.instance" tabindex="-1" />
+              @if (row.canTeardown && owner.canTeardownBucket()) {
+                <berth-bucket-teardown-panel [instance]="row" />
+              }
               @if (row.canVerify && owner.canVerifyBucket()) {
                 <berth-verify-bucket-button [name]="row.displayName" [disabled]="!!store.loading() || !!store.verifying()" (requested)="store.verify(row)" />
               }

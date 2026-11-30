@@ -1,5 +1,6 @@
 import {
   decodeBucketVerification,
+  decodeInventoryFocus,
   decodeInventoryPage,
 } from "../../contracts/inventory.js";
 import type { createOwnerSession } from "../owner-access/owner-session";
@@ -20,6 +21,14 @@ export function createInventoryReader(
       return owner.read(
         `/api/inventory?${query}`,
         (value) => decodeInventoryPage(value, after, pageSize),
+        isCurrent,
+      );
+    },
+    focus(instance, isCurrent) {
+      const query = new URLSearchParams({ instance });
+      return owner.read(
+        `/api/inventory?${query}`,
+        (value) => decodeInventoryFocus(value, instance),
         isCurrent,
       );
     },

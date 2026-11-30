@@ -12,6 +12,7 @@ import {
   privateStandardBucket,
   type QualifyCreation,
 } from "./contract.ts";
+import { runBucketTeardown, type TeardownProvider } from "./teardown.ts";
 
 /** Verify one fixed gateway schedule. A deployment must attest the invocation header. */
 async function readDelivery(
@@ -58,6 +59,7 @@ export function bucketProvisioningSchedule(
   store: ProvisioningStore,
   provider: BucketProvider,
   qualifies: QualifyCreation,
+  teardownProvider?: TeardownProvider,
 ) {
   /** Release the commit lock before a stalled saved read can block owner cancellation. */
   const checkEvidence: QualifyCreation = async (
@@ -95,6 +97,14 @@ export function bucketProvisioningSchedule(
         return new Response(null, { status: 400 });
       }
       try {
+        if (teardownProvider) {
+          const phase = await runBucketTeardown(
+            store.teardown,
+            teardownProvider,
+            delivery,
+          );
+          if (phase !== null) return Response.json({ phase });
+        }
         const claim = await store.claim(delivery);
         if (claim === null) return Response.json({ phase: "idle" });
         const started = performance.now();

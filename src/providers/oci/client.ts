@@ -445,6 +445,10 @@ export interface ObjectSdk extends BucketSdk {
   deleteObject(r: requests.DeleteObjectRequest): Promise<unknown>;
 }
 
+/** OCI ListBuckets documents a maximum page size of 1,000 buckets. */
+export const managedBucketPageLimit = 1000;
+const managedBucketPageBytes = 1024 * 1024;
+
 /** Budgeted object adapter using the same explicit endpoint and safe error contract. */
 export function objectClient(
   sdk: ObjectSdk,
@@ -466,6 +470,19 @@ export function objectClient(
   };
   return {
     bucket: bucketClient(sdk, dispatcher, region),
+    /** Use one compartment-wide bounded page for managed bucket absence. */
+    listManagedBuckets: (i: BucketIntent) =>
+      send(
+        "inspect_cleanup",
+        () =>
+          sdk.listBuckets({
+            namespaceName: i.namespace,
+            compartmentId: i.compartment,
+            limit: managedBucketPageLimit,
+            retryConfiguration,
+          }),
+        "bucket-list",
+      ),
     /** Inspect all names with a bounded page; no pagination loop. */
     list: (i: BucketIntent, cleanup: boolean) =>
       send(cleanup ? "inspect_cleanup" : "inspect", () =>
@@ -544,10 +561,15 @@ function normalizeObject<T extends ObjectObservation>(response: T): T {
  * Bind SDK JSON and object reads to the transport deadline, including when the
  * injected fetcher itself does not propagate abort into its response body.
  */
-function interruptibleBody(response: Response, signal: AbortSignal) {
+function interruptibleBody(
+  response: Response,
+  signal: AbortSignal,
+  maximumBytes = Number.POSITIVE_INFINITY,
+) {
   if (!response.ok || !response.body) return response;
   const reader = response.body.getReader();
   let finished = false;
+  let remainingBytes = maximumBytes;
   let stop: () => void;
 
   /** Release ownership at EOF or start best-effort cancellation on incomplete reads. */
@@ -578,7 +600,11 @@ function interruptibleBody(response: Response, signal: AbortSignal) {
           if (part.done) {
             finish(false);
             output.close();
-          } else output.enqueue(part.value);
+          } else {
+            remainingBytes -= part.value.byteLength;
+            if (remainingBytes < 0) stop();
+            else output.enqueue(part.value);
+          }
         } catch {
           if (!finished) stop();
         }
@@ -612,10 +638,15 @@ export function boundedObjectSdk(
   creation: { creationDeadline: number; now?: () => number } = {
     creationDeadline: 0,
   },
-): ObjectStorageClient {
+) {
   if (!Number.isInteger(requestMs) || requestMs < 1 || requestMs > 5000)
     throw new BucketFailure("invalid-intent");
-  return safeBucketSdk({
+  let lastReceipt: {
+    date: string | null;
+    requestId: string | null;
+    status: number;
+  } | null = null;
+  const sdk = safeBucketSdk({
     /** Refuse redirects/other services and abort both headers and streamed body on deadline. */
     async send(request, forceExcludeBody) {
       let stage: keyof typeof transportFailures = "prepare";
@@ -681,10 +712,29 @@ export function boundedObjectSdk(
             ...(body === undefined ? {} : { body }),
           });
         });
-        return interruptibleBody(response, signal);
+        const managedBucketPage =
+          request.method === "GET" &&
+          /^[/]n[/][^/]+[/]b$/.test(url.pathname) &&
+          url.searchParams.get("limit") === String(managedBucketPageLimit);
+        if (managedBucketPage || request.method === "DELETE") {
+          lastReceipt = {
+            date: response.headers.get("date"),
+            requestId: response.headers.get("opc-request-id"),
+            status: response.status,
+          };
+        }
+        return interruptibleBody(
+          response,
+          signal,
+          managedBucketPage ? managedBucketPageBytes : undefined,
+        );
       } catch {
         throw new TransportFailure(stage);
       }
     },
+  });
+  return Object.assign(sdk, {
+    /** Recover private metadata from this SDK's most recent receipt-bearing HTTP response. */
+    teardownReceipt: () => lastReceipt,
   });
 }

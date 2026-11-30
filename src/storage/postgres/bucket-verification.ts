@@ -15,6 +15,8 @@ const cooldownMs = 5000;
 /** Check that the saved instance has no live provisioning write or Retry read to supersede. */
 export const bucketCanObserve = `o.state IN ('uncertain','succeeded')
   AND o.removed_at IS NULL AND o.retry_closed_at IS NULL
+  AND NOT EXISTS (SELECT FROM berth_bucket.teardown t WHERE t.provisioning = o.id
+    AND t.state IN ('queued','checking','deleting','verifying','removal-unconfirmed'))
   AND (o.lease_until IS NULL OR o.lease_until <= clock_timestamp())
   AND NOT EXISTS (
     SELECT FROM berth_bucket.retry a WHERE a.operation = o.id

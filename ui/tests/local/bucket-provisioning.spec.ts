@@ -520,3 +520,156 @@ test("Verify bucket retains uncertainty and then puts dated proof on the linked 
     await fixture.close();
   }
 });
+
+test("the owner reviews exact teardown and returns to dated removal after closing the browser", async ({
+  browser,
+  baseURL,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  try {
+    const initial = fixture.restart();
+    const context = await browser.newContext({
+      ...(baseURL === undefined ? {} : { baseURL }),
+    });
+    const page = await context.newPage();
+    await bindOwnerRoutes(page, initial.api);
+    const name = "Fixture.BrowserTeardown";
+    await approveFromInfrastructure(page, name);
+    for (const expected of ["created", "verified"]) {
+      expect(
+        await (await initial.schedule.fetch(bucketScheduleRequest())).json(),
+      ).toEqual({ phase: expected });
+    }
+
+    await page.getByRole("button", { name: "Refresh inventory" }).click();
+    await page
+      .getByRole("button", { name: `Review teardown for ${name}` })
+      .click();
+    const review = page.getByRole("region", { name: "Bucket teardown review" });
+    await expect(review).toContainText(name);
+    await expect(review).toContainText("bucketReviewFixture");
+    await expect(review).toContainText("Execution deadline");
+    await expect(review).toContainText("7 requests");
+    await expect(review).toContainText("40 of 40 requests remaining");
+    await expectNoAxeViolations(page);
+    await review
+      .getByRole("button", { name: "Approve bucket teardown" })
+      .click();
+    const link = review.getByRole("link", {
+      name: "Open teardown in Operation history",
+    });
+    await expect(link).toBeVisible();
+    expect(fake.calls.map(({ action }) => action)).toEqual(["create", "get"]);
+    await link.click();
+    const history = page.getByRole("region", { name: "Selected operation" });
+    await expect(history.getByText("Teardown queued")).toBeVisible();
+    const historyPath = new URL(page.url()).pathname;
+    await context.close();
+
+    const hosted = fixture.restart();
+    expect(
+      await (await hosted.schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "removed" });
+    const reopened = await browser.newContext({
+      ...(baseURL === undefined ? {} : { baseURL }),
+    });
+    const returned = await reopened.newPage();
+    await bindOwnerRoutes(returned, hosted.api);
+    await returned.goto(historyPath);
+    await returned.getByLabel("History access token").fill(fixtureOwner);
+    await returned.getByRole("button", { name: "Load history" }).click();
+    const completed = returned.getByRole("region", {
+      name: "Selected operation",
+    });
+    await expect(
+      completed.getByText("Bucket removal verified", { exact: true }),
+    ).toBeVisible();
+    await expect(completed.getByText("7 / 7")).toBeVisible();
+    await expect(
+      completed.getByRole("link", { name: "Open provisioning operation" }),
+    ).toBeVisible();
+    await expectNoAxeViolations(returned);
+    await returned
+      .getByRole("link", { name: "Infrastructure", exact: true })
+      .click();
+    await expect(
+      returned.getByRole("list", { name: "Managed instances" }),
+    ).toBeVisible();
+    await expect(
+      returned.getByRole("heading", { name, exact: true }),
+    ).toHaveCount(0);
+    await expect(returned.getByText("Partial / no-go")).toBeVisible();
+    await reopened.close();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a blocked teardown explains the retained versions and keeps the owner cleanup path", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async teardown(step, ...args) {
+      const result = await fake.provider.teardown(step, ...args);
+      return step === "versions" ? { kind: "nonempty" } : result;
+    },
+  });
+  try {
+    const workflow = fixture.restart();
+    await bindOwnerRoutes(page, workflow.api);
+    const name = "Fixture.BlockedTeardown";
+    await approveFromInfrastructure(page, name);
+    await workflow.schedule.fetch(bucketScheduleRequest());
+    await workflow.schedule.fetch(bucketScheduleRequest());
+    await page.getByRole("button", { name: "Refresh inventory" }).click();
+    await page
+      .getByRole("button", { name: `Review teardown for ${name}` })
+      .click();
+    await page.getByRole("button", { name: "Approve bucket teardown" }).click();
+    const link = page.getByRole("link", {
+      name: "Open teardown in Operation history",
+    });
+    await expect(link).toBeVisible();
+    expect(
+      await (await workflow.schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "versions-present" });
+    await link.click();
+    const selected = page.getByRole("region", { name: "Selected operation" });
+    await expect(
+      selected.getByText(/Teardown blocked by retained versions/),
+    ).toBeVisible();
+    await expect(
+      selected.getByRole("link", { name: "Independent owner cleanup" }),
+    ).toBeVisible();
+    const focusedRead = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return (
+        url.pathname === "/api/inventory" && url.searchParams.has("instance")
+      );
+    });
+    await selected
+      .getByRole("link", { name: "Review the bucket in Infrastructure" })
+      .click();
+    const recoveryUrl = new URL(page.url());
+    const requestUrl = new URL((await focusedRead).url());
+    expect(recoveryUrl.searchParams.get("instance")).toMatch(/^[a-f0-9-]{36}$/);
+    expect(requestUrl.searchParams.get("instance")).toBe(
+      recoveryUrl.searchParams.get("instance"),
+    );
+    await expect(
+      page.getByRole("heading", { name, exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: `Review teardown of ${name}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: `Review teardown for ${name}` }),
+    ).toBeVisible();
+    await expectNoAxeViolations(page);
+  } finally {
+    await fixture.close();
+  }
+});

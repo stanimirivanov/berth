@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import {
   bucketProvisioningStates,
+  bucketTeardownStates,
   isOperationId,
   validTimestamp,
 } from "../../../contracts/history-fields.ts";
@@ -16,11 +17,25 @@ const count = Schema.Number.check(
 );
 const budget = Schema.Struct({
   used: count,
-  limit: count.check(Schema.isGreaterThanOrEqualTo(1)),
+  limit: count,
 }).check(Schema.makeFilter(({ used, limit }) => used <= limit));
 const record = Schema.Struct({
   operation: operationId,
-  kind: Schema.optionalKey(Schema.Literal("bucket-provisioning")),
+  kind: Schema.optionalKey(
+    Schema.Literals(["bucket-provisioning", "bucket-teardown"]),
+  ),
+  teardown: Schema.optionalKey(
+    Schema.Struct({
+      provisioning: operationId,
+      instance: operationId,
+      name: Schema.String,
+      state: Schema.Literals(bucketTeardownStates),
+      changedAt: timestamp,
+      cleanupRemaining: count,
+      removedAt: Schema.optionalKey(timestamp),
+      ownerRemovedAt: Schema.optionalKey(timestamp),
+    }),
+  ),
   provisioning: Schema.optionalKey(
     Schema.Struct({
       state: Schema.Literals(bucketProvisioningStates),
@@ -56,13 +71,26 @@ const record = Schema.Struct({
     Schema.makeFilter(({ requests, mutations }) => mutations <= requests),
   ),
 }).check(
-  Schema.makeFilter(({ kind, budgets, provisioning, bucketVerifiedAt }) =>
-    kind === "bucket-provisioning"
-      ? budgets.monitoring === undefined && budgets.neon === undefined
-      : bucketVerifiedAt === undefined &&
-        provisioning === undefined &&
-        budgets.monitoring !== undefined &&
-        budgets.neon !== undefined,
+  Schema.makeFilter(
+    ({ kind, budgets, provisioning, bucketVerifiedAt, teardown }) => {
+      if (budgets.cleanup.limit === 0) return false;
+      if (kind === "bucket-teardown")
+        return (
+          teardown !== undefined &&
+          budgets.normal.limit === 0 &&
+          budgets.monitoring === undefined &&
+          budgets.neon === undefined &&
+          provisioning === undefined &&
+          bucketVerifiedAt === undefined
+        );
+      if (teardown !== undefined || budgets.normal.limit === 0) return false;
+      return kind === "bucket-provisioning"
+        ? budgets.monitoring === undefined && budgets.neon === undefined
+        : bucketVerifiedAt === undefined &&
+            provisioning === undefined &&
+            (budgets.monitoring?.limit ?? 0) > 0 &&
+            (budgets.neon?.limit ?? 0) > 0;
+    },
   ),
 );
 const page = Schema.Struct({
