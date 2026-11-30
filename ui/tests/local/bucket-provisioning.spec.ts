@@ -11,6 +11,7 @@ import {
   fixtureRetryOwner,
 } from "../../../tests/fixtures/bucket-provisioning.ts";
 import { expectNoAxeViolations } from "../axe";
+import { hostBucketFixture } from "./bucket-hosting";
 
 /** Exercise the same-origin application HTTP routes from a real tab. */
 async function bindOwnerRoutes(
@@ -525,24 +526,134 @@ test("the owner reviews exact teardown and returns to dated removal after closin
   browser,
   baseURL,
 }) => {
-  const fake = bucketProviderFixture();
+  let now = Date.now;
+  const fake = bucketProviderFixture(() => now());
   const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  now = fixture.now;
+  let host: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
   try {
-    const initial = fixture.restart();
-    const context = await browser.newContext({
-      ...(baseURL === undefined ? {} : { baseURL }),
-    });
-    const page = await context.newPage();
-    await bindOwnerRoutes(page, initial.api);
-    const name = "Fixture.BrowserTeardown";
-    await approveFromInfrastructure(page, name);
-    for (const expected of ["created", "verified"]) {
-      expect(
-        await (await initial.schedule.fetch(bucketScheduleRequest())).json(),
-      ).toEqual({ phase: expected });
+    if (!baseURL) {
+      throw Error("The built preview is required");
     }
+    const running = await hostBucketFixture(baseURL, fixture.restart);
+    host = running;
+    const scheduleUrl = `${running.origin}/scheduled`;
+    const sendSchedule = (request: Request) =>
+      fetch(new Request(scheduleUrl, request), {
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+    const delivery = (id?: string) => sendSchedule(bucketScheduleRequest(id));
 
-    await page.getByRole("button", { name: "Refresh inventory" }).click();
+    const context = await browser.newContext({ baseURL: running.origin });
+    const approvalPage = await context.newPage();
+    const name = "Fixture.BrowserTeardown";
+    const provisioningLink = await approveFromInfrastructure(
+      approvalPage,
+      name,
+    );
+    await provisioningLink.click();
+    await expect(
+      approvalPage.getByRole("region", { name: "Selected operation" }),
+    ).toContainText("active");
+    const provisioningPath = new URL(approvalPage.url()).pathname;
+    const executionDeadline = await approvalPage
+      .locator("dt", { hasText: /^Expires$/ })
+      .locator("+ dd time")
+      .getAttribute("datetime");
+    expect(executionDeadline).toBeTruthy();
+    const deadline = Date.parse(executionDeadline ?? "");
+    expect(deadline).toBeGreaterThan(fixture.now());
+    await context.close();
+    expect(browser.contexts()).toHaveLength(0);
+    expect(fake.calls).toEqual([]);
+
+    const untrusted = await sendSchedule(
+      new Request(scheduleUrl, {
+        method: "POST",
+        headers: { authorization: `Bearer ${fixtureOwner}` },
+      }),
+    );
+    expect(untrusted.status).toBe(401);
+    const rejectedDeliveries = [
+      [
+        "invocation mismatch",
+        bucketScheduleRequest(undefined, {
+          header: "fixture-other-invocation",
+        }),
+      ],
+      [
+        "wrong trigger",
+        bucketScheduleRequest(undefined, {
+          triggerId: "fixture-wrong-trigger",
+        }),
+      ],
+      [
+        "stale timestamp",
+        bucketScheduleRequest(undefined, {
+          scheduledAt: new Date(Date.now() - 600_000).toISOString(),
+        }),
+      ],
+    ] as const;
+    for (const [reason, request] of rejectedDeliveries) {
+      expect((await sendSchedule(request)).status, reason).toBe(400);
+    }
+    expect(fake.calls).toEqual([]);
+    const createDelivery = "fixture-offline-create";
+    running.restart();
+    expect(await (await delivery(createDelivery)).json()).toEqual({
+      phase: "created",
+    });
+    running.restart();
+    expect(await (await delivery(createDelivery)).json()).toEqual({
+      phase: "idle",
+    });
+    fixture.advanceClock(1_000);
+    const verificationStartedAt = fixture.now();
+    expect(await (await delivery()).json()).toEqual({ phase: "verified" });
+    const verificationFinishedAt = fixture.now();
+    fixture.advanceClock(deadline - fixture.now() + 1_000);
+    running.restart();
+    expect(await (await delivery()).json()).toEqual({ phase: "idle" });
+    expect(fake.observations.has(name)).toBe(true);
+
+    const teardownContext = await browser.newContext({
+      baseURL: running.origin,
+    });
+    const page = await teardownContext.newPage();
+    await page.clock.setFixedTime(fixture.now());
+    await page.goto(provisioningPath);
+    await page.getByLabel("History access token").fill(fixtureOwner);
+    await page.getByRole("button", { name: "Load history" }).click();
+    const provisioning = page.getByRole("region", {
+      name: "Selected operation",
+    });
+    await expect(
+      provisioning.getByText("succeeded", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      provisioning.locator("dt", { hasText: /^Expires$/ }).locator("+ dd time"),
+    ).toHaveAttribute("datetime", new Date(deadline).toISOString());
+    await expect(provisioning.getByText("2 / 160")).toBeVisible();
+    await expect(provisioning.getByText("0 / 40")).toBeVisible();
+    await page
+      .getByRole("link", { name: "Infrastructure", exact: true })
+      .click();
+    const managed = page
+      .getByRole("list", { name: "Managed instances" })
+      .getByRole("link", { name: /Review operation/ })
+      .filter({ hasText: name });
+    await expect(managed).toContainText("Verified present");
+    await expect(managed).toHaveAttribute("href", provisioningPath);
+    const observedAt = Date.parse(
+      (await managed
+        .locator("dt", { hasText: /^Observed$/ })
+        .locator("+ dd time")
+        .getAttribute("datetime")) ?? "",
+    );
+    expect(observedAt).toBeGreaterThanOrEqual(verificationStartedAt);
+    expect(observedAt).toBeLessThanOrEqual(verificationFinishedAt);
+    expect(observedAt).toBeLessThan(deadline);
     await page
       .getByRole("button", { name: `Review teardown for ${name}` })
       .click();
@@ -565,17 +676,34 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     const history = page.getByRole("region", { name: "Selected operation" });
     await expect(history.getByText("Teardown queued")).toBeVisible();
     const historyPath = new URL(page.url()).pathname;
-    await context.close();
+    expect(historyPath).not.toBe(provisioningPath);
+    await teardownContext.close();
+    expect(browser.contexts()).toHaveLength(0);
 
-    const hosted = fixture.restart();
-    expect(
-      await (await hosted.schedule.fetch(bucketScheduleRequest())).json(),
-    ).toEqual({ phase: "removed" });
-    const reopened = await browser.newContext({
-      ...(baseURL === undefined ? {} : { baseURL }),
-    });
+    running.restart();
+    fixture.advanceClock(1_000);
+    const teardownStartedAt = fixture.now();
+    expect(await (await delivery()).json()).toEqual({ phase: "removed" });
+    const teardownFinishedAt = fixture.now();
+    expect(fake.observations.has(name)).toBe(false);
+    expect(fake.calls.map(({ action }) => action)).toEqual([
+      "create",
+      "get",
+      "identity",
+      "objects",
+      "versions",
+      "uploads",
+      "revision",
+      "delete",
+      "absence",
+    ]);
+    for (const { target } of fake.calls) {
+      expect(target).toEqual(fake.calls[0]?.target);
+    }
+    running.restart();
+    const reopened = await browser.newContext({ baseURL: running.origin });
     const returned = await reopened.newPage();
-    await bindOwnerRoutes(returned, hosted.api);
+    await returned.clock.setFixedTime(fixture.now());
     await returned.goto(historyPath);
     await returned.getByLabel("History access token").fill(fixtureOwner);
     await returned.getByRole("button", { name: "Load history" }).click();
@@ -585,10 +713,19 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     await expect(
       completed.getByText("Bucket removal verified", { exact: true }),
     ).toBeVisible();
+    const removedAt = Date.parse(
+      (await completed
+        .getByText(/^Recorded at /)
+        .locator("time")
+        .getAttribute("datetime")) ?? "",
+    );
+    expect(removedAt).toBeGreaterThan(deadline);
+    expect(removedAt).toBeGreaterThanOrEqual(teardownStartedAt);
+    expect(removedAt).toBeLessThanOrEqual(teardownFinishedAt);
     await expect(completed.getByText("7 / 7")).toBeVisible();
     await expect(
       completed.getByRole("link", { name: "Open provisioning operation" }),
-    ).toBeVisible();
+    ).toHaveAttribute("href", provisioningPath);
     await expectNoAxeViolations(returned);
     await returned
       .getByRole("link", { name: "Infrastructure", exact: true })
@@ -602,7 +739,15 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     await expect(returned.getByText("Partial / no-go")).toBeVisible();
     await reopened.close();
   } finally {
-    await fixture.close();
+    try {
+      await host?.close();
+    } finally {
+      try {
+        await Promise.all(browser.contexts().map((context) => context.close()));
+      } finally {
+        await fixture.close();
+      }
+    }
   }
 });
 
