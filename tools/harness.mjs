@@ -9,7 +9,7 @@ const runtimePackages = {
   "src/http/empty-control.ts": [],
   "src/http/bounded-json.ts": [],
   "src/application/d1/contract.ts": [],
-  "src/providers/cloudflare/d1-management.ts": [],
+  "src/providers/cloudflare/d1-management.ts": ["node:https", "node:stream"],
   "src/application/bucket-provisioning/contract.ts": [],
   "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
   "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],

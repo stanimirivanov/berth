@@ -22,8 +22,9 @@ one-shot HTTP adapter for this capability.
 
 - CREATE takes the trusted caller's Free-plan finding for that account and
   reads one unfiltered page sized to the Free-plan database limit. Exact
-  pagination counts and distinct, complete identities establish coverage.
-  Incomplete inventory, a collision or a full account stops before CREATE.
+  pagination counts and distinct, complete identities establish coverage
+  when the page has no continuation. Incomplete inventory, a collision or a
+  full account stops before CREATE.
   The provider's explicit D1 quota refusal remains a separate outcome and
   needs no cleanup request.
 - Successful CREATE evidence comes from the response to the pinned account
@@ -41,9 +42,12 @@ one-shot HTTP adapter for this capability.
   provider evidence is part of the later durable slice.
 - A port call has a five-second deadline and follows any earlier caller
   cancellation. CREATE and DELETE each allow at most one mutation dispatch.
-  Each response body is bounded to 64 KiB and 128 chunks. Outcomes carry
-  fixed labels for provider refusals, unknown reads and uncertain writes.
-  The API token and raw provider diagnostics stay within the transport.
+  The Node HTTPS client opens a direct connection for each request and
+  leaves redirects and HTTP 421 unresolved. The fixture suite counts writes
+  at the socket boundary. Each response body is bounded to 64 KiB and 128
+  chunks. Duplicate JSON members invalidate the reply. Outcomes carry fixed
+  labels for provider refusals, unknown reads and uncertain writes. The API
+  token and raw provider diagnostics stay within the transport.
 
 Durable approval, request reservation, proof collection and live account
 qualification belong to later work. This slice exercised only synthetic

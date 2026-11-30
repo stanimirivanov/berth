@@ -35,11 +35,11 @@ export function discardBody(body: ReadableStream<Uint8Array> | null) {
 }
 
 /** Race the send and discard a response that arrives after the waiter has been aborted. */
-export async function fetchUntilAborted(
+export async function fetchUntilAborted<T extends Pick<Response, "body">>(
   signal: AbortSignal,
-  send: () => Promise<Response>,
+  send: () => Promise<T>,
 ) {
-  let arrived: Response | undefined;
+  let arrived: T | undefined;
   try {
     const response = await untilAborted(signal, async () => {
       const response = await send();

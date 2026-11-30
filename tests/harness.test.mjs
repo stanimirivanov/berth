@@ -55,6 +55,8 @@ test("D1 management implements only its application port and bounded HTTP bounda
   const adapter = "src/providers/cloudflare/d1-management.ts";
   const port = "src/application/d1/contract.ts";
   const composition = [
+    'import { request } from "node:https";',
+    'import { Readable } from "node:stream";',
     'import type { D1Management } from "../../application/d1/contract.ts";',
     'import { boundedJson } from "../../http/bounded-json.ts";',
   ].join("\n");
@@ -68,6 +70,7 @@ test("D1 management implements only its application port and bounded HTTP bounda
   assert.deepEqual(analyze(files), []);
   for (const [file, specifier] of /** @type {const} */ ([
     [adapter, "@alchemy.run/cloudflare"],
+    [adapter, "node:fs"],
     [adapter, "../oci/client.ts"],
     [port, "../../providers/cloudflare/d1-management.ts"],
     ["src/trial/live-index.ts", "../providers/cloudflare/d1-management.ts"],

@@ -1,3 +1,6 @@
+import { Agent, request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
+
 import type {
   D1CreateReceipt,
   D1DatabaseIdentity,
@@ -13,12 +16,57 @@ import {
   fetchUntilAborted,
 } from "../../http/bounded-json.ts";
 
-/** Trusted composition pins the account, database name, and single-dispatch transport. */
+/** HTTP methods for the scoped D1 management operations. */
+type D1Method = "GET" | "POST" | "DELETE";
+
+/** A direct request with the deadline shared across the operation. */
+interface D1Request {
+  readonly method: D1Method;
+  readonly signal: AbortSignal;
+  readonly headers: Record<string, string>;
+  readonly body?: string;
+}
+
+/** Response metadata and stream needed to validate the scoped reply. */
+type D1Response = Pick<Response, "status" | "url" | "redirected" | "body">;
+
+/** Trusted composition pins the account and name and can intercept dispatch in fixtures. */
 interface D1Connection {
   readonly accountId: string;
   readonly name: string;
   readonly token: string;
-  readonly send: (url: string, init: RequestInit) => Promise<Response>;
+  readonly send?: (url: string, init: D1Request) => Promise<D1Response>;
+}
+
+/** Send one HTTPS request on a fresh direct connection and stream its response. */
+function sendOnce(
+  url: string,
+  { method, signal, headers, body }: D1Request,
+): Promise<D1Response> {
+  return new Promise((resolve, reject) => {
+    const request = httpsRequest(
+      url,
+      {
+        method,
+        headers,
+        signal,
+        agent: new Agent({ keepAlive: false }),
+        rejectUnauthorized: true,
+      },
+      (message) =>
+        resolve({
+          status: message.statusCode ?? 0,
+          url,
+          redirected: false,
+          // Node's stream type and the DOM type describe the same runtime stream here.
+          body: Readable.toWeb(message, {
+            strategy: { highWaterMark: 0 },
+          }) as unknown as D1Response["body"],
+        }),
+    );
+    request.once("error", reject);
+    request.end(body);
+  });
 }
 
 /** The control plane response after checking scope and its status and envelope. */
@@ -33,6 +81,22 @@ type Reply =
 const accountPattern = /^[0-9a-f]{32}$/;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const freeDatabaseLimit = 10;
+
+const inventoryEnvelopeFields = new Set([
+  "account_id",
+  "success",
+  "errors",
+  "messages",
+  "result",
+  "result_info",
+]);
+const pageInfoFields = new Set([
+  "page",
+  "per_page",
+  "count",
+  "total_count",
+  "total_pages",
+]);
 
 /** Identify a JSON object without accepting an array as an envelope or row. */
 function record(value: unknown): value is Record<string, unknown> {
@@ -52,6 +116,27 @@ function validName(value: unknown): value is string {
   );
 }
 
+/** Decode a bounded reply and refuse any member a normal JSON parse would silently overwrite. */
+function parseUniqueJson(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  const containers: (Set<string> | undefined)[] = [];
+  // After syntax validation, a complete string followed by a colon can only be a key.
+  for (const [token, colon] of text.matchAll(
+    /"(?:[^"\\]|\\.)*"(\s*:)?|[{}[\]]/gu,
+  )) {
+    if (token === "{") containers.push(new Set());
+    else if (token === "[") containers.push(undefined);
+    else if (token === "}" || token === "]") containers.pop();
+    else if (colon) {
+      const key: string = JSON.parse(token.slice(0, -1));
+      const keys = containers.at(-1);
+      if (keys?.has(key)) throw Error("Duplicate JSON key");
+      keys?.add(key);
+    }
+  }
+  return value;
+}
+
 /** An optional account echo must agree with the pinned URL. */
 function foreignAccount(value: unknown, accountId: string) {
   return (
@@ -60,7 +145,7 @@ function foreignAccount(value: unknown, accountId: string) {
 }
 
 /** Decode a complete database identity from the response scoped by its request. */
-function database(
+function decodeDatabaseIdentity(
   value: unknown,
   accountId: string,
 ): D1DatabaseIdentity | undefined {
@@ -75,14 +160,20 @@ function database(
   return { accountId, name: value.name, uuid: value.uuid };
 }
 
-/** Decode complete unfiltered coverage within one Free-plan page. */
-function inventory(
-  { result, result_info: page }: Record<string, unknown>,
+/** Decode a terminal page of the documented page-numbered inventory. */
+function decodeInventory(
+  body: Record<string, unknown>,
   accountId: string,
 ): D1Inventory {
+  const { result, result_info: page } = body;
   if (
     !Array.isArray(result) ||
     !record(page) ||
+    Object.keys(body).some((key) => !inventoryEnvelopeFields.has(key)) ||
+    Object.keys(page).some((key) => !pageInfoFields.has(key)) ||
+    ("total_pages" in page &&
+      page.total_pages !== 1 &&
+      !(page.total_pages === 0 && result.length === 0)) ||
     page.page !== 1 ||
     page.per_page !== freeDatabaseLimit ||
     page.count !== result.length ||
@@ -97,7 +188,7 @@ function inventory(
   for (const row of result) {
     if (foreignAccount(row, accountId))
       return { kind: "unknown", reason: "scope-mismatch" };
-    const identity = database(row, accountId);
+    const identity = decodeDatabaseIdentity(row, accountId);
     if (!identity) return { kind: "unknown", reason: "malformed-response" };
     if (uuids.has(identity.uuid) || names.has(identity.name))
       return { kind: "unknown", reason: "incomplete-inventory" };
@@ -109,8 +200,8 @@ function inventory(
 }
 
 /** Classify only recognized Cloudflare failures with a coherent HTTP status and error envelope. */
-function failure(
-  method: string,
+function decodeFailure(
+  method: D1Method,
   status: number,
   body: Record<string, unknown>,
 ): Reply {
@@ -128,18 +219,21 @@ function failure(
     typeof error.message !== "string"
   )
     return { kind: "unknown", reason: "malformed-response" };
-  if (error.code === 7403 || error.code === 10000)
+  if (status === 400 && (error.code === 7403 || error.code === 10000))
     return { kind: "unknown", reason: "access" };
-  if (status === 404) {
-    if (error.code === 7404 && method === "GET") return { kind: "absent" };
-    if (error.code === 7404 && method === "DELETE")
-      return { kind: "rejected", reason: "provider" };
-    return { kind: "unknown", reason: "provider-response" };
+  if (status === 404 && error.code === 7404) {
+    if (method === "GET") return { kind: "absent" };
+    if (method === "DELETE") return { kind: "rejected", reason: "provider" };
   }
-  if (method === "POST" && error.code === 7406)
-    return { kind: "rejected", reason: "quota" };
-  if (method !== "GET" && (error.code === 7400 || error.code === 7502))
-    return { kind: "rejected", reason: "provider" };
+  if (method === "POST") {
+    if (status === 400 && error.code === 7406)
+      return { kind: "rejected", reason: "quota" };
+    if (
+      (status === 400 && error.code === 7400) ||
+      (status === 409 && error.code === 7502)
+    )
+      return { kind: "rejected", reason: "provider" };
+  }
   return { kind: "unknown", reason: "provider-response" };
 }
 
@@ -148,20 +242,20 @@ function operationDeadline(signal: AbortSignal) {
   return AbortSignal.any([signal, AbortSignal.timeout(5000)]);
 }
 
-/** Make a scoped D1 adapter with an explicitly supplied HTTP transport. */
+/** Pin all traffic to the configured account and use a single direct request per dispatch. */
 export function d1Management(connection: D1Connection): D1Management {
-  const { accountId, name, token, send } = connection;
+  const { accountId, name, token, send = sendOnce } = connection;
   const validScope = accountPattern.test(accountId) && validName(name);
   const collection = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database`;
 
   /** Send once, release rejected response bodies, and retain only fixed diagnostic labels. */
   async function request(
     url: string,
-    method: "GET" | "POST" | "DELETE",
+    method: D1Method,
     signal: AbortSignal,
   ): Promise<Reply> {
     let dispatched = false;
-    let response: Response;
+    let response: D1Response;
     try {
       response = await fetchUntilAborted(signal, () => {
         dispatched = true;
@@ -175,8 +269,6 @@ export function d1Management(connection: D1Connection): D1Management {
                 }
               : { Authorization: `Bearer ${token}` },
           ...(method === "POST" && { body: JSON.stringify({ name }) }),
-          cache: "no-store",
-          redirect: "error",
           signal,
         });
       });
@@ -208,7 +300,7 @@ export function d1Management(connection: D1Connection): D1Management {
     }
     let body: unknown;
     try {
-      body = await boundedJson(response.body, signal, 65536);
+      body = await boundedJson(response.body, signal, 65536, parseUniqueJson);
     } catch {
       return {
         kind: "unknown",
@@ -221,7 +313,7 @@ export function d1Management(connection: D1Connection): D1Management {
       foreignAccount(body.result, accountId)
     )
       return { kind: "unknown", reason: "scope-mismatch" };
-    if (!successful) return failure(method, status, body);
+    if (!successful) return decodeFailure(method, status, body);
     if (
       body.success !== true ||
       !Array.isArray(body.errors) ||
@@ -232,7 +324,7 @@ export function d1Management(connection: D1Connection): D1Management {
     return { kind: "ok", body };
   }
 
-  /** Read the bounded account collection under the calling operation's deadline. */
+  /** Read only the first page and require it to cover the full account inventory. */
   async function list(signal: AbortSignal): Promise<D1Inventory> {
     if (!validScope) return { kind: "blocked", reason: "invalid-scope" };
     const reply = await request(
@@ -240,7 +332,7 @@ export function d1Management(connection: D1Connection): D1Management {
       "GET",
       signal,
     );
-    if (reply.kind === "ok") return inventory(reply.body, accountId);
+    if (reply.kind === "ok") return decodeInventory(reply.body, accountId);
     if (reply.kind === "absent" || reply.kind === "rejected")
       return { kind: "unknown", reason: "provider-response" };
     return reply;
@@ -269,7 +361,7 @@ export function d1Management(connection: D1Connection): D1Management {
     if (reply.kind === "rejected")
       return { kind: "unknown", reason: "provider-response" };
     if (reply.kind !== "ok") return reply;
-    const identity = database(reply.body.result, accountId);
+    const identity = decodeDatabaseIdentity(reply.body.result, accountId);
     if (!identity) return { kind: "unknown", reason: "malformed-response" };
     if (identity.uuid !== uuid || identity.name !== name)
       return { kind: "unknown", reason: "scope-mismatch" };
@@ -300,7 +392,7 @@ export function d1Management(connection: D1Connection): D1Management {
         return { kind: "uncertain", reason: reply.reason };
       if (reply.kind === "absent")
         return { kind: "uncertain", reason: "provider-response" };
-      const identity = database(reply.body.result, accountId);
+      const identity = decodeDatabaseIdentity(reply.body.result, accountId);
       if (!identity) return { kind: "uncertain", reason: "malformed-response" };
       if (
         identity.name !== name ||

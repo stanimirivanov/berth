@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { Agent } from "node:https";
+import { Duplex } from "node:stream";
 import { test } from "node:test";
 
 import type { D1Management } from "../src/application/d1/contract.ts";
@@ -15,6 +17,7 @@ function success(result: unknown, metadata = {}) {
   return Response.json({ success: true, errors: [], result, ...metadata });
 }
 
+/** Build a page-one fixture with an optional different account total. */
 function listing(databases: unknown[], total = databases.length) {
   return success(databases, {
     result_info: {
@@ -26,10 +29,9 @@ function listing(databases: unknown[], total = databases.length) {
   });
 }
 
+/** Return queued replies and capture every attempted dispatch in order. */
 function intercept(
-  responses: Array<
-    Response | Error | ((init: RequestInit) => Promise<Response>)
-  >,
+  responses: Array<Response | Error | (() => Promise<Response>)>,
   scope = { accountId, name },
 ) {
   const requests: { url: string; method: string; body: unknown }[] = [];
@@ -39,13 +41,13 @@ function intercept(
     send: async (url, init) => {
       requests.push({
         url,
-        method: init.method ?? "GET",
+        method: init.method,
         body: init.body,
       });
       const response = responses.shift();
       if (!response) throw Error("Unexpected fixture dispatch");
       if (response instanceof Error) throw response;
-      return typeof response === "function" ? response(init) : response;
+      return typeof response === "function" ? response() : response;
     },
   });
   return { port, requests };
@@ -117,6 +119,39 @@ test("D1 requires verified Free allowance and a complete count with room for one
   assert.deepEqual(requests, []);
 });
 
+test("D1 requires a terminal page even when its counts agree", async () => {
+  const page = { page: 1, per_page: 10, count: 0, total_count: 0 };
+  for (const metadata of [
+    { result_info: { ...page, total_pages: 2 } },
+    { result_info: { ...page, cursors: { after: "more" } } },
+    { result_info: { ...page, next_cursor: "more" } },
+    { result_info: { ...page, next_page: 2 } },
+    { result_info: page, cursor: "more" },
+  ]) {
+    const { port, requests } = intercept([success([], metadata)]);
+    assert.deepEqual(
+      await port.create(allowance, new AbortController().signal),
+      { kind: "unknown", reason: "incomplete-inventory" },
+    );
+    assert.deepEqual(requests, [readInventory]);
+  }
+
+  const { port, requests } = intercept([
+    success([{ ...owned, jurisdiction: "eu" }], {
+      result_info: { ...page, count: 1, total_count: 1, total_pages: 1 },
+      account_id: accountId,
+      messages: [{ code: 0, message: "fixture" }],
+    }),
+  ]);
+  assert.deepEqual(await port.inventory(new AbortController().signal), {
+    kind: "complete",
+    accountId,
+    databases: [{ accountId, ...owned }],
+  });
+  assert.deepEqual(requests, [readInventory]);
+});
+
+/** Pair an HTTP status with a synthetic single-error Cloudflare envelope. */
 function refusal(status: number, code: number) {
   return Response.json(
     { success: false, errors: [{ code, message: "d1-fixture-credential" }] },
@@ -156,9 +191,77 @@ test("D1 preserves ambiguity after one CREATE and never adopts by name", async (
   }
 });
 
+test("D1 cannot establish ownership from a redirected or substituted response", async () => {
+  const signal = new AbortController().signal;
+  for (const [reply, reason] of [
+    [Response.redirect(ownedUrl, 307), "provider-response"],
+    [
+      Object.defineProperty(success(owned), "redirected", { value: true }),
+      "scope-mismatch",
+    ],
+    [
+      Object.defineProperty(success(owned), "url", { value: ownedUrl }),
+      "scope-mismatch",
+    ],
+  ] as const) {
+    const { port, requests } = intercept([listing([]), reply]);
+    assert.deepEqual(await port.create(allowance, signal), {
+      kind: "uncertain",
+      reason,
+    });
+    assert.deepEqual(requests, [readInventory, writeCreate]);
+  }
+});
+
+test("D1 rejects duplicate JSON keys in inventory, receipts, and refusals", async () => {
+  const signal = new AbortController().signal;
+  const inventory = new Response(
+    '{"success":false,"success":true,"errors":[],"result":[],"result_info":{"page":1,"per_page":10,"count":0,"total_count":0}}',
+  );
+  const duplicateInventory = intercept([inventory]);
+  assert.deepEqual(await duplicateInventory.port.create(allowance, signal), {
+    kind: "unknown",
+    reason: "malformed-response",
+  });
+  assert.deepEqual(duplicateInventory.requests, [readInventory]);
+
+  const valid = JSON.stringify(owned);
+  for (const reply of [
+    new Response(
+      String.raw`{"success":true,"errors":[],"result":{"uuid":"foreign","\u0075uid":"${ownedUuid}","name":"${name}"}}`,
+    ),
+    new Response(
+      `{"success":true,"errors":[],"result":null,"result":${valid}}`,
+    ),
+    new Response(
+      '{"success":false,"errors":[{"code":7500,"code":7406,"message":"fixture"}]}',
+      { status: 400 },
+    ),
+  ]) {
+    const { port, requests } = intercept([listing([]), reply]);
+    assert.deepEqual(await port.create(allowance, signal), {
+      kind: "uncertain",
+      reason: "malformed-response",
+    });
+    assert.deepEqual(requests, [readInventory, writeCreate]);
+  }
+
+  const { port } = intercept([
+    listing([]),
+    success(owned, {
+      messages: [{ name: name, message: '"uuid": {}, []' }, { name: name }],
+    }),
+  ]);
+  assert.deepEqual(await port.create(allowance, signal), {
+    kind: "created",
+    receipt,
+  });
+});
+
 test("D1 records explicit quota and duplicate-name refusals without another request", async () => {
   for (const [reply, reason] of [
     [refusal(400, 7406), "quota"],
+    [refusal(400, 7400), "provider"],
     [refusal(409, 7502), "provider"],
   ] as const) {
     const { port, requests } = intercept([listing([]), reply]);
@@ -312,6 +415,32 @@ test("D1 inventory and UUID reads distinguish foreign scope, unknown access, and
   ]);
 });
 
+test("D1 requires the method, HTTP status, and provider refusal code to agree", async () => {
+  const signal = new AbortController().signal;
+  for (const reply of [
+    refusal(409, 7406),
+    refusal(422, 7406),
+    refusal(400, 7502),
+    refusal(409, 7400),
+  ]) {
+    const { port, requests } = intercept([listing([]), reply]);
+    assert.deepEqual(await port.create(allowance, signal), {
+      kind: "uncertain",
+      reason: "provider-response",
+    });
+    assert.deepEqual(requests, [readInventory, writeCreate]);
+  }
+
+  for (const reply of [refusal(409, 7502), refusal(400, 7400)]) {
+    const { port, requests } = intercept([success(owned), reply]);
+    assert.deepEqual(await port.remove(receipt, proof, signal), {
+      kind: "uncertain",
+      reason: "provider-response",
+    });
+    assert.deepEqual(requests, [readOwned, writeDelete]);
+  }
+});
+
 test("D1 leaves one DELETE unresolved after a lost or malformed acknowledgment", async () => {
   for (const [reply, reason] of [
     [Error("d1-fixture-credential"), "transport"],
@@ -332,6 +461,69 @@ test("D1 leaves one DELETE unresolved after a lost or malformed acknowledgment",
     );
     assert.deepEqual(requests, [readOwned, writeDelete]);
   }
+});
+
+test("D1 dispatches POST and DELETE once at the socket after HTTP 421", async ({
+  mock,
+}) => {
+  const pages = [await listing([]).text(), "", await success(owned).text(), ""];
+  const socketWrites: string[][] = [];
+  const unexpectedFetch = mock.method(globalThis, "fetch", async () => {
+    throw Error("Unexpected fixture transport");
+  });
+  const sockets = mock.method(Agent.prototype, "createConnection", () => {
+    const reply = pages.shift();
+    if (reply === undefined) throw Error("Unexpected fixture connection");
+    const status = reply ? "200 OK" : "421 Misdirected Request";
+    const writes: string[] = [];
+    socketWrites.push(writes);
+    let replied = false;
+
+    return new Duplex({
+      read() {},
+      write(chunk, _encoding, callback) {
+        writes.push(chunk.toString());
+        if (!replied && writes.join("").includes("\r\n\r\n")) {
+          replied = true;
+          this.push(
+            `HTTP/1.1 ${status}\r\nContent-Length: ${Buffer.byteLength(reply)}\r\nConnection: close\r\n\r\n${reply}`,
+          );
+          this.push(null);
+        }
+        callback();
+      },
+    });
+  });
+  const port = d1Management({
+    accountId,
+    name,
+    token: "d1-fixture-credential",
+  });
+  const signal = new AbortController().signal;
+  const uncertain = { kind: "uncertain", reason: "provider-response" };
+  assert.deepEqual(await port.create(allowance, signal), uncertain);
+  assert.deepEqual(await port.remove(receipt, proof, signal), uncertain);
+  assert.equal(unexpectedFetch.mock.callCount(), 0);
+  assert.equal(sockets.mock.callCount(), 4);
+  const requests = socketWrites.map((writes) => writes.join(""));
+  assert.deepEqual(
+    requests.map((request) => request.split("\r\n", 1)[0]),
+    [
+      `GET ${new URL(inventoryUrl).pathname}?page=1&per_page=10 HTTP/1.1`,
+      `POST ${new URL(collection).pathname} HTTP/1.1`,
+      `GET ${new URL(ownedUrl).pathname} HTTP/1.1`,
+      `DELETE ${new URL(ownedUrl).pathname} HTTP/1.1`,
+    ],
+  );
+  assert.ok(
+    requests.every((request) =>
+      request.includes("Host: api.cloudflare.com\r\n"),
+    ),
+  );
+  assert.deepEqual(
+    requests.map((request) => request.split("\r\n\r\n")[1]),
+    ["", JSON.stringify({ name }), "", ""],
+  );
 });
 
 test("D1 caps response bodies and rejects a failed admission read before CREATE", async () => {
