@@ -13,6 +13,11 @@ import type {
   D1Unknown,
 } from "../../application/d1/contract.ts";
 import {
+  isD1AccountId,
+  isD1Name,
+  isD1Uuid,
+} from "../../application/d1/validation.ts";
+import {
   boundedJson,
   discardBody,
   fetchUntilAborted,
@@ -79,9 +84,6 @@ type Reply =
   | D1Rejected
   | D1Unknown;
 
-/** Cloudflare path segments use canonical account tags and database UUIDs. */
-const accountPattern = /^[0-9a-f]{32}$/;
-const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const freeDatabaseLimit = 10;
 
 const inventoryEnvelopeFields = new Set([
@@ -103,19 +105,6 @@ const pageInfoFields = new Set([
 /** Identify a JSON object without accepting an array as an envelope or row. */
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Names are compared as received. Exclude empty, oversized and control data. */
-function validName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= 128 &&
-    value.trim() === value &&
-    value.length > 0 &&
-    Array.from(value).every(
-      (character) => character >= " " && character !== "\x7f",
-    )
-  );
 }
 
 /** Decode a bounded reply and refuse any member a normal JSON parse would silently overwrite. */
@@ -151,12 +140,7 @@ function decodeDatabaseIdentity(
   value: unknown,
   accountId: string,
 ): D1DatabaseIdentity | undefined {
-  if (
-    !record(value) ||
-    !validName(value.name) ||
-    typeof value.uuid !== "string" ||
-    !uuidPattern.test(value.uuid)
-  )
+  if (!record(value) || !isD1Name(value.name) || !isD1Uuid(value.uuid))
     return undefined;
 
   return { accountId, name: value.name, uuid: value.uuid };
@@ -263,7 +247,7 @@ async function reserveBeforeDeadline(
 /** Pin all traffic to the configured account and use a single direct request per dispatch. */
 export function d1Management(connection: D1Connection): D1Management {
   const { accountId, name, token, send = sendOnce } = connection;
-  const validScope = accountPattern.test(accountId) && validName(name);
+  const validScope = isD1AccountId(accountId) && isD1Name(name);
   const collection = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database`;
 
   /** Send once, release rejected response bodies, and retain only fixed diagnostic labels. */
@@ -376,8 +360,7 @@ export function d1Management(connection: D1Connection): D1Management {
         receipt?.source !== "synthetic-correlated-create") ||
       receipt.accountId !== accountId ||
       receipt.name !== name ||
-      typeof receipt.uuid !== "string" ||
-      !uuidPattern.test(receipt.uuid)
+      !isD1Uuid(receipt.uuid)
     )
       return undefined;
     return receipt.uuid;

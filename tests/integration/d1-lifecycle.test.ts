@@ -34,7 +34,11 @@ const config = {
   ssl: false,
   connectionTimeoutMillis: 1500,
 };
-const administrator = new pg.Pool({ ...config, user: "postgres" });
+const administrator = new pg.Pool({
+  ...config,
+  user: "postgres",
+  query_timeout: 1500,
+});
 const executor = new pg.Pool({ ...config, user: "berth_d1_executor" });
 const ledger = postgresD1Ledger(executor);
 const owner = new pg.Pool({ ...config, user: "berth_d1_owner_evidence" });
@@ -82,7 +86,11 @@ function listing(databases: unknown[], total = databases.length) {
 
 /** Capture exact provider dispatches independently of the application and ledger. */
 function intercept(
-  send: (url: string, method: string) => Response | Promise<Response>,
+  send: (
+    url: string,
+    method: string,
+    signal: AbortSignal,
+  ) => Response | Promise<Response>,
   token = "d1-executor-fixture",
 ) {
   const requests: string[] = [];
@@ -93,7 +101,7 @@ function intercept(
     send: async (url, init) => {
       assert.equal(init.headers.Authorization, `Bearer ${token}`);
       requests.push(`${init.method} ${url}`);
-      return send(url, init.method);
+      return send(url, init.method, init.signal);
     },
   });
   return { provider, requests };
@@ -111,6 +119,24 @@ function provision() {
     requestLimit: 3,
   };
 }
+
+test("D1 rejects a provisioning allowance scoped to a different name", async () => {
+  const approval = provision();
+  const { provider, requests } = intercept(() =>
+    assert.fail("Unexpected provider request"),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(
+    await app.approveProvisioning({
+      ...approval,
+      allowance: { ...approval.allowance, expectedName: "another-database" },
+    }),
+    false,
+  );
+  await app.deliver(approval.id);
+  assert.equal(await app.history(approval.id), null);
+  assert.deepEqual(requests, []);
+});
 
 test("D1 reserves and sends only one CREATE across overlap and restart", async () => {
   const approval = provision();
@@ -163,6 +189,45 @@ test("D1 reserves and sends only one CREATE across overlap and restart", async (
       target,
     },
   ]);
+});
+
+test("D1 SQL preserves a recorded epoch, request count, and terminal outcome", async () => {
+  const approval = provision();
+  const { provider } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  await app.deliver(approval.id);
+  const settled = await app.history(approval.id);
+  assert.equal(settled?.outcome, "succeeded");
+  assert.ok(settled.dispatchId);
+  assert.equal(settled.requests.length, 2);
+  for (const [label, change] of [
+    ["clear the execution epoch", "dispatch_id = NULL"],
+    ["replace the execution epoch", "dispatch_id = gen_random_uuid()"],
+    [
+      "decrement the charged request count",
+      "request_count = request_count - 1",
+    ],
+    ["reopen a terminal outcome", "outcome = 'active'"],
+  ] as const) {
+    const client = await executor.connect();
+    try {
+      await client.query("BEGIN");
+      await assert.rejects(
+        client.query(`UPDATE berth_d1.operation SET ${change} WHERE id = $1`, [
+          approval.id,
+        ]),
+        { code: "23514" },
+        label,
+      );
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  }
+  assert.deepEqual(await app.history(approval.id), settled);
 });
 
 /** Teardown needs its own authorization and a dated fixture proof for the owned UUID. */
@@ -242,14 +307,111 @@ test("D1 authorizes and verifies teardown separately after provisioning spends i
   assert.deepEqual(await app.inventory(), []);
 });
 
+test("D1 resumes the single final listing after a durable DELETE acknowledgment", async () => {
+  const create = provision();
+  const acknowledged = Promise.withResolvers<void>();
+  const continueOriginal = Promise.withResolvers<void>();
+  const listingStarted = Promise.withResolvers<void>();
+  const listingReply = Promise.withResolvers<Response>();
+  let removed = false;
+  const { provider, requests } = intercept((url, method) => {
+    if (method === "POST") return success({ name, uuid });
+    if (method === "DELETE") {
+      removed = true;
+      return success(null);
+    }
+    if (url.endsWith(uuid)) return success({ name, uuid });
+    if (!removed) return listing([]);
+    listingStarted.resolve();
+    return listingReply.promise;
+  });
+  const original = d1Lifecycle(
+    {
+      ...ledger,
+      async acknowledgeDelete(claim) {
+        const saved = await ledger.acknowledgeDelete(claim);
+        if (saved) {
+          acknowledged.resolve();
+          await continueOriginal.promise;
+        }
+        return saved;
+      },
+    },
+    provider,
+  );
+  assert.equal(await original.approveProvisioning(create), true);
+  await original.deliver(create.id);
+  const remove = teardown(create.id);
+  assert.equal(await original.approveTeardown(remove), true);
+  const interrupted = original.deliver(remove.id);
+  const restarted = d1Lifecycle(postgresD1Ledger(executor), provider);
+  let resumed: Promise<void> | undefined;
+  try {
+    await Promise.race([
+      acknowledged.promise,
+      interrupted.then(() =>
+        assert.fail("DELETE acknowledgment was never saved"),
+      ),
+    ]);
+    const acknowledgedHistory = await restarted.history(remove.id);
+    assert.ok(acknowledgedHistory?.hostedDeletionAcknowledgedAt);
+    assert.deepEqual(
+      acknowledgedHistory.requests.map(({ kind }) => kind),
+      ["get", "delete"],
+    );
+    resumed = restarted.deliver(remove.id);
+    await Promise.race([
+      listingStarted.promise,
+      resumed.then(() =>
+        assert.fail("Restart did not dispatch the final listing"),
+      ),
+    ]);
+    continueOriginal.resolve();
+    await Promise.all([interrupted, restarted.deliver(remove.id)]);
+    assert.equal((await restarted.history(remove.id))?.settledAt, null);
+    assert.equal((await restarted.inventory())[0]?.presence, "uncertain");
+    listingReply.resolve(listing([]));
+    await resumed;
+    const verified = await restarted.history(remove.id);
+    assert.equal(verified?.dispatchId, acknowledgedHistory.dispatchId);
+    assert.equal(
+      verified?.hostedDeletionAcknowledgedAt,
+      acknowledgedHistory.hostedDeletionAcknowledgedAt,
+    );
+    assert.equal(verified?.outcome, "succeeded");
+    assert.deepEqual(
+      verified.requests.map(({ kind }) => kind),
+      ["get", "delete", "inventory"],
+    );
+    assert.deepEqual(requests, [
+      `GET ${collection}?page=1&per_page=10`,
+      `POST ${collection}`,
+      `GET ${collection}/${uuid}`,
+      `DELETE ${collection}/${uuid}`,
+      `GET ${collection}?page=1&per_page=10`,
+    ]);
+    assert.deepEqual(await restarted.inventory(), []);
+  } finally {
+    continueOriginal.resolve();
+    listingReply.resolve(listing([]));
+    await Promise.all([interrupted, resumed]);
+  }
+});
+
 test("D1 keeps a lost CREATE unresolved until independent fixture evidence identifies its exact dispatch and UUID", async () => {
-  const approval = provision();
+  const approval = {
+    ...provision(),
+    closesAt: new Date(Date.now() + 750).toISOString(),
+  };
   let support: unknown;
   let accepted = false;
-  const { provider, requests } = intercept((url, method) => {
+  let mutationSignal: AbortSignal | undefined;
+  const { provider, requests } = intercept(async (url, method, signal) => {
     if (method === "POST") {
       accepted = true;
-      throw Error("Lost response after provider acceptance");
+      mutationSignal = signal;
+      await delay(5000, undefined, { signal });
+      return success({ name, uuid });
     }
     if (url.endsWith(uuid) && accepted) return success({ name, uuid });
     return listing(accepted ? [{ name, uuid }] : []);
@@ -258,6 +420,9 @@ test("D1 keeps a lost CREATE unresolved until independent fixture evidence ident
   const app = d1Lifecycle(ledger, provider, correlation);
   assert.equal(await app.approveProvisioning(approval), true);
   await app.deliver(approval.id);
+  assert.equal(accepted, true);
+  assert.equal(mutationSignal?.aborted, true);
+  assert.equal(mutationSignal?.reason.name, "TimeoutError");
   const unresolved = await app.history(approval.id);
   assert.ok(unresolved?.dispatchId);
   assert.equal(unresolved.outcome, "needs-reconciliation");
@@ -457,6 +622,35 @@ test("D1 admits dated independent cleanup through an evidence-only role and pres
       { ...evidence, listing: { ...evidence.listing, databases: [target] } },
     ])
       assert.equal(await intake.recordRemoval(bad), "rejected");
+    const listed = evidence.listing.databases[0];
+    assert.ok(listed);
+    for (const invalid of [
+      { ...listed, extra: true },
+      { ...listed, uuid: false },
+      { ...listed, name: 42 },
+      { ...listed, name: null },
+      { ...listed, name: " leading-space" },
+      { ...listed, name: "trailing-space\u00a0" },
+      { ...listed, name: "control\tcharacter" },
+      { ...listed, name: "𐐀".repeat(65) },
+      42,
+    ]) {
+      assert.equal(
+        await intake.recordRemoval({
+          ...evidence,
+          listing: { ...evidence.listing, databases: [invalid] },
+        }),
+        "rejected",
+      );
+    }
+    // Send an exact numeric account ID without JSON number rounding in JavaScript.
+    const numericAccount = await owner.query<{ result: string }>(
+      `SELECT berth_d1.record_owner_removal(
+         jsonb_set($1::jsonb, '{listing,databases,0,accountId}', to_jsonb($2::numeric))
+       ) AS result`,
+      [JSON.stringify(evidence), accountId],
+    );
+    assert.equal(numericAccount.rows[0]?.result, "rejected");
     assert.equal((await app.inventory()).length, 1);
     assert.equal(await intake.recordRemoval(evidence), "recorded");
     assert.equal(await intake.recordRemoval(evidence), "already-recorded");
@@ -514,14 +708,27 @@ test("D1 admits dated independent cleanup through an evidence-only role and pres
 });
 
 test("D1 retains uncertainty when a CREATE never reaches the provider and the account stays empty", async () => {
-  const approval = provision();
-  const { provider, requests } = intercept((_url, method) => {
-    if (method === "POST") throw Error("Transport lost before acceptance");
-    return listing([]);
+  const approval = {
+    ...provision(),
+    closesAt: new Date(Date.now() + 750).toISOString(),
+  };
+  let accepted = false;
+  let mutationSignal: AbortSignal | undefined;
+  const { provider, requests } = intercept(async (_url, method, signal) => {
+    if (method === "POST") {
+      mutationSignal = signal;
+      await delay(5000, undefined, { signal });
+      accepted = true;
+      return success({ name, uuid });
+    }
+    return listing(accepted ? [{ name, uuid }] : []);
   });
   const app = d1Lifecycle(ledger, provider, { read: async () => undefined });
   assert.equal(await app.approveProvisioning(approval), true);
   await app.deliver(approval.id);
+  assert.equal(accepted, false);
+  assert.equal(mutationSignal?.aborted, true);
+  assert.equal(mutationSignal?.reason.name, "TimeoutError");
   const restarted = d1Lifecycle(postgresD1Ledger(executor), provider, {
     read: async () => listing([]),
   });
@@ -539,12 +746,16 @@ test("D1 retains uncertainty when a CREATE never reaches the provider and the ac
 });
 
 test("D1 rejects a CREATE settlement that waits on the ledger past approval expiry", async () => {
+  const holder = await administrator.connect();
+  const {
+    rows: [holdingSession],
+  } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+  assert.ok(holdingSession);
   const approval = {
     ...provision(),
-    closesAt: new Date(Date.now() + 750).toISOString(),
+    closesAt: new Date(Date.now() + 1500).toISOString(),
   };
   const callback = Promise.withResolvers<void>();
-  const holder = await administrator.connect();
   const { provider, requests } = intercept(async (_url, method) => {
     if (method === "GET") return listing([]);
     await holder.query("BEGIN");
@@ -563,7 +774,26 @@ test("D1 rejects a CREATE settlement that waits on the ledger past approval expi
       callback.promise,
       delivery.then(() => assert.fail("CREATE did not deliver a response")),
     ]);
-    await delay(Math.max(0, Date.parse(approval.closesAt) - Date.now()) + 20);
+    const expiresAt = Date.parse(approval.closesAt);
+    let observedWait = false;
+    while (!observedWait && Date.now() < expiresAt) {
+      const { rowCount } = await administrator.query(
+        `SELECT pid FROM pg_stat_activity
+         WHERE usename = 'berth_d1_executor' AND state = 'active'
+           AND wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))
+           AND query LIKE '%SET outcome = $3, reason = $4%'
+           AND clock_timestamp() < $2::timestamptz`,
+        [holdingSession.pid, approval.closesAt],
+      );
+      observedWait = rowCount === 1;
+      if (!observedWait) await delay(10);
+    }
+    assert.equal(
+      observedWait,
+      true,
+      "Settlement must be blocked before expiry",
+    );
+    await delay(Math.max(0, expiresAt - Date.now()) + 20);
   } finally {
     await holder.query("ROLLBACK");
     holder.release();
@@ -616,6 +846,133 @@ test("D1 accepts independent cleanup after the hosted teardown window expires", 
     needsAttention: false,
   });
   assert.deepEqual(await app.inventory(), []);
+});
+
+test("D1 verifies expired acknowledged teardown through one independent owner listing", async () => {
+  const create = provision();
+  const saved = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { provider, requests } = intercept((url, method) => {
+    if (method === "POST") return success({ name, uuid });
+    if (method === "DELETE") return success(null);
+    if (url.endsWith(uuid)) return success({ name, uuid });
+    return listing([]);
+  });
+  const app = d1Lifecycle(
+    {
+      ...ledger,
+      async acknowledgeDelete(claim) {
+        const recorded = await ledger.acknowledgeDelete(claim);
+        if (recorded) {
+          saved.resolve();
+          await resume.promise;
+        }
+        return recorded;
+      },
+    },
+    provider,
+  );
+  assert.equal(await app.approveProvisioning(create), true);
+  await app.deliver(create.id);
+  const remove = {
+    ...teardown(create.id),
+    closesAt: new Date(Date.now() + 600).toISOString(),
+  };
+  assert.equal(await app.approveTeardown(remove), true);
+  const pending = app.deliver(remove.id);
+  try {
+    await Promise.race([
+      saved.promise,
+      pending.then(() => assert.fail("DELETE acknowledgment was never saved")),
+    ]);
+    await delay(Math.max(0, Date.parse(remove.closesAt) - Date.now()) + 20);
+  } finally {
+    resume.resolve();
+    await pending;
+  }
+  const restarted = d1Lifecycle(postgresD1Ledger(executor), provider);
+  await restarted.deliver(remove.id);
+  const before = await restarted.history(remove.id);
+  assert.ok(before?.dispatchId);
+  assert.ok(before.hostedDeletionAcknowledgedAt);
+  assert.equal(before.outcome, "needs-reconciliation");
+  assert.equal(before.settledAt, null);
+  assert.deepEqual(
+    before.requests.map(({ kind }) => kind),
+    ["get", "delete"],
+  );
+  assert.equal((await restarted.inventory())[0]?.presence, "uncertain");
+  assert.deepEqual(requests, [
+    `GET ${collection}?page=1&per_page=10`,
+    `POST ${collection}`,
+    `GET ${collection}/${uuid}`,
+    `DELETE ${collection}/${uuid}`,
+  ]);
+
+  const independent = intercept(
+    () => listing([]),
+    "d1-independent-owner-fixture",
+  );
+  const { id, opensAt, closesAt } = provision();
+  const reading = await independent.provider.inventory(
+    AbortSignal.timeout(1000),
+  );
+  assert.equal(reading.kind, "complete");
+  const evidence = {
+    source: "synthetic-owner-cleanup",
+    instanceId: create.id,
+    teardownId: remove.id,
+    ownerApproval: { id, opensAt, closesAt, requestLimit: 1 },
+    acknowledgment: {
+      kind: "retained-hosted-ack",
+      dispatchId: before.dispatchId,
+      observedAt: before.hostedDeletionAcknowledgedAt,
+      target,
+    },
+    listing: {
+      ...reading,
+      scope: "unfiltered-account",
+      authenticated: true,
+      observedAt: new Date().toISOString(),
+    },
+  } satisfies D1OwnerRemovalEvidence;
+  assert.deepEqual(independent.requests, [
+    `GET ${collection}?page=1&per_page=10`,
+  ]);
+  const intake = postgresD1OwnerEvidence(owner);
+  for (const acknowledgment of [
+    { ...evidence.acknowledgment, dispatchId: randomUUID() },
+    { ...evidence.acknowledgment, observedAt: remove.opensAt },
+    { ...evidence.acknowledgment, target: { ...target, uuid: randomUUID() } },
+  ]) {
+    assert.equal(
+      await intake.recordRemoval({ ...evidence, acknowledgment }),
+      "rejected",
+    );
+  }
+  assert.equal(
+    await intake.recordRemoval({
+      ...evidence,
+      listing: { ...evidence.listing, observedAt: remove.closesAt },
+    }),
+    "rejected",
+  );
+  assert.deepEqual(await restarted.history(remove.id), before);
+  assert.equal(await intake.recordRemoval(evidence), "recorded");
+  assert.equal(await intake.recordRemoval(evidence), "already-recorded");
+  assert.equal(
+    await intake.recordRemoval({
+      ...evidence,
+      ownerApproval: { ...evidence.ownerApproval, id: randomUUID() },
+    }),
+    "rejected",
+  );
+  assert.deepEqual(await restarted.history(remove.id), {
+    ...before,
+    ownerRemoval: evidence,
+    needsAttention: false,
+  });
+  assert.deepEqual(await restarted.inventory(), []);
 });
 
 test("D1 keeps Inventory after an acknowledged DELETE if a later listing is incomplete", async () => {

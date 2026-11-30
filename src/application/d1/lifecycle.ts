@@ -6,21 +6,7 @@ import type {
   D1OwnedReceipt,
   D1RequestKind,
 } from "./contract.ts";
-
-/** Validate canonical IDs before invoking any provider or persistence port. */
-export function d1FixtureUuid(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
-  );
-}
-
-/** Fixture observations and approval dates use canonical UTC milliseconds. */
-export function d1FixtureTimestamp(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const time = Date.parse(value);
-  return Number.isFinite(time) && new Date(time).toISOString() === value;
-}
+import { isD1FixtureTimestamp, isD1Uuid } from "./validation.ts";
 
 /** One owner decision for the fixture, with a fixed execution window and request budget. */
 interface Approval {
@@ -60,7 +46,8 @@ export interface D1Claim {
   readonly remainingMilliseconds: number;
   readonly action:
     | { kind: "create"; allowance: D1Allowance }
-    | { kind: "delete"; ownership: D1OwnedReceipt; proof: D1FixtureEmptiness };
+    | { kind: "delete"; ownership: D1OwnedReceipt; proof: D1FixtureEmptiness }
+    | { kind: "verify-delete"; ownership: D1OwnedReceipt };
 }
 
 /** Each entry represents one charged possible send, including a lost response. */
@@ -89,18 +76,11 @@ interface D1FixtureCreateCorrelation {
   }): Promise<unknown>;
 }
 
-/** The independent fixture owner has an acknowledgment and a later authenticated complete account listing. */
-export interface D1OwnerRemovalEvidence {
+/** A later authenticated account listing paired with an exact deletion acknowledgment. */
+export type D1OwnerRemovalEvidence = {
   readonly source: "synthetic-owner-cleanup";
   readonly teardownId: string;
   readonly instanceId: string;
-  readonly ownerApproval: Approval & { readonly proof: D1FixtureEmptiness };
-  readonly acknowledgment: {
-    readonly kind: "owner-delete-acknowledged";
-    readonly id: string;
-    readonly observedAt: string;
-    readonly target: D1DatabaseIdentity;
-  };
   readonly listing: {
     readonly kind: "complete";
     readonly scope: "unfiltered-account";
@@ -109,7 +89,26 @@ export interface D1OwnerRemovalEvidence {
     readonly observedAt: string;
     readonly databases: readonly D1DatabaseIdentity[];
   };
-}
+} & (
+  | {
+      readonly ownerApproval: Approval & { readonly proof: D1FixtureEmptiness };
+      readonly acknowledgment: {
+        readonly kind: "owner-delete-acknowledged";
+        readonly id: string;
+        readonly observedAt: string;
+        readonly target: D1DatabaseIdentity;
+      };
+    }
+  | {
+      readonly ownerApproval: Approval & { readonly requestLimit: 1 };
+      readonly acknowledgment: {
+        readonly kind: "retained-hosted-ack";
+        readonly dispatchId: string;
+        readonly observedAt: string;
+        readonly target: D1DatabaseIdentity;
+      };
+    }
+);
 
 /** Independent intake accepts only a removal evidence submission through its separate database capability. */
 export interface D1OwnerEvidenceIntake {
@@ -271,17 +270,30 @@ export function d1Lifecycle(
         return;
       }
 
-      const { ownership, proof } = claim.action;
-      const removal = await provider.remove(ownership, proof, signal, reserve);
-      if (removal.kind !== "delete-acknowledged") {
-        await ledger.settle(claim, {
-          outcome: "needs-reconciliation",
-          reason: "reason" in removal ? removal.reason : removal.kind,
-        });
-        return;
+      const { ownership } = claim.action;
+      if (claim.action.kind === "delete") {
+        const removal = await provider.remove(
+          ownership,
+          claim.action.proof,
+          signal,
+          reserve,
+        );
+        if (removal.kind !== "delete-acknowledged") {
+          await ledger.settle(claim, {
+            outcome: "needs-reconciliation",
+            reason: "reason" in removal ? removal.reason : removal.kind,
+          });
+          return;
+        }
+        if (!(await ledger.acknowledgeDelete(claim))) return;
       }
-      if (!(await ledger.acknowledgeDelete(claim))) return;
-      const reading = await provider.inventory(signal, reserve);
+      // Only the caller that reserves the final listing can settle its result.
+      let listingReserved = false;
+      const reading = await provider.inventory(signal, async (kind) => {
+        listingReserved = kind === "inventory" && (await reserve(kind));
+        return listingReserved;
+      });
+      if (!listingReserved) return;
       const verified =
         reading.kind === "complete" &&
         reading.accountId === ownership.accountId &&
@@ -313,13 +325,13 @@ function decodeCorrelatedCreation(
     source !== "synthetic-correlated-create" ||
     operationId !== dispatch.id ||
     dispatchId !== dispatch.dispatchId ||
-    !d1FixtureUuid(evidenceId) ||
-    !d1FixtureTimestamp(observedAt) ||
+    !isD1Uuid(evidenceId) ||
+    !isD1FixtureTimestamp(observedAt) ||
     observedAt < reservedAt ||
     Date.parse(observedAt) > Date.now() ||
     target?.accountId !== dispatch.accountId ||
     target.name !== dispatch.name ||
-    !d1FixtureUuid(target.uuid)
+    !isD1Uuid(target.uuid)
   )
     return undefined;
   return {

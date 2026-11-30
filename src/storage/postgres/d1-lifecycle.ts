@@ -12,9 +12,11 @@ import type {
   D1ReservedRequest,
 } from "../../application/d1/lifecycle.ts";
 import {
-  d1FixtureTimestamp,
-  d1FixtureUuid,
-} from "../../application/d1/lifecycle.ts";
+  isD1AccountId,
+  isD1FixtureTimestamp,
+  isD1Name,
+  isD1Uuid,
+} from "../../application/d1/validation.ts";
 
 /** The installed fixture schema determines these projected PostgreSQL columns. */
 interface OperationRow {
@@ -37,8 +39,6 @@ interface OperationRow {
   owner_evidence: D1OwnerRemovalEvidence | null;
 }
 
-const accountPattern = /^[0-9a-f]{32}$/;
-
 // Sample the database clock only after the row lock is acquired. Contending owner
 // intake or executor calls can wait past the approval deadline without changing the row.
 const lockOperation = `locked AS MATERIALIZED (
@@ -55,9 +55,9 @@ function validApproval(approval: {
   requestLimit: number;
 }) {
   return (
-    d1FixtureUuid(approval.id) &&
-    d1FixtureTimestamp(approval.opensAt) &&
-    d1FixtureTimestamp(approval.closesAt) &&
+    isD1Uuid(approval.id) &&
+    isD1FixtureTimestamp(approval.opensAt) &&
+    isD1FixtureTimestamp(approval.closesAt) &&
     approval.opensAt < approval.closesAt &&
     Date.parse(approval.closesAt) - Date.parse(approval.opensAt) <= 900_000 &&
     (approval.requestLimit === 2 || approval.requestLimit === 3)
@@ -107,16 +107,12 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
     async authorizeProvisioning(approval) {
       if (
         !validApproval(approval) ||
-        !accountPattern.test(approval.accountId) ||
-        typeof approval.name !== "string" ||
-        approval.name.length < 1 ||
-        approval.name.length > 128 ||
-        Array.from(approval.name).some(
-          (character) => character < " " || character === "\x7f",
-        ) ||
-        approval.name.trim() !== approval.name ||
+        !isD1AccountId(approval.accountId) ||
+        !isD1Name(approval.name) ||
         approval.allowance?.accountId !== approval.accountId ||
-        approval.allowance.plan !== "free"
+        approval.allowance.plan !== "free" ||
+        (approval.allowance.expectedName !== undefined &&
+          approval.allowance.expectedName !== approval.name)
       )
         return false;
       const { rowCount } = await sql.query(
@@ -140,13 +136,13 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
       const { proof } = approval;
       if (
         !validApproval(approval) ||
-        !d1FixtureUuid(approval.instanceId) ||
+        !isD1Uuid(approval.instanceId) ||
         approval.id === approval.instanceId ||
         proof?.source !== "synthetic-fixture" ||
         proof.empty !== true ||
         proof.writeExcluded !== true ||
-        !d1FixtureTimestamp(proof.observedAt) ||
-        !d1FixtureTimestamp(proof.writeExcludedUntil) ||
+        !isD1FixtureTimestamp(proof.observedAt) ||
+        !isD1FixtureTimestamp(proof.writeExcludedUntil) ||
         proof.writeExcludedUntil < approval.closesAt ||
         approval.requestLimit !== 3
       )
@@ -172,9 +168,9 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
       return rowCount === 1;
     },
 
-    /** The row update is the single durable execution epoch and cannot be replayed. */
+    /** Issue the only dispatch epoch, or resume an acknowledged teardown within that epoch. */
     async begin(id) {
-      if (!d1FixtureUuid(id)) return null;
+      if (!isD1Uuid(id)) return null;
       const {
         rows: [row],
       } = await sql.query<
@@ -185,10 +181,12 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
         }
       >(
         `WITH ${lockOperation}, claim AS (
-           UPDATE berth_d1.operation SET dispatch_id = gen_random_uuid()
+           UPDATE berth_d1.operation SET dispatch_id = coalesce(dispatch_id, gen_random_uuid())
            FROM decision
-           WHERE id = locked_id AND dispatch_id IS NULL AND outcome = 'active' AND owner_evidence IS NULL
+           WHERE id = locked_id AND outcome = 'active' AND owner_evidence IS NULL
              AND checked_at >= opens_at AND checked_at < closes_at
+             AND (dispatch_id IS NULL OR (provisioning_id IS NOT NULL AND acknowledged_at IS NOT NULL
+               AND request_count = 2 AND request_count < request_limit))
            RETURNING berth_d1.operation.*
          )
          SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - clock_timestamp())) * 1000)::integer AS remaining_ms,
@@ -207,11 +205,13 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
       };
       if (row.provisioning_id !== null) {
         if (!row.emptiness || !row.provisioning_ownership) return null;
-        action = {
-          kind: "delete",
-          ownership: row.provisioning_ownership,
-          proof: row.emptiness,
-        };
+        action = row.acknowledged_at
+          ? { kind: "verify-delete", ownership: row.provisioning_ownership }
+          : {
+              kind: "delete",
+              ownership: row.provisioning_ownership,
+              proof: row.emptiness,
+            };
       }
       return {
         id,
@@ -306,7 +306,7 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
 
     /** Read the operation projection and request ledger from one snapshot. */
     async history(id) {
-      if (!d1FixtureUuid(id)) return null;
+      if (!isD1Uuid(id)) return null;
       const {
         rows: [row],
       } = await sql.query<Parameters<typeof projectHistory>[0]>(

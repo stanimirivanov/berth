@@ -10,6 +10,7 @@ const runtimePackages = {
   "src/http/bounded-json.ts": [],
   "src/application/d1/contract.ts": [],
   "src/application/d1/lifecycle.ts": [],
+  "src/application/d1/validation.ts": [],
   "src/storage/postgres/d1-lifecycle.ts": ["pg"],
   "src/providers/cloudflare/d1-management.ts": ["node:https", "node:stream"],
   "src/application/bucket-provisioning/contract.ts": [],
@@ -106,13 +107,17 @@ const runtimePackages = {
 
 /** Application imports are explicit, including type-only dependencies across its capability interfaces. */
 const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
-  "src/application/d1/lifecycle.ts": ["src/application/d1/contract.ts"],
+  "src/application/d1/lifecycle.ts": [
+    "src/application/d1/contract.ts",
+    "src/application/d1/validation.ts",
+  ],
   "src/storage/postgres/d1-lifecycle.ts": [
     "src/application/d1/contract.ts",
-    "src/application/d1/lifecycle.ts",
+    "src/application/d1/validation.ts",
   ],
   "src/providers/cloudflare/d1-management.ts": [
     "src/application/d1/contract.ts",
+    "src/application/d1/validation.ts",
     "src/http/bounded-json.ts",
   ],
   "src/managed-bucket/index.ts": ["src/managed-bucket/host.ts"],
@@ -737,6 +742,9 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           file.startsWith("src/") &&
           !(
             applicationImports[file]?.includes(resolved) ||
+            (file === "src/storage/postgres/d1-lifecycle.ts" &&
+              resolved === "src/application/d1/lifecycle.ts" &&
+              typeOnly) ||
             ([
               "src/trial/runtime-probe.ts",
               "src/trial/checkpoint-handler.ts",
