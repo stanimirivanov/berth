@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { decodeInventoryPage } from "../../contracts/inventory.ts";
 import {
   bucketReviewFixtureReader,
   fixtureBucketScope,
@@ -3231,5 +3232,9 @@ test("independent owner access can conditionally remove the same instance when h
   assert.equal(history.teardown.state, before.teardown.state);
   assert.deepEqual(history.budgets, before.budgets);
   assert.deepEqual(history.unresolved, before.unresolved);
-  assert.equal(await inventoryFor(api, row.operation), undefined);
+  const response = await api.fetch(ownerRequest("/api/inventory?limit=50"));
+  assert.equal(response.status, 200);
+  const inventory = decodeInventoryPage(await response.json(), null, 50);
+  assert.equal(inventory.next, null);
+  assert.ok(inventory.items.every((item) => item.instance !== row.instance));
 });

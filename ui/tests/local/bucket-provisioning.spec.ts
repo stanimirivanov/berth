@@ -537,10 +537,13 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     }
     const running = await hostBucketFixture(baseURL, fixture.restart);
     host = running;
-    const delivery = (id?: string) =>
-      fetch(
-        new Request(`${running.origin}/scheduled`, bucketScheduleRequest(id)),
-      );
+    const scheduleUrl = `${running.origin}/scheduled`;
+    const sendSchedule = (request: Request) =>
+      fetch(new Request(scheduleUrl, request), {
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+    const delivery = (id?: string) => sendSchedule(bucketScheduleRequest(id));
 
     const context = await browser.newContext({ baseURL: running.origin });
     const approvalPage = await context.newPage();
@@ -565,11 +568,37 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     expect(browser.contexts()).toHaveLength(0);
     expect(fake.calls).toEqual([]);
 
-    const untrusted = await fetch(`${running.origin}/scheduled`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${fixtureOwner}` },
-    });
+    const untrusted = await sendSchedule(
+      new Request(scheduleUrl, {
+        method: "POST",
+        headers: { authorization: `Bearer ${fixtureOwner}` },
+      }),
+    );
     expect(untrusted.status).toBe(401);
+    const rejectedDeliveries = [
+      [
+        "invocation mismatch",
+        bucketScheduleRequest(undefined, {
+          header: "fixture-other-invocation",
+        }),
+      ],
+      [
+        "wrong trigger",
+        bucketScheduleRequest(undefined, {
+          triggerId: "fixture-wrong-trigger",
+        }),
+      ],
+      [
+        "stale timestamp",
+        bucketScheduleRequest(undefined, {
+          scheduledAt: new Date(Date.now() - 600_000).toISOString(),
+        }),
+      ],
+    ] as const;
+    for (const [reason, request] of rejectedDeliveries) {
+      expect((await sendSchedule(request)).status, reason).toBe(400);
+    }
+    expect(fake.calls).toEqual([]);
     const createDelivery = "fixture-offline-create";
     running.restart();
     expect(await (await delivery(createDelivery)).json()).toEqual({
@@ -579,7 +608,10 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     expect(await (await delivery(createDelivery)).json()).toEqual({
       phase: "idle",
     });
+    fixture.advanceClock(1_000);
+    const verificationStartedAt = fixture.now();
     expect(await (await delivery()).json()).toEqual({ phase: "verified" });
+    const verificationFinishedAt = fixture.now();
     fixture.advanceClock(deadline - fixture.now() + 1_000);
     running.restart();
     expect(await (await delivery()).json()).toEqual({ phase: "idle" });
@@ -612,12 +644,16 @@ test("the owner reviews exact teardown and returns to dated removal after closin
       .getByRole("link", { name: /Review operation/ })
       .filter({ hasText: name });
     await expect(managed).toContainText("Verified present");
-    const observedAt = await managed
-      .locator("dt", { hasText: /^Observed$/ })
-      .locator("+ dd time")
-      .getAttribute("datetime");
-    expect(observedAt).toBeTruthy();
-    expect(Date.parse(observedAt ?? "")).toBeLessThan(deadline);
+    await expect(managed).toHaveAttribute("href", provisioningPath);
+    const observedAt = Date.parse(
+      (await managed
+        .locator("dt", { hasText: /^Observed$/ })
+        .locator("+ dd time")
+        .getAttribute("datetime")) ?? "",
+    );
+    expect(observedAt).toBeGreaterThanOrEqual(verificationStartedAt);
+    expect(observedAt).toBeLessThanOrEqual(verificationFinishedAt);
+    expect(observedAt).toBeLessThan(deadline);
     await page
       .getByRole("button", { name: `Review teardown for ${name}` })
       .click();
@@ -645,7 +681,10 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     expect(browser.contexts()).toHaveLength(0);
 
     running.restart();
+    fixture.advanceClock(1_000);
+    const teardownStartedAt = fixture.now();
     expect(await (await delivery()).json()).toEqual({ phase: "removed" });
+    const teardownFinishedAt = fixture.now();
     expect(fake.observations.has(name)).toBe(false);
     expect(fake.calls.map(({ action }) => action)).toEqual([
       "create",
@@ -674,9 +713,15 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     await expect(
       completed.getByText("Bucket removal verified", { exact: true }),
     ).toBeVisible();
-    await expect(
-      completed.getByText(/^Recorded at /).locator("time"),
-    ).toHaveAttribute("datetime", /^\d{4}-\d{2}-\d{2}T/);
+    const removedAt = Date.parse(
+      (await completed
+        .getByText(/^Recorded at /)
+        .locator("time")
+        .getAttribute("datetime")) ?? "",
+    );
+    expect(removedAt).toBeGreaterThan(deadline);
+    expect(removedAt).toBeGreaterThanOrEqual(teardownStartedAt);
+    expect(removedAt).toBeLessThanOrEqual(teardownFinishedAt);
     await expect(completed.getByText("7 / 7")).toBeVisible();
     await expect(
       completed.getByRole("link", { name: "Open provisioning operation" }),
@@ -697,7 +742,11 @@ test("the owner reviews exact teardown and returns to dated removal after closin
     try {
       await host?.close();
     } finally {
-      await fixture.close();
+      try {
+        await Promise.all(browser.contexts().map((context) => context.close()));
+      } finally {
+        await fixture.close();
+      }
     }
   }
 });

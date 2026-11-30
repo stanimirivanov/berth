@@ -463,15 +463,18 @@ export async function bucketProvisioningFixture(
 }
 
 /** Emulate one native gateway delivery outside the browser context. */
-export function bucketScheduleRequest(delivery: string = randomUUID()) {
+export function bucketScheduleRequest(
+  delivery: string = randomUUID(),
+  overrides: { header?: string; triggerId?: string; scheduledAt?: string } = {},
+) {
   return new Request("http://127.0.0.1/scheduled", {
     method: "POST",
-    headers: { "x-neon-trigger-invocation-id": delivery },
+    headers: { "x-neon-trigger-invocation-id": overrides.header ?? delivery },
     body: JSON.stringify({
       version: 1,
       invocation_id: delivery,
-      trigger: { type: "schedule", id: trigger },
-      data: { scheduled_at: new Date().toISOString() },
+      trigger: { type: "schedule", id: overrides.triggerId ?? trigger },
+      data: { scheduled_at: overrides.scheduledAt ?? new Date().toISOString() },
     }),
   });
 }

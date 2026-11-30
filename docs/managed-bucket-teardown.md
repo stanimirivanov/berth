@@ -67,13 +67,17 @@ pnpm test:bucket-provisioning-db
 pnpm test:bucket-provisioning-browser
 ```
 
-The Chromium suite serves the CSP-enabled static build beside the local
-application HTTP handlers. It approves provisioning, closes the owner context,
-delivers the synthetic schedule over loopback HTTP, then advances the fixture
-clock past provisioning expiry. The owner signs in again and sees the dated
-provisioning result and the same bucket. A separate teardown approval precedes
-a second offline schedule, and another sign-in retrieves the linked removal
-report. The procedure uses a synthetic gateway envelope.
+The Chromium suite serves the CSP-enabled static build beside the real
+application HTTP handlers on loopback. It emulates the native Neon schedule
+trigger with fixture headers and envelopes. It verifies that the application
+rejects a missing invocation ID, a header and envelope mismatch, a wrong
+trigger ID, and a stale schedule timestamp without making provider requests.
+After provisioning approval, the owner context closes and the emulated schedule
+creates and verifies the bucket. The fixture clock advances past provisioning
+expiry. On sign-in the owner sees the same bucket and its dated verification
+from the provisioning window. A separate teardown approval precedes the offline
+teardown delivery, and another sign-in retrieves the linked report dated to
+that later delivery.
 
 The database suite exercises an independent provider session after hosted
 inspection fails. It checks the same instance, verifies empty listings and the
@@ -86,9 +90,13 @@ node --test --test-name-pattern='independent owner access' \
   dist/tests/integration/bucket-provisioning.test.js
 ```
 
-Live qualification remains gated by a separately approved operation, the
-qualified candidate, fresh verified OCI storage and request headroom, verified
-Free-only eligibility, and independent cleanup access.
+This qualifies the local application workflow and independent cleanup with
+fixtures. Packaging the native Neon schedule and Pages owner actions for
+deployment, verifying gateway attestation, and confirming independent owner
+fallback access remain preparation for live qualification in #210. The live
+exercise requires separate approval, a qualified candidate, fresh verified
+OCI storage and request headroom, verified Free-only eligibility, and verified
+independent cleanup access.
 [Live qualification issue #210](https://github.com/stanimirivanov/berth/issues/210)
 
 The historical Partial / no-go verdict remains recorded.
