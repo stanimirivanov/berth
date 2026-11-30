@@ -1,4 +1,4 @@
-import { type Browser, expect, type Locator } from "@playwright/test";
+import { type Browser, chromium, expect, type Locator } from "@playwright/test";
 import {
   d1FixtureActionToken,
   d1FixtureReadToken,
@@ -49,7 +49,6 @@ function atPagesOrigin(request: Request) {
 
 /** Exercise real Pages handlers over HTTP to a separate loopback Neon listener. */
 export async function hostD1Journey(
-  browser: Browser,
   preview: string | undefined,
   deleteFails = false,
 ) {
@@ -58,13 +57,14 @@ export async function hostD1Journey(
   }
   const fixture = await d1HostingFixture(deleteFails);
   const calls: string[] = [];
+  let browser: Browser | undefined;
   let neon: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
   let pages: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
 
   /** Close browser resources and HTTP listeners before dropping the disposable ledger. */
   async function close() {
     try {
-      await Promise.all(browser.contexts().map((context) => context.close()));
+      await browser?.close();
     } finally {
       try {
         await Promise.all([pages?.close(), neon?.close()]);
@@ -77,6 +77,7 @@ export async function hostD1Journey(
   try {
     const upstream = await hostBucketFixture(preview, fixture.compose);
     neon = upstream;
+    /** Verify the synthetic Neon origin and service token before forwarding to loopback. */
     const transport: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
@@ -134,9 +135,15 @@ export async function hostD1Journey(
       pagesForwarded: calls,
       timestamp: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/,
       close,
-      /** Recompose the simulated host and deliver directly while no browser context exists. */
+      /** Launch a fresh Chromium instance against the same Pages, Neon and ledger fixture. */
+      async launchBrowser() {
+        expect(browser?.isConnected() ?? false).toBe(false);
+        browser = await chromium.launch();
+        return browser;
+      },
+      /** Recompose the simulated host and deliver directly after Chromium disconnects. */
       async deliver(id: string) {
-        expect(browser.contexts()).toHaveLength(0);
+        expect(browser?.isConnected()).toBe(false);
         upstream.restart();
         const response = await fetch(`${upstream.origin}/scheduled`, {
           method: "POST",
@@ -147,7 +154,7 @@ export async function hostD1Journey(
         });
         expect(response.status).toBe(204);
       },
-      /** Capture the real router href before closing the owner session. */
+      /** Capture the real router href before closing Chromium. */
       async savedLink(scope: Locator, label: string) {
         const link = scope.getByRole("link", { name: label, exact: true });
         await expect(link).toHaveAttribute(

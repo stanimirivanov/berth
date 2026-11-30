@@ -255,6 +255,49 @@ test("loopback bucket review fixtures compose only the reviewed contracts and re
   }
 });
 
+test("D1 fixture Pages uses reviewed wire dependencies and only the local journey imports it", () => {
+  const fixture = "ui/tests/fixture-pages/d1-fixture.ts";
+  const imports = [
+    'import "../../../src/http/bounded-json.js";',
+    'import "../../contracts/d1-fixture.js";',
+    'import "../../edge/read-proxy.js";',
+  ].join("\n");
+  const files = {
+    [fixture]: imports,
+    "src/http/bounded-json.ts": "",
+    "ui/contracts/d1-fixture.ts": "",
+    "ui/edge/read-proxy.ts": "",
+    "ui/tests/local/d1-hosting.ts": 'import "../fixture-pages/d1-fixture.ts";',
+    "src/providers/cloudflare/d1-management.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  /** @type {[file: string, source: string][]} */
+  const rejected = [
+    [
+      fixture,
+      `${imports}\nimport("../../../src/providers/cloudflare/d1-management.js");`,
+    ],
+    [fixture, `${imports}\nimport "node:http";`],
+    [fixture, `${imports}\nimport(getPath());`],
+    [
+      "ui/functions/api/d1-fixture.ts",
+      'export { onRequest } from "../../tests/fixture-pages/d1-fixture.js";',
+    ],
+    [
+      "ui/tests/local/bucket-hosting.ts",
+      'import "../fixture-pages/d1-fixture";',
+    ],
+  ];
+  for (const [file, source] of rejected) {
+    assert.ok(
+      analyze({ ...files, [file]: source }).some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+      source,
+    );
+  }
+});
+
 test("managed bucket schedules use feature ports without importing trial or provider adapters", () => {
   const file = "src/application/bucket-provisioning/scheduled.ts";
   const files = {

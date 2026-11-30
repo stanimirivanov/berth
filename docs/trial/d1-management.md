@@ -94,8 +94,10 @@ suite stages and checks both release variants and a separate D1 fixture
 artifact under `ui/dist/d1-fixture/ui`. The fixture uses the existing Owner
 access session and saves D1 selections as `/operations?d1=<operation-id>`.
 Two separately reviewed approvals produce distinct History links. The local
-test actor delivers each approval to simulated Neon after the owner context
-closes. Normal release builds omit the D1 controls and route.
+test actor closes Chromium before delivering each approval and replay to
+simulated Neon, then opens the saved link in a fresh Chromium instance. Both
+loopback listeners and the disposable ledger span those browser launches.
+Normal release builds omit the D1 controls and route.
 
 In the successful path, the intercepted hosted executor sends five requests
 including one CREATE and one DELETE. In the failure path it sends four,

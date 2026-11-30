@@ -34,9 +34,11 @@ const collection = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d
 const hostedToken = "synthetic-d1-executor";
 const ownerToken = "synthetic-d1-independent-owner";
 
-/** Read and action tokens are distinct and never passed to Chromium. */
+/** Synthetic service token for the simulated Neon D1 reads. */
 export const d1FixtureReadToken = "d1-fixture-read-only".repeat(2);
+/** Separate synthetic service token for simulated Neon reviews and approvals. */
 export const d1FixtureActionToken = "d1-fixture-actions-only".repeat(2);
+/** Service credentials for the empty read-only shell projections. */
 export const fixtureReadTokens = {
   "/api/history": "fixture-oci-history-only".repeat(2),
   "/api/inventory": "fixture-oci-inventory-only".repeat(2),
@@ -140,6 +142,7 @@ function interceptedD1(deleteFails: boolean) {
   const replacement = { ...target, uuid: randomUUID() };
   const databases = new Map<string, D1DatabaseIdentity>();
   const calls: string[] = [];
+  /** Produce Cloudflare-shaped results from the shared in-memory provider state. */
   const wire = (actor: "hosted" | "owner", token: string) =>
     d1Management({
       accountId,
@@ -268,7 +271,14 @@ export async function d1HostingFixture(deleteFails: boolean) {
               ? !url.search &&
                 request.headers.get("content-type") === "application/json"
                 ? d1FixtureAction(
-                    await boundedJson(request.body, request.signal, 128),
+                    await boundedJson(
+                      request.body,
+                      AbortSignal.any([
+                        request.signal,
+                        AbortSignal.timeout(1000),
+                      ]),
+                      128,
+                    ),
                   )
                 : null
               : d1FixtureRead(url);
@@ -391,7 +401,11 @@ export async function d1HostingFixture(deleteFails: boolean) {
             return new Response(null, { status: 401 });
           let id: unknown;
           try {
-            id = await boundedJson(request.body, request.signal, 64);
+            id = await boundedJson(
+              request.body,
+              AbortSignal.any([request.signal, AbortSignal.timeout(1000)]),
+              64,
+            );
           } catch {
             return new Response(null, { status: 400 });
           }

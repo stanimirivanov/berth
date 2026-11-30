@@ -436,6 +436,13 @@ const declarationFile = /\.d\.[cm]?ts$/;
 const angularFeaturePath = /^ui\/src\/(?<owner>[^/]+)\/(?<module>.+)$/;
 const angularPrivateLayer =
   /(?:^(?:state|data-access)\/|(?:^|\/|-)(?:store|data-access|reader)(?:\.d)?(?:\.(?:[cm]?[jt]s|tsx|jsx))?$)/;
+const d1FixturePages = "ui/tests/fixture-pages/d1-fixture.ts";
+const d1FixtureHarness = "ui/tests/local/d1-hosting.ts";
+const d1FixturePageImports = new Set([
+  "src/http/bounded-json.js",
+  "ui/contracts/d1-fixture.js",
+  "ui/edge/read-proxy.js",
+]);
 const bucketReviewFixture = "scripts/bucket-review-fixtures.ts";
 const bucketReviewFixtureImports = [
   "contracts/bucket-review-path.ts",
@@ -642,6 +649,28 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
       const localPath = relative
         ? path.posix.join(path.posix.dirname(file), name.replaceAll("\\", "/"))
         : null;
+      if (
+        file === d1FixturePages &&
+        (localPath === null || !d1FixturePageImports.has(localPath))
+      ) {
+        fail(
+          node,
+          "architecture",
+          "D1 fixture Pages may import only its reviewed wire and proxy helpers.",
+        );
+        return;
+      }
+      if (
+        localPath?.replace(/(?:\.[cm]?[jt]s)?$/, ".ts") === d1FixturePages &&
+        file !== d1FixtureHarness
+      ) {
+        fail(
+          node,
+          "architecture",
+          "Only the local D1 journey harness may import the fixture Pages handler.",
+        );
+        return;
+      }
       const allowed = wireDependencies[file];
       if (allowed && (!localPath || !allowed.includes(localPath))) {
         fail(
@@ -1198,6 +1227,7 @@ export function checkRepository() {
   for (const name of new Set(names))
     if (
       /^(?:src|scripts|tests|tools)\/.*\.(?:ts|mjs)$|^neon\.ts$/.test(name) ||
+      /^ui\/tests\/local\/.*\.ts$/.test(name) ||
       (webSource.test(name) && /\.(?:[cm]?[jt]s|tsx|jsx)$/.test(name))
     ) {
       if (privatePath(name) || !lstatSync(name).isFile())

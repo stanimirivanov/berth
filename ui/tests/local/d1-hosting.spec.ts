@@ -1,10 +1,14 @@
 import { readdir, readFile } from "node:fs/promises";
 import { expect, type Page, test } from "@playwright/test";
 import { d1FixtureActionToken } from "../../../tests/fixtures/d1-host.ts";
-import { d1FixtureName, d1FixturePath } from "../../contracts/d1-fixture";
+import {
+  type D1FixtureHistory,
+  d1FixtureName,
+  d1FixturePath,
+} from "../../contracts/d1-fixture";
 import { hostD1Journey } from "./d1-hosting";
 
-/** Sign back in to a saved link after the previous context was closed. */
+/** Open a saved D1 link and establish owner access in the current browser. */
 async function loadHistory(page: Page, path: string, token: string) {
   await page.goto(path);
   await page.getByLabel("History access token").fill(token);
@@ -13,12 +17,11 @@ async function loadHistory(page: Page, path: string, token: string) {
 }
 
 test("D1 owner approves separate operations and verifies exact removal after both browser closures", async ({
-  browser,
   baseURL,
 }) => {
-  const fixture = await hostD1Journey(browser, baseURL);
+  const fixture = await hostD1Journey(baseURL);
   try {
-    const first = await browser.newContext();
+    const first = await fixture.launchBrowser();
     const owner = await first.newPage();
     const navigation = await owner.goto(fixture.pages);
     const policy = navigation?.headers()["content-security-policy"];
@@ -45,13 +48,12 @@ test("D1 owner approves separate operations and verifies exact removal after bot
       "Open D1 provisioning in Operation history",
     );
     await first.close();
-    expect(browser.contexts()).toHaveLength(0);
     expect(fixture.calls).toEqual([]);
 
     await fixture.deliver(provisioning.id);
     await fixture.deliver(provisioning.id);
 
-    const second = await browser.newContext();
+    const second = await fixture.launchBrowser();
     const page = await second.newPage();
     const create = await loadHistory(page, provisioning.href, fixture.token);
     await expect(
@@ -75,13 +77,12 @@ test("D1 owner approves separate operations and verifies exact removal after bot
     );
     expect(teardown.id).not.toBe(provisioning.id);
     await second.close();
-    expect(browser.contexts()).toHaveLength(0);
     expect(fixture.calls).toEqual(["hosted inventory", "hosted create"]);
 
     await fixture.deliver(teardown.id);
     await fixture.deliver(teardown.id);
 
-    const returned = await browser.newContext();
+    const returned = await fixture.launchBrowser();
     const history = await returned.newPage();
     const deletion = await loadHistory(history, teardown.href, fixture.token);
     await expect(
@@ -123,12 +124,11 @@ test("D1 owner approves separate operations and verifies exact removal after bot
 });
 
 test("D1 keeps failed hosted teardown Uncertain until exact independently admitted owner evidence", async ({
-  browser,
   baseURL,
 }) => {
-  const fixture = await hostD1Journey(browser, baseURL, true);
+  const fixture = await hostD1Journey(baseURL, true);
   try {
-    const first = await browser.newContext();
+    const first = await fixture.launchBrowser();
     const provision = await first.newPage();
     await provision.goto(fixture.pages);
     await provision.getByLabel("Owner access token").fill(fixture.token);
@@ -147,7 +147,7 @@ test("D1 keeps failed hosted teardown Uncertain until exact independently admitt
     await first.close();
     await fixture.deliver(created.id);
 
-    const second = await browser.newContext();
+    const second = await fixture.launchBrowser();
     const remove = await second.newPage();
     await loadHistory(remove, created.href, fixture.token);
     await remove
@@ -172,7 +172,7 @@ test("D1 keeps failed hosted teardown Uncertain until exact independently admitt
       "hosted delete",
     ]);
 
-    const returned = await browser.newContext();
+    const returned = await fixture.launchBrowser();
     const page = await returned.newPage();
     const failed = await loadHistory(page, removed.href, fixture.token);
     await expect(
@@ -240,11 +240,98 @@ test("D1 keeps failed hosted teardown Uncertain until exact independently admitt
   }
 });
 
+test("D1 History applies only the latest queued selection and clears it on access denial", async ({
+  page,
+}) => {
+  const first = "11111111-1111-4111-8111-111111111111";
+  const second = "22222222-2222-4222-8222-222222222222";
+  const third = "33333333-3333-4333-8333-333333333333";
+  const requests: string[] = [];
+  const stale = Promise.withResolvers<void>();
+  const denial = Promise.withResolvers<void>();
+  const related = new Map([
+    [first, second],
+    [second, third],
+    [third, first],
+  ]);
+  await page.route("**/api/history", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(`**${d1FixturePath}?operation=*`, async (route) => {
+    const id =
+      new URL(route.request().url()).searchParams.get("operation") ?? "";
+    requests.push(id);
+    if (requests.length > 3 && id === first) {
+      await stale.promise;
+    }
+    if (requests.length > 3 && id === second) {
+      await denial.promise;
+      await route.fulfill({ status: 401 });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        kind: "history",
+        action: "create",
+        id,
+        related: related.get(id) ?? null,
+        name: d1FixtureName,
+        uuid: null,
+        outcome: "active",
+        needsAttention: false,
+        authorizedAt: "2026-09-19T12:00:00.000Z",
+        presenceAt: null,
+        removalAt: null,
+        ownerDeleteAt: null,
+        ownerAbsenceAt: null,
+        used: 0,
+        limit: 2,
+      } satisfies D1FixtureHistory,
+    });
+  });
+
+  try {
+    const detail = await loadHistory(
+      page,
+      `/operations?d1=${first}`,
+      "d".repeat(40),
+    );
+    const link = detail.getByRole("link", { name: "Open D1 teardown" });
+    for (const id of [first, second, third]) {
+      await expect(detail.getByText(id, { exact: true })).toBeVisible();
+      await link.click();
+    }
+    await expect.poll(() => requests).toEqual([first, second, third, first]);
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(third));
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(second));
+    await expect(detail).toHaveAttribute("aria-busy", "true");
+    expect(requests).toEqual([first, second, third, first]);
+
+    stale.resolve();
+    await expect
+      .poll(() => requests)
+      .toEqual([first, second, third, first, second]);
+    await expect(detail.getByText(first, { exact: true })).toHaveCount(0);
+    await page.goForward();
+    await expect(page).toHaveURL(new RegExp(third));
+    denial.resolve();
+    await expect(
+      page.getByText("Access denied. Enter a valid history token."),
+    ).toBeVisible();
+    await expect(detail).toHaveCount(0);
+    expect(requests).toEqual([first, second, third, first, second]);
+  } finally {
+    stale.resolve();
+    denial.resolve();
+  }
+});
+
 test("D1 Pages and simulated Neon deny unauthorized, malformed and misplaced dispatch requests", async ({
-  browser,
   baseURL,
 }) => {
-  const fixture = await hostD1Journey(browser, baseURL);
+  const fixture = await hostD1Journey(baseURL);
   try {
     const path = `${fixture.pages}${d1FixturePath}`;
     const authorized = {

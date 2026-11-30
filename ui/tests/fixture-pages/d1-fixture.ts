@@ -10,8 +10,9 @@ import {
 } from "../../contracts/d1-fixture.js";
 import { matches } from "../../edge/read-proxy.js";
 
-/** Canonical synthetic origins have no deployment or provider authority. */
+/** Canonical browser origin checked by the fixture Pages handler. */
 export const d1FixtureSite = "https://berth-d1.fixture";
+/** Canonical synthetic Neon destination translated to loopback by the local harness. */
 export const d1FixtureNeon = "https://berth-d1-fixture.compute.local.neon.tech";
 
 /** Bind three distinct synthetic credentials exclusively in the local harness. */
