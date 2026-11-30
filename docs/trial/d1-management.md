@@ -106,12 +106,38 @@ counts unchanged. A new eligible occurrence can charge the single final
 listing after a saved DELETE acknowledgment, within the original epoch and
 request budget.
 
-The disposable executor login still supports the fixture's approval operations.
-A separately qualified schedule-only login is required for deployment. The
-existing [Neon proof](d1-neon-schedule-evidence.md) qualified gateway
-attestation and retry behavior without D1 access. The replay fence and
-interrupted DELETE continuation were verified locally. The partial/no-go verdict
-and OCI #210 hold remain in force.
+Install `sql/d1-scheduler.sql` once after `sql/d1-lifecycle.sql`, including the
+schedule receipt table. Use the owner of the disposable schema and its tables
+with authority to create a role. The additive transaction preserves existing
+approvals, requests and receipts. It creates `berth_d1_scheduler` with
+`NOLOGIN`, no password and no role membership. The loopback integration fixture
+enables LOGIN with a generated credential for the lifetime of the test. The
+fixture executor still approves and reads operations. The independent evidence
+login still submits cleanup proof through its own routine.
+
+The native candidate connects as `berth_d1_scheduler`. Every database write
+runs through one of four owner-installed routines for claim, reservation,
+DELETE acknowledgment or settlement. Each routine checks the session login,
+role switching and effective grants before locking and updating the ledger.
+Role membership, administrator attributes, permanent schema creation and
+grants outside the scheduler's allowlist on Berth tables, views or routines
+close the write path. The scheduler's direct grants are read-only and expose
+operation IDs and whether independent owner removal evidence exists.
+
+The routines bind each reservation and settlement to the active epoch and
+approval window. They charge requests in order, record the first acknowledgment
+after a DELETE reservation, and require three teardown reservations and the
+acknowledgment before settling verified removal. A successful CREATE settlement
+requires a reserved CREATE and an ownership receipt matching the approved account
+and name. The provider adapter supplies the result of each external request.
+PostgreSQL validates the retained evidence and lifecycle progress.
+
+Any future deployment needs a separately provisioned secret for a direct
+scheduler login and a separate, qualified provider transport. The existing
+[Neon proof](d1-neon-schedule-evidence.md) qualified gateway attestation and retry
+behavior without D1 access. The durable replay fence and interrupted DELETE
+continuation have local PostgreSQL coverage. The partial/no-go verdict and OCI
+#210 hold remain in force.
 
 ## Local owner journey
 

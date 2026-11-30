@@ -3,6 +3,7 @@ import type { D1OwnedReceipt } from "../../application/d1/contract.ts";
 import type {
   D1Claim,
   D1CorrelatedCreation,
+  D1DeliveryLedger,
   D1FixtureEmptiness,
   D1History,
   D1InventoryEntry,
@@ -39,13 +40,14 @@ interface OperationRow {
   owner_evidence: D1OwnerRemovalEvidence | null;
 }
 
-// Sample the database clock only after the row lock is acquired. Contending owner
-// intake or executor calls can wait past the approval deadline without changing the row.
-const lockOperation = `locked AS MATERIALIZED (
-  SELECT id FROM berth_d1.operation WHERE id = $1 FOR UPDATE
-), decision AS MATERIALIZED (
-  SELECT id AS locked_id, clock_timestamp() AS checked_at FROM locked
-)`;
+/** Sample the database clock after competing owner intake or delivery releases the row lock. */
+function lockOperation() {
+  return `locked AS MATERIALIZED (
+    SELECT id FROM berth_d1.operation WHERE id = $1 FOR UPDATE
+  ), decision AS MATERIALIZED (
+    SELECT id AS locked_id, clock_timestamp() AS checked_at FROM locked
+  )`;
+}
 
 /** Keep malformed approval inputs out of SQL and cap the entire fixture execution window. */
 function validApproval(approval: {
@@ -100,9 +102,174 @@ function projectHistory(
   };
 }
 
+/** Map locked execution results for both the guarded scheduler and the legacy fixture executor. */
+function postgresD1Delivery(
+  sql: Pick<Pool, "query">,
+  scheduled: boolean,
+): D1DeliveryLedger {
+  return {
+    /** Atomically fence a native occurrence and issue or resume the sole dispatch epoch. */
+    async begin(id, delivery) {
+      if (
+        !isD1Uuid(id) ||
+        scheduled !== (delivery !== undefined) ||
+        (delivery &&
+          (!/^[0-9a-f]{64}$/.test(delivery.hash) ||
+            !isD1FixtureTimestamp(delivery.scheduledAt)))
+      )
+        return null;
+      const {
+        rows: [row],
+      } = await sql.query<
+        Pick<
+          OperationRow,
+          | "account_id"
+          | "name"
+          | "provisioning_id"
+          | "emptiness"
+          | "acknowledged_at"
+        > & {
+          dispatch_id: string;
+          remaining_ms: number;
+          provisioning_ownership: D1OwnedReceipt | null;
+        }
+      >(
+        delivery
+          ? "SELECT * FROM berth_d1.begin_schedule($1, $2, $3)"
+          : // Read eligibility from the locked row version after any wait. The
+            // caller subtracts the full query round trip from the initial budget.
+            `WITH locked AS MATERIALIZED (
+           SELECT id, provisioning_id, opens_at, closes_at, outcome, owner_evidence,
+             emptiness, dispatch_id, acknowledged_at, request_count, request_limit
+           FROM berth_d1.operation WHERE id = $1 FOR UPDATE
+         ), decision AS MATERIALIZED (
+           SELECT locked.*, clock_timestamp() AS checked_at FROM locked
+         ), eligible AS MATERIALIZED (
+           SELECT d.id, p.ownership AS provisioning_ownership
+           FROM decision d LEFT JOIN berth_d1.operation p ON p.id = d.provisioning_id
+           WHERE d.outcome = 'active' AND d.owner_evidence IS NULL
+             AND d.checked_at >= d.opens_at AND d.checked_at <= d.closes_at - interval '1 millisecond'
+             AND (d.provisioning_id IS NULL OR (d.emptiness IS NOT NULL AND p.ownership IS NOT NULL))
+             AND (d.dispatch_id IS NULL OR (d.provisioning_id IS NOT NULL AND d.acknowledged_at IS NOT NULL
+               AND d.request_count = 2 AND d.request_count < d.request_limit))
+         ), claim AS (
+           UPDATE berth_d1.operation AS o SET dispatch_id = coalesce(o.dispatch_id, gen_random_uuid())
+           FROM eligible WHERE o.id = eligible.id
+           RETURNING o.account_id, o.name, o.provisioning_id, o.dispatch_id, o.emptiness,
+             o.acknowledged_at, o.closes_at, eligible.provisioning_ownership
+         )
+         SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - statement_timestamp())) * 1000)::integer AS remaining_ms
+         FROM claim`,
+        delivery ? [id, delivery.hash, delivery.scheduledAt] : [id],
+      );
+      if (!row || row.remaining_ms < 1) return null;
+      let action: D1Claim["action"] = {
+        kind: "create",
+        allowance: {
+          accountId: row.account_id,
+          plan: "free",
+          expectedName: row.name,
+        },
+      };
+      if (row.provisioning_id !== null) {
+        if (!row.emptiness || !row.provisioning_ownership) return null;
+        action = row.acknowledged_at
+          ? { kind: "verify-delete", ownership: row.provisioning_ownership }
+          : {
+              kind: "delete",
+              ownership: row.provisioning_ownership,
+              proof: row.emptiness,
+            };
+      }
+      return {
+        id,
+        dispatchId: row.dispatch_id,
+        remainingMilliseconds: row.remaining_ms,
+        action,
+      };
+    },
+
+    /** Charge the exact outgoing request before I/O while expiry, accounting and duplicate checks share a row lock. */
+    async reserve(claim, kind) {
+      const { rowCount } = await sql.query(
+        scheduled
+          ? "SELECT true WHERE berth_d1.reserve_schedule_request($1, $2, $3)"
+          : `WITH ${lockOperation()}, charge AS (
+           UPDATE berth_d1.operation SET request_count = request_count + 1
+           FROM decision
+           WHERE id = locked_id AND dispatch_id = $2 AND owner_evidence IS NULL AND request_count < request_limit
+             AND CASE WHEN $3 = 'reconcile-get' THEN
+               provisioning_id IS NULL AND outcome IN ('active', 'needs-reconciliation')
+               AND request_count = 2 AND checked_at < closes_at + interval '1 hour'
+             ELSE outcome = 'active' AND checked_at >= opens_at AND checked_at < closes_at
+               AND request_count = CASE WHEN provisioning_id IS NULL THEN
+                 CASE $3 WHEN 'inventory' THEN 0 WHEN 'create' THEN 1 END
+               ELSE CASE $3 WHEN 'get' THEN 0 WHEN 'delete' THEN 1
+                 WHEN 'inventory' THEN CASE WHEN acknowledged_at IS NOT NULL THEN 2 END END END
+             END
+           RETURNING id, request_count, checked_at
+         )
+         INSERT INTO berth_d1.request (operation_id, ordinal, kind, reserved_at)
+         SELECT id, request_count, $3, checked_at FROM charge`,
+        [claim.id, claim.dispatchId, kind],
+      );
+      return rowCount === 1;
+    },
+
+    /** A later authenticated listing can verify removal only after a scoped DELETE acknowledgment. */
+    async acknowledgeDelete(claim) {
+      const { rowCount } = await sql.query(
+        scheduled
+          ? "SELECT true WHERE berth_d1.acknowledge_schedule_delete($1, $2)"
+          : `WITH ${lockOperation()}
+         UPDATE berth_d1.operation SET acknowledged_at = checked_at
+         FROM decision
+         WHERE id = locked_id AND dispatch_id = $2 AND provisioning_id IS NOT NULL
+           AND outcome = 'active' AND acknowledged_at IS NULL AND owner_evidence IS NULL
+           AND request_count = 2 AND checked_at < closes_at`,
+        [claim.id, claim.dispatchId],
+      );
+      return rowCount === 1;
+    },
+
+    /** Discard expired or superseded callbacks rather than replacing newer durable evidence. */
+    async settle(claim, result) {
+      await sql.query(
+        scheduled
+          ? "SELECT berth_d1.settle_schedule($1, $2, $3, $4, $5)"
+          : `WITH ${lockOperation()}
+         UPDATE berth_d1.operation SET outcome = $3, reason = $4, ownership = $5, settled_at = checked_at
+         FROM decision
+         WHERE id = locked_id AND dispatch_id = $2 AND outcome = 'active' AND owner_evidence IS NULL
+           AND checked_at < closes_at
+           AND ($3 <> 'succeeded' OR CASE WHEN provisioning_id IS NULL THEN
+             request_count >= 2 AND $5::jsonb->>'source' = 'create-response'
+               AND $5::jsonb->>'accountId' = account_id AND $5::jsonb->>'name' = name
+               AND $5::jsonb->>'uuid' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+             ELSE request_count = 3 AND acknowledged_at IS NOT NULL END)`,
+        [
+          claim.id,
+          claim.dispatchId,
+          result.outcome,
+          result.reason,
+          result.ownership ?? null,
+        ],
+      );
+    },
+  };
+}
+
+/** Bind native deliveries to the execution-only PostgreSQL login. */
+export function postgresD1ScheduleLedger(
+  sql: Pick<Pool, "query">,
+): D1DeliveryLedger {
+  return postgresD1Delivery(sql, true);
+}
+
 /** Keep each ledger action in one transaction. The caller owns the dedicated executor connection. */
 export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
   return {
+    ...postgresD1Delivery(sql, false),
     /** Approval is immutable and a second provisioning ID cannot take over the fixture. */
     async authorizeProvisioning(approval) {
       if (
@@ -168,115 +335,10 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
       return rowCount === 1;
     },
 
-    /** Atomically fence a native occurrence and issue or resume the sole dispatch epoch. */
-    async begin(id, delivery) {
-      if (
-        !isD1Uuid(id) ||
-        (delivery &&
-          (!/^[0-9a-f]{64}$/.test(delivery.hash) ||
-            !isD1FixtureTimestamp(delivery.scheduledAt)))
-      )
-        return null;
-      const {
-        rows: [row],
-      } = await sql.query<
-        OperationRow & {
-          dispatch_id: string;
-          remaining_ms: number;
-          provisioning_ownership: D1OwnedReceipt | null;
-        }
-      >(
-        // Read eligibility from the locked row version, which can differ from
-        // the statement snapshot after waiting on the old version of the row.
-        // Return the statement-start budget because the caller subtracts the
-        // full query round trip, including the lock wait.
-        `WITH locked AS MATERIALIZED (
-           SELECT * FROM berth_d1.operation WHERE id = $1 FOR UPDATE
-         ), decision AS MATERIALIZED (
-           SELECT locked.*, clock_timestamp() AS checked_at FROM locked
-         ), eligible AS MATERIALIZED (
-           SELECT d.id, p.ownership AS provisioning_ownership
-           FROM decision d LEFT JOIN berth_d1.operation p ON p.id = d.provisioning_id
-           WHERE d.outcome = 'active' AND d.owner_evidence IS NULL
-             AND d.checked_at >= d.opens_at AND d.checked_at <= d.closes_at - interval '1 millisecond'
-             AND (d.provisioning_id IS NULL OR (d.emptiness IS NOT NULL AND p.ownership IS NOT NULL))
-             AND (d.dispatch_id IS NULL OR (d.provisioning_id IS NOT NULL AND d.acknowledged_at IS NOT NULL
-               AND d.request_count = 2 AND d.request_count < d.request_limit))
-             AND ($2::text IS NULL OR (
-               $3::timestamptz >= greatest(d.opens_at, d.authorized_at)
-               AND $3::timestamptz <= d.checked_at
-               AND $3::timestamptz >= d.checked_at - interval '5 minutes'))
-         ), receipt AS (
-           INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at)
-           SELECT $2, id, $3 FROM eligible WHERE $2::text IS NOT NULL
-           ON CONFLICT DO NOTHING
-           RETURNING operation_id
-         ), claim AS (
-           UPDATE berth_d1.operation AS o SET dispatch_id = coalesce(o.dispatch_id, gen_random_uuid())
-           FROM eligible LEFT JOIN receipt ON receipt.operation_id = eligible.id
-           WHERE o.id = eligible.id AND ($2::text IS NULL OR receipt.operation_id IS NOT NULL)
-           RETURNING o.*, eligible.provisioning_ownership
-         )
-         SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - statement_timestamp())) * 1000)::integer AS remaining_ms
-         FROM claim`,
-        [id, delivery?.hash ?? null, delivery?.scheduledAt ?? null],
-      );
-      if (!row || row.remaining_ms < 1) return null;
-      let action: D1Claim["action"] = {
-        kind: "create",
-        allowance: {
-          accountId: row.account_id,
-          plan: "free",
-          expectedName: row.name,
-        },
-      };
-      if (row.provisioning_id !== null) {
-        if (!row.emptiness || !row.provisioning_ownership) return null;
-        action = row.acknowledged_at
-          ? { kind: "verify-delete", ownership: row.provisioning_ownership }
-          : {
-              kind: "delete",
-              ownership: row.provisioning_ownership,
-              proof: row.emptiness,
-            };
-      }
-      return {
-        id,
-        dispatchId: row.dispatch_id,
-        remainingMilliseconds: row.remaining_ms,
-        action,
-      };
-    },
-
-    /** Charge the exact outgoing request before I/O while expiry, accounting and duplicate checks share a row lock. */
-    async reserve(claim, kind) {
-      const { rowCount } = await sql.query(
-        `WITH ${lockOperation}, charge AS (
-           UPDATE berth_d1.operation SET request_count = request_count + 1
-           FROM decision
-           WHERE id = locked_id AND dispatch_id = $2 AND owner_evidence IS NULL AND request_count < request_limit
-             AND CASE WHEN $3 = 'reconcile-get' THEN
-               provisioning_id IS NULL AND outcome IN ('active', 'needs-reconciliation')
-               AND request_count = 2 AND checked_at < closes_at + interval '1 hour'
-             ELSE outcome = 'active' AND checked_at >= opens_at AND checked_at < closes_at
-               AND request_count = CASE WHEN provisioning_id IS NULL THEN
-                 CASE $3 WHEN 'inventory' THEN 0 WHEN 'create' THEN 1 END
-               ELSE CASE $3 WHEN 'get' THEN 0 WHEN 'delete' THEN 1
-                 WHEN 'inventory' THEN CASE WHEN acknowledged_at IS NOT NULL THEN 2 END END END
-             END
-           RETURNING id, request_count, checked_at
-         )
-         INSERT INTO berth_d1.request (operation_id, ordinal, kind, reserved_at)
-         SELECT id, request_count, $3, checked_at FROM charge`,
-        [claim.id, claim.dispatchId, kind],
-      );
-      return rowCount === 1;
-    },
-
     /** Bind the confirmed UUID to the original reserved CREATE and reject any superseded settlement. */
     async confirmCreation(proof) {
       const { rowCount } = await sql.query(
-        `WITH ${lockOperation}
+        `WITH ${lockOperation()}
          UPDATE berth_d1.operation AS o
            SET outcome = 'succeeded', reason = 'synthetic-correlated-create', settled_at = checked_at,
                ownership = ($3::jsonb->'target') || jsonb_build_object('source', 'synthetic-correlated-create'),
@@ -292,43 +354,6 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
         [proof.operationId, proof.dispatchId, proof],
       );
       return rowCount === 1;
-    },
-
-    /** A later authenticated listing can verify removal only after a scoped DELETE acknowledgment. */
-    async acknowledgeDelete(claim) {
-      const { rowCount } = await sql.query(
-        `WITH ${lockOperation}
-         UPDATE berth_d1.operation SET acknowledged_at = checked_at
-         FROM decision
-         WHERE id = locked_id AND dispatch_id = $2 AND provisioning_id IS NOT NULL
-           AND outcome = 'active' AND acknowledged_at IS NULL AND owner_evidence IS NULL
-           AND request_count = 2 AND checked_at < closes_at`,
-        [claim.id, claim.dispatchId],
-      );
-      return rowCount === 1;
-    },
-
-    /** Discard expired or superseded callbacks rather than replacing newer durable evidence. */
-    async settle(claim, result) {
-      await sql.query(
-        `WITH ${lockOperation}
-         UPDATE berth_d1.operation SET outcome = $3, reason = $4, ownership = $5, settled_at = checked_at
-         FROM decision
-         WHERE id = locked_id AND dispatch_id = $2 AND outcome = 'active' AND owner_evidence IS NULL
-           AND checked_at < closes_at
-           AND ($3 <> 'succeeded' OR CASE WHEN provisioning_id IS NULL THEN
-             request_count >= 2 AND $5::jsonb->>'source' = 'create-response'
-               AND $5::jsonb->>'accountId' = account_id AND $5::jsonb->>'name' = name
-               AND $5::jsonb->>'uuid' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-             ELSE request_count = 3 AND acknowledged_at IS NOT NULL END)`,
-        [
-          claim.id,
-          claim.dispatchId,
-          result.outcome,
-          result.reason,
-          result.ownership ?? null,
-        ],
-      );
     },
 
     /** Read the operation projection and request ledger from one snapshot. */
