@@ -106,12 +106,32 @@ counts unchanged. A new eligible occurrence can charge the single final
 listing after a saved DELETE acknowledgment, within the original epoch and
 request budget.
 
-The disposable executor login still supports the fixture's approval operations.
-A separately qualified schedule-only login is required for deployment. The
-existing [Neon proof](d1-neon-schedule-evidence.md) qualified gateway
-attestation and retry behavior without D1 access. The replay fence and
-interrupted DELETE continuation were verified locally. The partial/no-go verdict
-and OCI #210 hold remain in force.
+Install `sql/d1-scheduler.sql` once after `sql/d1-lifecycle.sql`, including the
+schedule receipt table. Use the owner of the disposable schema and its tables
+with authority to create a role. The additive transaction preserves existing
+approvals, requests and receipts. It creates `berth_d1_scheduler` with
+`NOLOGIN`, no password and no role membership. The loopback integration fixture
+enables LOGIN with a generated credential for the lifetime of the test. The
+fixture executor still approves and reads operations. The independent evidence
+login still submits cleanup proof through its own routine.
+
+The native candidate must connect as `berth_d1_scheduler`. The claim checks
+both `current_user` and `session_user` in the same statement that locks the
+operation, appends the receipt and issues the epoch. Membership in either
+fixture role, direct access to the underlying approval rows, approval insertion
+privileges or access to the owner intake routine also closes the claim path.
+The scheduler can read the approval and the presence of owner removal evidence,
+update execution progress and append reservations and receipts. PostgreSQL
+preserves the approved target and a recorded ownership receipt and DELETE
+acknowledgment. The ledger adapter enforces request order, epoch and expiry
+for legitimate execution progress.
+
+Any future deployment needs a separately provisioned secret for a direct
+scheduler login and a separate, qualified provider transport. The existing
+[Neon proof](d1-neon-schedule-evidence.md) qualified gateway attestation and retry
+behavior without D1 access. The durable replay fence and interrupted DELETE
+continuation have local PostgreSQL coverage. The partial/no-go verdict and OCI
+#210 hold remain in force.
 
 ## Local owner journey
 

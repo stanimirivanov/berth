@@ -166,18 +166,22 @@ export interface D1Settlement {
   readonly ownership?: D1CreateReceipt;
 }
 
-/** The application owns permission to open an operation, charge requests, and read its projections. */
-export interface D1LifecycleLedger {
-  authorizeProvisioning(approval: D1ProvisioningApproval): Promise<boolean>;
-  authorizeTeardown(approval: D1TeardownApproval): Promise<boolean>;
+/** Delivery uses a preapproved operation and durably charges each provider request. */
+export interface D1DeliveryLedger {
   begin(id: string, delivery?: D1ScheduledDelivery): Promise<D1Claim | null>;
   reserve(
     claim: Pick<D1Claim, "id" | "dispatchId">,
     kind: D1ReservedRequest["kind"],
   ): Promise<boolean>;
-  confirmCreation(proof: D1CorrelatedCreation): Promise<boolean>;
   acknowledgeDelete(claim: D1Claim): Promise<boolean>;
   settle(claim: D1Claim, result: D1Settlement): Promise<void>;
+}
+
+/** The fixture also opens approvals, reconciles CREATE, and reads the full projections. */
+export interface D1LifecycleLedger extends D1DeliveryLedger {
+  authorizeProvisioning(approval: D1ProvisioningApproval): Promise<boolean>;
+  authorizeTeardown(approval: D1TeardownApproval): Promise<boolean>;
+  confirmCreation(proof: D1CorrelatedCreation): Promise<boolean>;
   history(id: string): Promise<D1History | null>;
   inventory(): Promise<readonly D1InventoryEntry[]>;
 }
@@ -195,6 +199,7 @@ export function d1Lifecycle(
       ledger.authorizeTeardown(approval),
     history: (id: string) => ledger.history(id),
     inventory: () => ledger.inventory(),
+    ...d1Delivery(ledger, provider),
 
     /** Resolve possible CREATE using independent positive correlation and a charged exact-UUID GET. */
     async reconcileCreation(id: string): Promise<boolean> {
@@ -235,8 +240,13 @@ export function d1Lifecycle(
       );
       return reading.kind === "present" && ledger.confirmCreation(proof);
     },
+  };
+}
 
-    /** Claim a schedule delivery once, retaining every possible send before it reaches the transport. */
+/** Use only the execution capability to retain every possible send before dispatch. */
+export function d1Delivery(ledger: D1DeliveryLedger, provider: D1Management) {
+  return {
+    /** Claim the operation before invoking the provider and using its original request budget. */
     async deliver(id: string, delivery?: D1ScheduledDelivery): Promise<void> {
       const startedAt = performance.now();
       const claim = await ledger.begin(id, delivery);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { after, before, beforeEach, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -43,7 +43,14 @@ const administrator = new pg.Pool({
 const executor = new pg.Pool({ ...config, user: "berth_d1_executor" });
 const ledger = postgresD1Ledger(executor);
 const owner = new pg.Pool({ ...config, user: "berth_d1_owner_evidence" });
+const schedulerConfig = {
+  ...config,
+  user: "berth_d1_scheduler",
+  password: randomBytes(32).toString("base64url"),
+};
+const scheduler = new pg.Pool(schedulerConfig);
 let installed = false;
+let schedulerInstalled = false;
 
 before(async () => {
   const schema = await readFile(
@@ -55,6 +62,46 @@ before(async () => {
   await administrator.query(
     "ALTER ROLE berth_d1_executor WITH LOGIN PASSWORD 'berth-test-only'; ALTER ROLE berth_d1_owner_evidence WITH LOGIN PASSWORD 'berth-test-only'",
   );
+  const existingApproval = provision();
+  assert.equal(await ledger.authorizeProvisioning(existingApproval), true);
+  const existingOccurrence = await nextOccurrence();
+  await executor.query(
+    "INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at) VALUES ($1, $2, $3)",
+    ["a".repeat(64), existingApproval.id, existingOccurrence],
+  );
+  const approvalBeforeInstall = await ledger.history(existingApproval.id);
+  const receiptsBeforeInstall = await scheduledReceipts();
+  const scheduleRole = await readFile(
+    new URL("../../../sql/d1-scheduler.sql", import.meta.url),
+    "utf8",
+  );
+  await administrator.query(scheduleRole);
+  schedulerInstalled = true;
+  assert.deepEqual(
+    await ledger.history(existingApproval.id),
+    approvalBeforeInstall,
+  );
+  assert.deepEqual(await scheduledReceipts(), receiptsBeforeInstall);
+  const { rows } = await administrator.query(`
+    SELECT rolcanlogin, rolinherit, rolsuper, rolcreatedb, rolcreaterole,
+      rolreplication, rolbypassrls, rolpassword IS NULL AS password_unset
+    FROM pg_catalog.pg_authid WHERE rolname = 'berth_d1_scheduler'
+  `);
+  assert.deepEqual(rows, [
+    {
+      rolcanlogin: false,
+      rolinherit: false,
+      rolsuper: false,
+      rolcreatedb: false,
+      rolcreaterole: false,
+      rolreplication: false,
+      rolbypassrls: false,
+      password_unset: true,
+    },
+  ]);
+  await administrator.query(
+    `ALTER ROLE berth_d1_scheduler WITH LOGIN PASSWORD ${pg.escapeLiteral(schedulerConfig.password)}`,
+  );
 });
 beforeEach(async () => {
   await administrator.query(
@@ -64,10 +111,13 @@ beforeEach(async () => {
 after(async () => {
   await executor.end();
   await owner.end();
+  await scheduler.end();
   if (installed)
     await administrator.query(
       "DROP SCHEMA berth_d1 CASCADE; DROP ROLE berth_d1_executor, berth_d1_owner_evidence",
     );
+  if (schedulerInstalled)
+    await administrator.query("DROP ROLE berth_d1_scheduler");
   await administrator.end();
 });
 
@@ -184,7 +234,7 @@ async function waitForScheduleLock(pid: number, closesAt: string, count = 1) {
   while (Date.now() < Date.parse(closesAt)) {
     const { rows } = await administrator.query<{ waiting: number }>(
       `SELECT count(*)::integer AS waiting FROM pg_stat_activity
-       WHERE usename = 'berth_d1_executor' AND state = 'active'
+       WHERE usename = 'berth_d1_scheduler' AND state = 'active'
          AND wait_event_type = 'Lock'
          AND clock_timestamp() < $2::timestamptz
        HAVING bool_or($1 = ANY(pg_blocking_pids(pid)))`,
@@ -207,6 +257,126 @@ async function rollbackAndRelease(client: pg.PoolClient) {
   }
 }
 
+test("D1 native delivery cannot claim with an administrator connection", async () => {
+  const approval = provision();
+  const { provider, requests } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const before = await app.history(approval.id);
+  const scheduledAt = await nextOccurrence();
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    administrator,
+    provider,
+  );
+  const response = await host.fetch(
+    nativeDelivery("native-wrong-login", scheduledAt),
+  );
+  assert.equal(response.status, 204);
+  assert.equal(await response.text(), "");
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await scheduledReceipts(), []);
+  assert.deepEqual(await app.history(approval.id), before);
+});
+
+test("D1 native delivery rejects SET ROLE from an administrator and separate fixture logins", async () => {
+  const approval = provision();
+  const { provider, requests } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const before = await app.history(approval.id);
+  const at = await nextOccurrence();
+  const binding = { operationId: approval.id, triggerId: neonTrigger };
+  const deliver = (sql: Pick<pg.Pool, "query">) =>
+    hostedD1Schedule(binding, sql, provider).fetch(
+      nativeDelivery("native-wrong-role", at),
+    );
+  const switched = await administrator.connect();
+  try {
+    await switched.query("BEGIN; SET LOCAL ROLE berth_d1_scheduler");
+    assert.deepEqual(
+      (
+        await switched.query(
+          "SELECT current_user AS active, session_user AS login",
+        )
+      ).rows,
+      [{ active: "berth_d1_scheduler", login: "postgres" }],
+    );
+    assert.equal((await deliver(switched)).status, 204);
+  } finally {
+    await rollbackAndRelease(switched);
+  }
+  for (const role of [executor, owner]) {
+    const response = await deliver(role);
+    assert.equal(response.status, 503);
+    assert.equal(await response.text(), "");
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await scheduledReceipts(), []);
+  assert.deepEqual(await app.history(approval.id), before);
+});
+
+test("D1 native delivery closes the scheduler path after approval or owner privilege drift", async () => {
+  const approval = provision();
+  const { provider, requests } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const before = await app.history(approval.id);
+  const at = await nextOccurrence();
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    scheduler,
+    provider,
+  );
+  const deliver = () =>
+    host.fetch(nativeDelivery("native-privilege-drift", at));
+  for (const [grant, revoke] of [
+    [
+      "GRANT berth_d1_executor TO berth_d1_scheduler",
+      "REVOKE berth_d1_executor FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT berth_d1_owner_evidence TO berth_d1_scheduler",
+      "REVOKE berth_d1_owner_evidence FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT INSERT (id) ON berth_d1.operation TO berth_d1_scheduler",
+      "REVOKE INSERT (id) ON berth_d1.operation FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT INSERT (id) ON berth_d1.schedule_operation TO berth_d1_scheduler",
+      "REVOKE INSERT (id) ON berth_d1.schedule_operation FROM berth_d1_scheduler",
+    ],
+    [
+      "GRANT EXECUTE ON FUNCTION berth_d1.record_owner_removal(jsonb) TO berth_d1_scheduler",
+      "REVOKE EXECUTE ON FUNCTION berth_d1.record_owner_removal(jsonb) FROM berth_d1_scheduler",
+    ],
+  ] as const) {
+    await administrator.query(grant);
+    try {
+      assert.equal((await deliver()).status, 204);
+      assert.deepEqual(requests, [], grant);
+      assert.deepEqual(await scheduledReceipts(), [], grant);
+      assert.deepEqual(await app.history(approval.id), before, grant);
+    } finally {
+      await administrator.query(revoke);
+    }
+  }
+  assert.equal((await deliver()).status, 204);
+  assert.deepEqual(requests, [
+    `GET ${collection}?page=1&per_page=10`,
+    `POST ${collection}`,
+  ]);
+  assert.equal((await scheduledReceipts()).length, 1);
+  assert.equal((await app.history(approval.id))?.outcome, "succeeded");
+});
+
 test("D1 native schedule scopes an attested delivery to one approved operation across concurrent hosts and restart", async () => {
   const approval = { ...provision(), requestLimit: 2 };
   const created = Promise.withResolvers<void>();
@@ -226,11 +396,11 @@ test("D1 native schedule scopes an attested delivery to one approved operation a
       sql,
       provider,
     );
-  const second = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  const second = new pg.Pool(schedulerConfig);
   let running: Promise<Response> | undefined;
   const id = "native-create-occurrence";
   try {
-    const host = compose(executor);
+    const host = compose(scheduler);
     for (const [status, request] of [
       [401, nativeDelivery(id, scheduledAt, { header: null })],
       [400, nativeDelivery(id, scheduledAt, { header: "different-id" })],
@@ -263,7 +433,7 @@ test("D1 native schedule scopes an attested delivery to one approved operation a
         operationId: randomUUID(),
         triggerId: neonTrigger,
       },
-      executor,
+      scheduler,
       provider,
     );
     assert.equal(
@@ -304,7 +474,7 @@ test("D1 native schedule scopes an attested delivery to one approved operation a
     await second.end();
   }
   assert.equal((await running)?.status, 204);
-  const restarted = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  const restarted = new pg.Pool(schedulerConfig);
   try {
     assert.equal(
       (await compose(restarted).fetch(nativeDelivery(id, scheduledAt))).status,
@@ -343,7 +513,7 @@ test("D1 native scheduling checks expiry after the database lock and leaves inel
   const scheduledAt = await nextOccurrence();
   const host = hostedD1Schedule(
     { operationId: approval.id, triggerId: neonTrigger },
-    executor,
+    scheduler,
     provider,
   );
   const holder = await administrator.connect();
@@ -390,7 +560,7 @@ test("D1 native scheduling dispatches CREATE when contention consumes most of th
   const scheduledAt = await nextOccurrence();
   const host = hostedD1Schedule(
     { operationId: approval.id, triggerId: neonTrigger },
-    executor,
+    scheduler,
     provider,
   );
   const holder = await administrator.connect();
@@ -411,7 +581,7 @@ test("D1 native scheduling dispatches CREATE when contention consumes most of th
     await delay(Math.max(0, Date.parse(approval.closesAt) - Date.now() - 800));
     const { rowCount } = await holder.query(
       `SELECT pid FROM pg_stat_activity
-       WHERE usename = 'berth_d1_executor' AND wait_event_type = 'Lock'
+       WHERE usename = 'berth_d1_scheduler' AND wait_event_type = 'Lock'
          AND $1 = ANY(pg_blocking_pids(pid))
          AND $2::timestamptz - clock_timestamp()
            BETWEEN interval '1 millisecond' AND clock_timestamp() - query_start`,
@@ -455,7 +625,7 @@ test("D1 leaves the receipt uncharged when the contended operation becomes ineli
   const scheduledAt = await nextOccurrence();
   const host = hostedD1Schedule(
     { operationId: approval.id, triggerId: neonTrigger },
-    executor,
+    scheduler,
     provider,
   );
   const holder = await administrator.connect();
@@ -511,7 +681,7 @@ test("D1 bounds schedule age independently of the approved operation window", as
   );
   const host = hostedD1Schedule(
     { operationId: approval.id, triggerId: neonTrigger },
-    executor,
+    scheduler,
     provider,
   );
   for (const age of [500_000, 360_000]) {
@@ -669,6 +839,113 @@ test("D1 receipt privileges allow only executor insertion and the operation proj
   assert.deepEqual(rows, []);
 });
 
+test("D1 scheduler SQL grants expose only execution of a preapproved operation", async () => {
+  const approval = provision();
+  const { provider } = intercept((_url, method) =>
+    method === "POST" ? success({ name, uuid }) : listing([]),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    scheduler,
+    provider,
+  );
+  assert.equal(
+    (
+      await host.fetch(
+        nativeDelivery("native-sql-control", await nextOccurrence()),
+      )
+    ).status,
+    204,
+  );
+  const before = await app.history(approval.id);
+  assert.equal(before?.outcome, "succeeded");
+  const receipts = await scheduledReceipts();
+  assert.deepEqual(
+    (
+      await scheduler.query(
+        "SELECT operation_id FROM berth_d1.schedule_receipt",
+      )
+    ).rows,
+    [{ operation_id: approval.id }],
+  );
+  assert.deepEqual(
+    (
+      await scheduler.query(
+        "SELECT owner_removal_recorded FROM berth_d1.schedule_operation",
+      )
+    ).rows,
+    [{ owner_removal_recorded: false }],
+  );
+
+  const client = await scheduler.connect();
+  try {
+    for (const [statement, code] of [
+      [
+        "INSERT INTO berth_d1.operation (id) SELECT gen_random_uuid() WHERE false",
+        "42501",
+      ],
+      [
+        "INSERT INTO berth_d1.schedule_operation (id) SELECT gen_random_uuid() WHERE false",
+        "42501",
+      ],
+      [
+        "UPDATE berth_d1.schedule_operation SET id = gen_random_uuid()",
+        "42501",
+      ],
+      [
+        "UPDATE berth_d1.schedule_operation SET provisioning_id = NULL",
+        "42501",
+      ],
+      [
+        "UPDATE berth_d1.schedule_operation SET account_id = 'ffffffffffffffffffffffffffffffff'",
+        "42501",
+      ],
+      ["UPDATE berth_d1.schedule_operation SET name = 'foreign'", "42501"],
+      ["UPDATE berth_d1.schedule_operation SET opens_at = now()", "42501"],
+      ["UPDATE berth_d1.schedule_operation SET closes_at = now()", "42501"],
+      ["UPDATE berth_d1.schedule_operation SET authorized_at = now()", "42501"],
+      ["UPDATE berth_d1.schedule_operation SET request_limit = 3", "42501"],
+      ["UPDATE berth_d1.schedule_operation SET emptiness = '{}'", "42501"],
+      [
+        "UPDATE berth_d1.schedule_operation SET ownership = jsonb_set(ownership, '{uuid}', to_jsonb(gen_random_uuid()))",
+        "23514",
+      ],
+      ["DELETE FROM berth_d1.schedule_operation", "42501"],
+      ["UPDATE berth_d1.schedule_receipt SET scheduled_at = now()", "42501"],
+      ["DELETE FROM berth_d1.schedule_receipt", "42501"],
+      [
+        "SELECT delivery_hash, scheduled_at FROM berth_d1.schedule_receipt",
+        "42501",
+      ],
+      ["UPDATE berth_d1.request SET reserved_at = now()", "42501"],
+      ["DELETE FROM berth_d1.request", "42501"],
+      ["SELECT * FROM berth_d1.request", "42501"],
+      ["SELECT owner_evidence FROM berth_d1.operation", "42501"],
+      ["UPDATE berth_d1.operation SET owner_evidence = '{}'", "42501"],
+      ["SELECT berth_d1.record_owner_removal('{}'::jsonb)", "42501"],
+      ["SET ROLE berth_d1_executor", "42501"],
+      ["SET ROLE berth_d1_owner_evidence", "42501"],
+      ["CREATE SCHEMA berth_d1_other", "42501"],
+      ["CREATE TABLE berth_d1.abuse (id uuid)", "42501"],
+      ["CREATE ROLE berth_d1_other", "42501"],
+      ["ALTER ROLE berth_d1_executor SET statement_timeout = '1s'", "42501"],
+    ] as const) {
+      await client.query("BEGIN");
+      try {
+        await assert.rejects(client.query(statement), { code }, statement);
+      } finally {
+        await client.query("ROLLBACK");
+      }
+    }
+  } finally {
+    client.release();
+  }
+  assert.deepEqual(await app.history(approval.id), before);
+  assert.deepEqual(await scheduledReceipts(), receipts);
+});
+
 /** Teardown needs its own authorization and a dated fixture proof for the owned UUID. */
 function teardown(instanceId: string) {
   const { id, opensAt, closesAt } = provision();
@@ -708,7 +985,22 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
   });
   const app = d1Lifecycle(ledger, provider);
   assert.equal(await app.approveProvisioning(create), true);
-  await app.deliver(create.id);
+  const createAt = await nextOccurrence();
+  const createHost = hostedD1Schedule(
+    { operationId: create.id, triggerId: neonTrigger },
+    scheduler,
+    provider,
+  );
+  assert.equal(
+    (
+      await createHost.fetch(
+        nativeDelivery("native-create-before-delete", createAt),
+      )
+    ).status,
+    204,
+  );
+  const [createReceipt] = await scheduledReceipts();
+  assert.equal(createReceipt?.operation_id, create.id);
   const provisioning = await app.history(create.id);
   const remove = teardown(create.id);
   assert.equal(await app.approveTeardown(remove), true);
@@ -732,7 +1024,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
   `);
   const id = "native-delete-occurrence";
   try {
-    const original = hostedD1Schedule(binding, executor, provider);
+    const original = hostedD1Schedule(binding, scheduler, provider);
     const interrupted = await original.fetch(nativeDelivery(id, scheduledAt));
     assert.equal(interrupted.status, 503);
     assert.equal(await interrupted.text(), "");
@@ -744,12 +1036,22 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
   const acknowledged = await app.history(remove.id);
   assert.ok(acknowledged?.hostedDeletionAcknowledgedAt);
   assert.ok(acknowledged.dispatchId);
+  await assert.rejects(
+    scheduler.query(
+      "UPDATE berth_d1.schedule_operation SET acknowledged_at = NULL WHERE id = $1",
+      [remove.id],
+    ),
+    { code: "23514" },
+  );
   assert.equal(acknowledged.settledAt, null);
   assert.deepEqual(
     acknowledged.requests.map(({ kind }) => kind),
     ["get", "delete"],
   );
-  assert.deepEqual(await scheduledReceipts(), [receipt(id, scheduledAt)]);
+  assert.deepEqual(await scheduledReceipts(), [
+    createReceipt,
+    receipt(id, scheduledAt),
+  ]);
   assert.deepEqual(requests, [
     `GET ${collection}?page=1&per_page=10`,
     `POST ${collection}`,
@@ -762,7 +1064,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
 
   const freshId = "native-delete-next-occurrence";
   const freshAt = await nextOccurrence();
-  const restarted = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  const restarted = new pg.Pool(schedulerConfig);
   let resumed: Promise<Response>[] = [];
   try {
     const host = hostedD1Schedule(binding, restarted, provider);
@@ -772,7 +1074,10 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
     );
     assert.deepEqual(await app.history(remove.id), acknowledged);
     assert.equal(requests.length, 4);
-    assert.deepEqual(await scheduledReceipts(), [receipt(id, scheduledAt)]);
+    assert.deepEqual(await scheduledReceipts(), [
+      createReceipt,
+      receipt(id, scheduledAt),
+    ]);
     const holder = await administrator.connect();
     try {
       await holder.query("BEGIN");
@@ -786,7 +1091,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
       );
       resumed = [
         host.fetch(nativeDelivery(freshId, freshAt)),
-        hostedD1Schedule(binding, executor, provider).fetch(
+        hostedD1Schedule(binding, scheduler, provider).fetch(
           nativeDelivery(freshId, freshAt),
         ),
       ];
@@ -813,6 +1118,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
     );
     assert.equal((await app.history(remove.id))?.settledAt, null);
     assert.deepEqual(await scheduledReceipts(), [
+      createReceipt,
       receipt(id, scheduledAt),
       receipt(freshId, freshAt),
     ]);
@@ -836,6 +1142,7 @@ test("D1 resumes only the final listing for a fresh native occurrence after a co
     `GET ${collection}?page=1&per_page=10`,
   ]);
   assert.deepEqual(await scheduledReceipts(), [
+    createReceipt,
     receipt(id, scheduledAt),
     receipt(freshId, freshAt),
   ]);
@@ -1153,7 +1460,14 @@ test("D1 admits dated independent cleanup through an evidence-only role and pres
   await app.deliver(create.id);
   const remove = teardown(create.id);
   assert.equal(await app.approveTeardown(remove), true);
-  const pending = app.deliver(remove.id);
+  const host = hostedD1Schedule(
+    { operationId: remove.id, triggerId: neonTrigger },
+    scheduler,
+    hosted.provider,
+  );
+  const pending = host.fetch(
+    nativeDelivery("native-owner-cleanup", await nextOccurrence()),
+  );
   await Promise.race([
     runtimeGet.promise,
     pending.then(() => assert.fail("Hosted GET was never dispatched")),
@@ -1286,6 +1600,15 @@ test("D1 admits dated independent cleanup through an evidence-only role and pres
       postgresD1OwnerEvidence(executor).recordRemoval(evidence),
       { code: "42501" },
     );
+    assert.deepEqual(
+      (
+        await scheduler.query(
+          "SELECT owner_removal_recorded FROM berth_d1.schedule_operation WHERE id = $1",
+          [remove.id],
+        )
+      ).rows,
+      [{ owner_removal_recorded: true }],
+    );
     assert.deepEqual(await app.inventory(), []);
     assert.deepEqual(await app.history(remove.id), {
       ...before,
@@ -1297,6 +1620,7 @@ test("D1 admits dated independent cleanup through an evidence-only role and pres
     await pending;
   }
 
+  assert.equal((await pending).status, 204);
   await app.deliver(remove.id);
   const history = await app.history(remove.id);
   assert.equal(history?.outcome, "needs-reconciliation");
