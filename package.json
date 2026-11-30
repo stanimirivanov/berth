@@ -10,6 +10,8 @@
   },
   "packageManager": "pnpm@12.16.1",
   "scripts": {
+    "test:d1-fixture-browser": "pnpm run build && pnpm run build:ui:managed && pnpm run build:ui:read-only && pnpm run build:ui:d1-fixture && pnpm --dir ui exec playwright test --config playwright.d1-fixture.config.ts",
+    "build:ui:d1-fixture": "pnpm --dir ui build:d1-fixture",
     "build": "tsc",
     "typecheck": "tsc --noEmit && pnpm run typecheck:harness && pnpm run typecheck:pages && pnpm run typecheck:playwright",
     "typecheck:pages": "pnpm --dir ui exec tsc -p tsconfig.pages.json",

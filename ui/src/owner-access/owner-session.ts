@@ -10,6 +10,7 @@ import {
   bucketVerificationPath,
   readBucketReviewName,
 } from "./bucket-review-path";
+import { d1OwnerPath } from "./d1-fixture-path";
 import { ownerEvidencePath } from "./owner-evidence-path";
 
 /** Browser access to retained records from a single owner session. */
@@ -299,6 +300,31 @@ export function createOwnerSession(
       : Promise.resolve({ kind: "unavailable" });
   }
 
+  /** Send a fixture-only read or approval through the same verified owner session. */
+  function runD1Fixture<T>(
+    operation: string | null,
+    submission: string | undefined,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    if (
+      d1OwnerPath === null ||
+      status() !== "verified" ||
+      (operation !== null &&
+        (!isOperationId(operation) || submission !== undefined))
+    ) {
+      return Promise.resolve({ kind: "unavailable" });
+    }
+    return protectedRequest(
+      operation === null
+        ? d1OwnerPath
+        : `${d1OwnerPath}?operation=${operation}`,
+      submission,
+      decode,
+      isCurrent,
+    );
+  }
+
   return {
     status,
     canRead,
@@ -307,6 +333,7 @@ export function createOwnerSession(
     onClear,
     read,
     submitAllowanceEvidence,
+    runD1Fixture,
     approveBucket,
     canCancelBucket,
     cancelBucket,

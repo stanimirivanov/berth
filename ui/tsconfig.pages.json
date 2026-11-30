@@ -10,5 +10,9 @@
     "lib": ["ES2022", "WebWorker"],
     "types": []
   },
-  "include": ["edge/**/*.ts", "functions/**/*.ts"]
+  "include": [
+    "edge/**/*.ts",
+    "functions/**/*.ts",
+    "tests/fixture-pages/**/*.ts"
+  ]
 }

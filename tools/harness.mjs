@@ -415,6 +415,10 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
   "contracts/inventory.ts": ["contracts/history-fields.js"],
   "contracts/oci-storage.ts": [],
   "contracts/retry-timing.ts": ["contracts/history-fields.js"],
+  "ui/contracts/d1-fixture.ts": [
+    "contracts/history-fields.js",
+    "ui/contracts/history-fields.js",
+  ],
 });
 const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/bucket-review-path.ts": "contracts/bucket-review-path.js",
@@ -425,9 +429,9 @@ const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts)\/|contracts\/(?:bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
 const serverSource =
-  /^(?:(?:src|scripts|tools|ui\/(?:edge|functions))(?:\/|$)|neon(?:\.[jt]s)?$)/;
+  /^(?:(?:src|scripts|tools|ui\/(?:edge|functions|tests\/fixture-pages))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;
 const angularFeaturePath = /^ui\/src\/(?<owner>[^/]+)\/(?<module>.+)$/;
 const angularPrivateLayer =

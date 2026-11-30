@@ -16,6 +16,7 @@ import { MatInputModule } from "@angular/material/input";
 import { MatProgressBarModule } from "@angular/material/progress-bar";
 import { ActivatedRoute, RouterLink } from "@angular/router";
 import { isInventoryCursor } from "../../contracts/inventory";
+import { D1FixturePanel } from "../d1-fixture/d1-fixture-panel";
 import { OWNER_SESSION } from "../owner-access/owner-session";
 import { BucketReviewPanel } from "./bucket-review/bucket-review-panel";
 import { BucketTeardownPanel } from "./bucket-teardown/bucket-teardown-panel";
@@ -32,6 +33,7 @@ import { UsageStore } from "./usage-store";
 @Component({
   selector: "berth-infrastructure",
   imports: [
+    D1FixturePanel,
     BucketReviewPanel,
     BucketTeardownPanel,
     DatePipe,
