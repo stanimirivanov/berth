@@ -102,11 +102,24 @@ function projectHistory(
   };
 }
 
+/** Match qualification timestamps inside the restricted claim routine. */
+interface ScheduleQualification {
+  readonly cutoff: string;
+  readonly priorOccurrence: string | null;
+}
+
 /** Map locked execution results for both the guarded scheduler and the legacy fixture executor. */
 function postgresD1Delivery(
   sql: Pick<Pool, "query">,
   scheduled: boolean,
+  qualification?: ScheduleQualification,
 ): D1DeliveryLedger {
+  const scheduleClaim = qualification
+    ? "SELECT * FROM berth_d1.begin_schedule($1, $2, $3, $4, $5)"
+    : "SELECT * FROM berth_d1.begin_schedule($1, $2, $3)";
+  const qualificationValues = qualification
+    ? [qualification.cutoff, qualification.priorOccurrence]
+    : [];
   return {
     /** Atomically fence a native occurrence and issue or resume the sole dispatch epoch. */
     async begin(id, delivery) {
@@ -135,7 +148,7 @@ function postgresD1Delivery(
         }
       >(
         delivery
-          ? "SELECT * FROM berth_d1.begin_schedule($1, $2, $3)"
+          ? scheduleClaim
           : // Read eligibility from the locked row version after any wait. The
             // caller subtracts the full query round trip from the initial budget.
             `WITH locked AS MATERIALIZED (
@@ -160,7 +173,9 @@ function postgresD1Delivery(
          )
          SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - statement_timestamp())) * 1000)::integer AS remaining_ms
          FROM claim`,
-        delivery ? [id, delivery.hash, delivery.scheduledAt] : [id],
+        delivery
+          ? [id, delivery.hash, delivery.scheduledAt, ...qualificationValues]
+          : [id],
       );
       if (!row || row.remaining_ms < 1) return null;
       let action: D1Claim["action"] = {
@@ -265,11 +280,12 @@ function postgresD1Delivery(
   };
 }
 
-/** Bind native deliveries to the execution-only PostgreSQL login. */
+/** Bind native deliveries to the execution-only login and optionally require the exact qualification cutoff and prior tick. */
 export function postgresD1ScheduleLedger(
   sql: Pick<Pool, "query">,
+  qualification?: ScheduleQualification,
 ): D1DeliveryLedger {
-  return postgresD1Delivery(sql, true);
+  return postgresD1Delivery(sql, true, qualification);
 }
 
 /** Keep each ledger action in one transaction. The caller owns the dedicated executor connection. */

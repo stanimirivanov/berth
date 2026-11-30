@@ -223,6 +223,33 @@ test("the exact D1 qualification ZIP durably rejects A replay and performs only 
   assert.equal((await wrongEpoch.fetch(occurrenceA())).status, 204);
   assert.deepEqual(await evidence(), initial);
 
+  await administrator.query(
+    "UPDATE berth_d1.operation SET closes_at = $2::timestamptz + interval '1 microsecond' WHERE id = $1",
+    [id, times.cutoff],
+  );
+  const wrongCutoff = await handler.fetch(occurrenceA());
+  assert.equal(wrongCutoff.status, 204);
+  assert.equal(wrongCutoff.headers.get("retry-after"), null);
+  assert.deepEqual(await evidence(), initial);
+  await administrator.query(
+    "UPDATE berth_d1.operation SET closes_at = $2 WHERE id = $1",
+    [id, times.cutoff],
+  );
+
+  const wrongPriorHash = "9".repeat(64);
+  await administrator.query(
+    `INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at)
+    VALUES ($1, $2, $3::timestamptz + interval '1 microsecond')`,
+    [wrongPriorHash, id, times.first],
+  );
+  const beforeWrongPrior = await evidence();
+  assert.equal((await handler.fetch(occurrenceB())).status, 204);
+  assert.deepEqual(await evidence(), beforeWrongPrior);
+  await administrator.query(
+    "DELETE FROM berth_d1.schedule_receipt WHERE delivery_hash = $1",
+    [wrongPriorHash],
+  );
+
   const first = await handler.fetch(occurrenceA());
   assert.equal(first.status, 503);
   assert.equal(first.headers.get("retry-after"), "3");
@@ -272,9 +299,9 @@ test("the exact D1 qualification ZIP durably rejects A replay and performs only 
       reason: "verified-removal",
     },
   });
-  const events = log.mock.calls.map(({ arguments: [message] }) =>
-    JSON.parse(message),
-  );
+  const events = log.mock.calls
+    .map(({ arguments: [message] }) => JSON.parse(message))
+    .filter((event) => event.d1Qualification !== "binding-validated");
   const evidenceEvent = (
     d1Qualification: string,
     digest: string,
@@ -287,10 +314,11 @@ test("the exact D1 qualification ZIP durably rejects A replay and performs only 
   assert.deepEqual(events, [
     evidenceEvent("first-no-claim", "qualification-a", times.first),
     evidenceEvent("first-no-claim", "qualification-a", times.first),
+    evidenceEvent("first-no-claim", "qualification-a", times.first),
     evidenceEvent("first-receipt-committed", "qualification-a", times.first),
     evidenceEvent("first-no-claim", "qualification-a", times.first),
     evidenceEvent("first-no-claim", "new-id-for-a", times.first),
     evidenceEvent("synthetic-inventory", "qualification-b", times.second),
   ]);
-  assert.deepEqual(attempts, { hosted: 8, rejected: 0 });
+  assert.deepEqual(attempts, { hosted: 10, rejected: 0 });
 });

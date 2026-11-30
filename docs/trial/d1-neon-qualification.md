@@ -44,16 +44,18 @@ pnpm check:fast
 pnpm check
 ```
 
-The fixture's network authentication must use SCRAM. `test:d1-lifecycle-db`
-checks the scheduler grants and runs the emitted qualification handler against a
-local authentication fixture. It rejects plain SCRAM and an untrusted
-certificate and reaches SQL only after a verified SCRAM-PLUS exchange. Public
-request tests simulate the Neon gateway by stripping incoming `X-Neon-*`
-headers. The builder fixes the ZIP timestamp so a reproducible build can match
-the hash reported by the handler tests. `test:d1-neon-qualification-db` requires both a disposable loopback port
-and its certificate. It remaps only the fixture hostname's TCP destination to
-that port, preserving hostname verification and SCRAM channel binding. It loads
-the exact ZIP entry and uses fresh scheduler sessions against real PostgreSQL.
+The fixture's network authentication must use SCRAM. CI runs
+`test:d1-lifecycle-db` for scheduler grants and exact locked timestamp checks
+on PostgreSQL. That suite also loads the emitted qualification handler to check
+startup binding fingerprints and exercise a local authentication fixture. It
+rejects plain SCRAM and an untrusted certificate and reaches SQL only after a
+verified SCRAM-PLUS exchange. Public request tests simulate the Neon gateway by
+stripping incoming `X-Neon-*` headers. The builder fixes the ZIP timestamp so a
+reproducible build can match the hash reported by the handler tests. Run
+`test:d1-neon-qualification-db` locally for the combined exact ZIP and real
+PostgreSQL replay proof over TLS. It requires the loopback port and certificate
+above and remaps only the fixture hostname's TCP destination, preserving
+hostname verification and SCRAM channel binding. It opens fresh scheduler sessions.
 Run the two DB suites sequentially because each owns the same disposable schema
 and roles. Remove the disposable container and temporary TLS files after use.
 
@@ -62,8 +64,10 @@ operation and one preexisting dispatch UUID. A returns `503` with `Retry-After:
 3` after its receipt commits, with the two seeded charges intact. Replaying A
 with the same digest, and offering A with a different digest, leave that snapshot
 unchanged. B adds the sole simulated `inventory` charge and settles the fixture
-as `succeeded` / `verified-removal`. Out-of-order B, expired delivery and
-attachment drift leave the snapshot unchanged. These observations establish
+as `succeeded` / `verified-removal`. Out-of-order B, an unrelated earlier receipt,
+expired delivery and attachment drift leave the snapshot unchanged. PostgreSQL
+matches the actual approval cutoff and the sole prior A receipt for B at full
+timestamp precision while holding the approval lock. These observations establish
 local packaging, PostgreSQL and replay behavior. Native gateway attestation,
 Neon injection, automatic retry timing, plan allowance and hosted cleanup
 require separately authorized evidence.
@@ -135,10 +139,10 @@ the shutdown deadline.
    the exact private submitted values, branch destination and archive hash. Check
    the returned deployment ID and its active status, then allow the documented
    overlap of roughly one minute during which the previous deployment can still
-   serve traffic. Confirm the armed public `401` probes below after the overlap.
-   Record the secret check and both overrides without retaining the password or
-   URL. Reconfirm the disabled trigger readback from step 3. If any value,
-   destination or active state is uncertain, stop. [Neon branch-scoped variables and overrides](https://neon.com/docs/compute/functions/environment-variables),
+   serve traffic. After the overlap, require the public denial probes and the
+   matching live startup fingerprint described below. Record the private
+   credential check and both inert overrides. Reconfirm the disabled trigger
+   readback from step 3. If any value, destination or active state is uncertain, stop. [Neon branch-scoped variables and overrides](https://neon.com/docs/compute/functions/environment-variables),
    [Neon deployment states](https://neon.com/docs/compute/functions/deploy#deployment-states)
 
 | Binding | Owner-supplied value |
@@ -154,6 +158,61 @@ the shutdown deadline.
 | `BERTH_D1_QUALIFICATION_FIRST_AT` | Approved UTC tick A. |
 | `BERTH_D1_QUALIFICATION_SECOND_AT` | Approved UTC tick B. |
 | `BERTH_D1_QUALIFICATION_CUTOFF` | Approved exclusive Function and SQL cutoff. |
+
+### Active binding readback
+
+Compute the expected SHA-256 from the private JSON object actually submitted
+as the full deployment's `environment` field. Set `PRIVATE_DEPLOYMENT_ENV_JSON`
+to its protected local file path. The command hashes the UTF-8 bytes of one
+ordered JSON array and prints only its digest.
+
+```bash
+node --input-type=module - "$PRIVATE_DEPLOYMENT_ENV_JSON" <<'NODE'
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const names = [
+  "DATABASE_URL",
+  "DATABASE_URL_UNPOOLED",
+  "BERTH_D1_QUALIFICATION_BRANCH_ID",
+  "BERTH_D1_QUALIFICATION_ENDPOINT",
+  "BERTH_D1_QUALIFICATION_OPERATION_ID",
+  "BERTH_D1_QUALIFICATION_DISPATCH_ID",
+  "BERTH_D1_QUALIFICATION_TRIGGER_ID",
+  "BERTH_D1_QUALIFICATION_FIRST_AT",
+  "BERTH_D1_QUALIFICATION_SECOND_AT",
+  "BERTH_D1_QUALIFICATION_CUTOFF",
+];
+
+try {
+  const submitted = JSON.parse(readFileSync(process.argv[2], "utf8"));
+  const values = names.map((name) => submitted[name]);
+  if (
+    values.some((value) => typeof value !== "string" || value.length === 0) ||
+    values[0] !== "berth-d1-disabled" ||
+    values[1] !== "berth-d1-disabled"
+  ) throw Error();
+  console.log(createHash("sha256").update(JSON.stringify(values)).digest("hex"));
+} catch {
+  console.error("Could not read the approved nonsecret deployment bindings.");
+  process.exitCode = 1;
+}
+NODE
+```
+
+The two generic URL variables must contain the inert literal. The private
+database URL and password are excluded from the fingerprint. The startup
+diagnostic is emitted only after the injected branch matches the expected
+branch and the complete environment passes validation. A private restricted
+session separately verifies the scheduler credentials and denials.
+
+After propagation and both public `401` probes, verify the live Function logs
+for the exact branch, slug and active deployment ID. Require a startup entry
+from that deployment with `d1Qualification: "binding-validated"` and
+`bindingSha256` equal to the expected digest. Record the active ID and matching
+digest and stop on missing, stale or mismatched evidence. The `401` responses
+establish public denial. The scoped startup log establishes the exact nonsecret
+values independently. Complete both checks while the trigger is disabled.
 
 ### Restricted-session probes
 
@@ -176,6 +235,7 @@ SELECT count(*) FROM berth_d1.begin_schedule(
 SELECT * FROM berth_d1.operation;
 SELECT * FROM berth_d1.request;
 SELECT delivery_hash FROM berth_d1.schedule_receipt;
+SELECT scheduled_at FROM berth_d1.schedule_receipt;
 UPDATE berth_d1.operation SET request_limit = request_limit WHERE false;
 DELETE FROM berth_d1.schedule_receipt WHERE false;
 SELECT berth_d1.record_owner_removal('{}'::jsonb);
@@ -220,8 +280,9 @@ While the trigger is disabled and the bound artifact active, send an unsigned
 public POST and a separate public POST carrying a forged `X-Neon-Trigger-Invocation-Id`
 and matching v1 envelope for the exact target. Record that the real gateway did
 not admit them and confirm the ledger is unchanged. For the armed build the
-expected result is `401` on both. Use the real native trigger for A and B after
-explicit owner enablement. Confirm `next_run_at` against the plan. Disconnect the
+expected result is `401` on both. Require the active binding readback above
+before proceeding. Use the real native trigger for A and B after explicit
+owner enablement. Confirm `next_run_at` against the plan. Disconnect the
 test browser before enablement if retaining a browser-independent proof.
 [Neon trigger attestation and retry semantics](https://neon.com/docs/compute/functions/triggers/overview)
 

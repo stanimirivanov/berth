@@ -23,7 +23,7 @@ CREATE FUNCTION berth_d1.scheduler_restricted() RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
 AS $function$
 WITH scheduler_routines (oid) AS (VALUES
-  (to_regprocedure('berth_d1.begin_schedule(uuid,text,timestamptz)')),
+  (to_regprocedure('berth_d1.begin_schedule(uuid,text,timestamptz,timestamptz,timestamptz)')),
   (to_regprocedure('berth_d1.reserve_schedule_request(uuid,uuid,text)')),
   (to_regprocedure('berth_d1.acknowledge_schedule_delete(uuid,uuid)')),
   (to_regprocedure('berth_d1.settle_schedule(uuid,uuid,text,text,jsonb)'))
@@ -97,7 +97,8 @@ END;
 $function$;
 REVOKE ALL ON FUNCTION berth_d1.lock_schedule_operation(uuid) FROM PUBLIC;
 
-CREATE FUNCTION berth_d1.begin_schedule(approval_id uuid, receipt_hash text, occurrence_at timestamptz)
+CREATE FUNCTION berth_d1.begin_schedule(approval_id uuid, receipt_hash text, occurrence_at timestamptz,
+  expected_cutoff timestamptz DEFAULT NULL, expected_prior_occurrence timestamptz DEFAULT NULL)
 RETURNS TABLE (account_id text, name text, provisioning_id uuid, dispatch_id uuid,
   emptiness jsonb, acknowledged_at timestamptz, remaining_ms integer, provisioning_ownership jsonb)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -109,6 +110,7 @@ DECLARE
   epoch uuid;
 BEGIN
   IF approval.id IS NULL OR checked_at < approval.opens_at OR checked_at > approval.closes_at - interval '1 millisecond'
+    OR (expected_cutoff IS NOT NULL AND approval.closes_at IS DISTINCT FROM expected_cutoff)
     OR receipt_hash IS NULL OR receipt_hash !~ '^[0-9a-f]{64}$' OR occurrence_at IS NULL
     OR occurrence_at < greatest(approval.opens_at, approval.authorized_at)
     OR occurrence_at > checked_at OR occurrence_at < checked_at - interval '5 minutes'
@@ -123,6 +125,12 @@ BEGIN
     IF approval.emptiness IS NULL OR owned IS NULL THEN RETURN; END IF;
   END IF;
 
+  -- Only qualification B requires one prior receipt of the exact approved A tick.
+  IF expected_prior_occurrence IS NOT NULL AND NOT EXISTS (
+    SELECT FROM berth_d1.schedule_receipt r WHERE r.operation_id = approval_id
+    GROUP BY r.operation_id HAVING count(*) = 1 AND min(r.scheduled_at) = expected_prior_occurrence
+  ) THEN RETURN; END IF;
+
   INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at)
   VALUES (receipt_hash, approval_id, occurrence_at) ON CONFLICT DO NOTHING;
   IF NOT FOUND THEN RETURN; END IF;
@@ -135,7 +143,7 @@ BEGIN
     floor(extract(epoch FROM (approval.closes_at - statement_timestamp())) * 1000)::integer, owned;
 END;
 $function$;
-REVOKE ALL ON FUNCTION berth_d1.begin_schedule(uuid, text, timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION berth_d1.begin_schedule(uuid, text, timestamptz, timestamptz, timestamptz) FROM PUBLIC;
 
 -- The remaining commands advance only the active, in-window execution epoch
 -- of a claimed native occurrence. Fixture reconciliation stays with its own
@@ -244,7 +252,7 @@ END;
 $function$;
 REVOKE ALL ON FUNCTION berth_d1.settle_schedule(uuid, uuid, text, text, jsonb) FROM PUBLIC;
 
-GRANT EXECUTE ON FUNCTION berth_d1.begin_schedule(uuid, text, timestamptz),
+GRANT EXECUTE ON FUNCTION berth_d1.begin_schedule(uuid, text, timestamptz, timestamptz, timestamptz),
   berth_d1.reserve_schedule_request(uuid, uuid, text), berth_d1.acknowledge_schedule_delete(uuid, uuid),
   berth_d1.settle_schedule(uuid, uuid, text, text, jsonb) TO berth_d1_scheduler;
 

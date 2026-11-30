@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Client } from "pg";
 import type { D1Management } from "../application/d1/contract.ts";
 import {
@@ -42,7 +43,7 @@ function isAcknowledgedFixture(claim: D1Claim, binding: Binding) {
     isD1FixtureTimestamp(action.proof.observedAt) &&
     action.proof.observedAt <= binding.first &&
     isD1FixtureTimestamp(action.proof.writeExcludedUntil) &&
-    Date.parse(action.proof.writeExcludedUntil) === binding.cutoff &&
+    action.proof.writeExcludedUntil === binding.cutoff &&
     scope.accountId === target.accountId &&
     scope.name === target.name
   );
@@ -99,12 +100,14 @@ function qualificationBinding(env: NodeJS.ProcessEnv) {
       return;
 
     return {
+      branch,
       operationId,
       dispatchId,
       triggerId,
       first,
       second,
-      cutoff: Date.parse(cutoff),
+      cutoff,
+      cutoffMilliseconds: Date.parse(cutoff),
       endpoint,
       password: decodeURIComponent(url.password),
     };
@@ -156,11 +159,14 @@ async function claimOccurrence(
   db: Client,
   binding: Binding,
   delivery: D1ScheduledDelivery,
-  expectedReceipts: 1 | 2,
+  first: boolean,
 ) {
-  const { operationId: id, cutoff } = binding;
+  const { operationId: id, cutoffMilliseconds: cutoff } = binding;
   if (Date.now() >= cutoff) return null;
-  const ledger = postgresD1ScheduleLedger(db);
+  const ledger = postgresD1ScheduleLedger(db, {
+    cutoff: binding.cutoff,
+    priorOccurrence: first ? null : binding.first,
+  });
   await db.query("BEGIN");
   let committed = false;
   try {
@@ -171,15 +177,17 @@ async function claimOccurrence(
       Date.now() >= cutoff
     )
       return null;
-    const {
-      rows: [receipt],
-    } = await db.query<{ count: number }>(
-      "SELECT count(operation_id)::integer AS count FROM berth_d1.schedule_receipt WHERE operation_id = $1",
-      [id],
-    );
-    // The existing begin function holds the approval row lock until this transaction ends.
-    if (receipt?.count !== expectedReceipts || Date.now() >= cutoff)
-      return null;
+    if (first) {
+      // Let the durable digest fence reject exact replays before checking for another A digest.
+      const {
+        rows: [receipt],
+      } = await db.query<{ count: number }>(
+        "SELECT count(operation_id)::integer AS count FROM berth_d1.schedule_receipt WHERE operation_id = $1",
+        [id],
+      );
+      if (receipt?.count !== 1) return null;
+    }
+    if (Date.now() >= cutoff) return null;
     await db.query("COMMIT");
     committed = true;
     return {
@@ -200,7 +208,7 @@ async function qualify(binding: Binding, delivery: D1ScheduledDelivery) {
   const now = Date.now();
   if (
     (!first && delivery.scheduledAt !== binding.second) ||
-    now >= binding.cutoff ||
+    now >= binding.cutoffMilliseconds ||
     now < Date.parse(delivery.scheduledAt)
   )
     return false;
@@ -231,7 +239,7 @@ async function qualify(binding: Binding, delivery: D1ScheduledDelivery) {
     const ledger = postgresD1ScheduleLedger(db);
     const id = binding.operationId;
     if (first) {
-      if (!(await claimOccurrence(db, binding, delivery, 1))) {
+      if (!(await claimOccurrence(db, binding, delivery, true))) {
         diagnostic("first-no-claim", delivery);
         return false;
       }
@@ -242,15 +250,16 @@ async function qualify(binding: Binding, delivery: D1ScheduledDelivery) {
     await d1Delivery(
       {
         ...ledger,
-        begin: () => claimOccurrence(db, binding, delivery, 2),
+        begin: () => claimOccurrence(db, binding, delivery, false),
         reserve: (claim, kind) =>
-          kind === "inventory" && Date.now() < binding.cutoff
+          kind === "inventory" && Date.now() < binding.cutoffMilliseconds
             ? ledger.reserve(claim, kind)
             : Promise.resolve(false),
         acknowledgeDelete: () => Promise.resolve(false),
         /** Keep the Function cutoff independent of the SQL boundary. */
         async settle(claim, outcome) {
-          if (Date.now() < binding.cutoff) await ledger.settle(claim, outcome);
+          if (Date.now() < binding.cutoffMilliseconds)
+            await ledger.settle(claim, outcome);
         },
       },
       syntheticInventory(delivery),
@@ -269,7 +278,32 @@ async function qualify(binding: Binding, delivery: D1ScheduledDelivery) {
   }
 }
 
+/** Fingerprint only the ordered nonsecret values checked at startup for private deployment readback. */
+function reportBinding(binding: Binding) {
+  const values = [
+    inert,
+    inert,
+    binding.branch,
+    binding.endpoint,
+    binding.operationId,
+    binding.dispatchId,
+    binding.triggerId,
+    binding.first,
+    binding.second,
+    binding.cutoff,
+  ];
+  console.log(
+    JSON.stringify({
+      d1Qualification: "binding-validated",
+      bindingSha256: createHash("sha256")
+        .update(JSON.stringify(values))
+        .digest("hex"),
+    }),
+  );
+}
+
 const binding = qualificationBinding(process.env);
+if (binding) reportBinding(binding);
 
 /** Reuse the native envelope handler and request one retry only for the committed first claim. */
 export default {

@@ -300,6 +300,28 @@ test("the emitted D1 qualification archive requires the exact branch, endpoint, 
         assert.equal(
           (
             await handler.fetch(
+              nativeDelivery("unsigned-fixture", times.first, {
+                header: null,
+                trigger,
+              }),
+            )
+          ).status,
+          401,
+        );
+        assert.equal(
+          (
+            await handler.fetch(
+              nativeDelivery("wrong-route", times.first, {
+                path: "/scheduled?qualification=fixture",
+                trigger,
+              }),
+            )
+          ).status,
+          404,
+        );
+        assert.equal(
+          (
+            await handler.fetch(
               nativeDelivery("other-trigger", times.first, {
                 trigger: `trigger-${randomUUID()}`,
               }),
@@ -360,6 +382,67 @@ test("the emitted D1 qualification archive requires the exact branch, endpoint, 
       if (mode !== "scram-plus") assert.equal(fixture.replies, 0);
     });
   }
+});
+
+test("the emitted qualification ZIP fingerprints valid bindings without hashing credentials", async (t) => {
+  const load = await archiveHandler(t, "d1-neon-qualification");
+  const { settings } = qualificationSettings(
+    fixturePassword,
+    "25700000-0000-4000-8000-000000000003",
+    "25700000-0000-4000-8000-000000000004",
+  );
+  const bound = {
+    ...settings,
+    BERTH_D1_QUALIFICATION_TRIGGER_ID:
+      "trigger-25700000-0000-4000-8000-000000000005",
+    BERTH_D1_QUALIFICATION_FIRST_AT: "2026-03-01T10:01:00.000Z",
+    BERTH_D1_QUALIFICATION_SECOND_AT: "2026-03-01T10:02:00.000Z",
+    BERTH_D1_QUALIFICATION_CUTOFF: "2026-03-01T10:03:00.000Z",
+  };
+  const log = t.mock.method(console, "log", (_message: string) => {});
+  const attempts = redirectQualificationSocket(t, port, port);
+  const publicProbe = () =>
+    stripPublicNeonHeaders(
+      nativeDelivery("forged-fixture", bound.BERTH_D1_QUALIFICATION_FIRST_AT, {
+        trigger: bound.BERTH_D1_QUALIFICATION_TRIGGER_ID,
+      }),
+    );
+  for (const [override, digest] of [
+    [{}, "8cc414367d20e6140e67960922b6f2627432e6b2c18bf59fc56cdd67afd6d646"],
+    [
+      { BERTH_D1_QUALIFICATION_CUTOFF: "2026-03-01T10:03:01.000Z" },
+      "5e7450dac68d11a99d99d0d18528888acf2dce8e551f03eac506a7fe0d8b69e2",
+    ],
+    [
+      {
+        BERTH_D1_QUALIFICATION_DATABASE_URL:
+          bound.BERTH_D1_QUALIFICATION_DATABASE_URL.replace(
+            fixturePassword,
+            "another-disposable-password",
+          ),
+      },
+      "8cc414367d20e6140e67960922b6f2627432e6b2c18bf59fc56cdd67afd6d646",
+    ],
+  ] as const) {
+    log.mock.resetCalls();
+    const handler = await load({ ...bound, ...override });
+    assert.deepEqual(
+      log.mock.calls.map(({ arguments: [message] }) => JSON.parse(message)),
+      [{ d1Qualification: "binding-validated", bindingSha256: digest }],
+    );
+    const response = await handler.fetch(publicProbe());
+    assert.equal(response.status, 401);
+    assert.equal(await response.text(), "");
+    assert.equal(log.mock.callCount(), 1);
+  }
+  log.mock.resetCalls();
+  const invalid = await load({
+    ...bound,
+    NEON_BRANCH_ID: "br-different-branch",
+  });
+  assert.equal((await invalid.fetch(publicProbe())).status, 503);
+  assert.equal(log.mock.callCount(), 0);
+  assert.deepEqual(attempts, { hosted: 0, rejected: 0 });
 });
 
 test("the emitted Neon D1 archive dispatches the approved operation through the restricted login", async (t) => {
@@ -1343,10 +1426,8 @@ test("D1 scheduler SQL grants expose only execution of a preapproved operation",
       ],
       ["UPDATE berth_d1.schedule_receipt SET scheduled_at = now()", "42501"],
       ["DELETE FROM berth_d1.schedule_receipt", "42501"],
-      [
-        "SELECT delivery_hash, scheduled_at FROM berth_d1.schedule_receipt",
-        "42501",
-      ],
+      ["SELECT delivery_hash FROM berth_d1.schedule_receipt", "42501"],
+      ["SELECT scheduled_at FROM berth_d1.schedule_receipt", "42501"],
       ["UPDATE berth_d1.request SET reserved_at = now()", "42501"],
       ["DELETE FROM berth_d1.request", "42501"],
       ["SELECT * FROM berth_d1.request", "42501"],
@@ -1460,9 +1541,10 @@ test("D1 scheduler SQL cannot forge teardown settlement before reserving its req
   ]);
 
   const scheduled = postgresD1ScheduleLedger(scheduler);
+  const priorOccurrence = await nextOccurrence();
   const claim = await scheduled.begin(remove.id, {
     hash: "c".repeat(64),
-    scheduledAt: await nextOccurrence(),
+    scheduledAt: priorOccurrence,
   });
   assert.ok(claim);
   const verified = {
@@ -1481,6 +1563,39 @@ test("D1 scheduler SQL cannot forge teardown settlement before reserving its req
   assert.equal(await scheduled.acknowledgeDelete(claim), false);
   await scheduled.settle(claim, verified);
   assert.equal((await app.history(remove.id))?.settledAt, null);
+
+  const delivery = {
+    hash: "e".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  };
+  const receipts = await scheduledReceipts();
+  const acknowledged = await app.history(remove.id);
+  const cutoff = remove.closesAt;
+  for (const qualification of [
+    { cutoff: cutoff.replace("Z", "001Z"), priorOccurrence },
+    { cutoff, priorOccurrence: priorOccurrence.replace("Z", "001Z") },
+  ]) {
+    const qualified = postgresD1ScheduleLedger(scheduler, qualification);
+    assert.equal(await qualified.begin(remove.id, delivery), null);
+    assert.deepEqual(await scheduledReceipts(), receipts);
+    assert.deepEqual(await app.history(remove.id), acknowledged);
+  }
+  const exact = postgresD1ScheduleLedger(scheduler, {
+    cutoff,
+    priorOccurrence,
+  });
+  const resumed = await exact.begin(remove.id, delivery);
+  assert.equal(resumed?.action.kind, "verify-delete");
+  assert.equal(resumed.dispatchId, claim.dispatchId);
+  assert.deepEqual(await scheduledReceipts(), [
+    ...receipts,
+    {
+      delivery_hash: delivery.hash,
+      operation_id: remove.id,
+      scheduled_at: new Date(delivery.scheduledAt),
+    },
+  ]);
+
   assert.equal(await scheduled.reserve(claim, "inventory"), true);
   assert.equal(await scheduled.reserve(claim, "inventory"), false);
   await scheduled.settle(claim, {
