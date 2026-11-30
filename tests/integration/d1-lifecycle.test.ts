@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { after, before, beforeEach, type TestContext, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 
-import { unzipSync } from "fflate";
 import pg from "pg";
 import { d1ScheduleFunction, d1ScheduleTrigger } from "../../neon.ts";
 import type { D1OwnedReceipt } from "../../src/application/d1/contract.ts";
@@ -26,6 +22,22 @@ import {
   postgresD1OwnerEvidence,
   postgresD1ScheduleLedger,
 } from "../../src/storage/postgres/d1-lifecycle.ts";
+
+import {
+  fixtureIdentity,
+  fixturePassword,
+  postgresAuthenticationFixture,
+} from "../fakes/postgres-channel-binding.ts";
+
+import {
+  archiveHandler,
+  nativeDelivery,
+  neonTrigger,
+  qualificationSettings,
+  redirectQualificationSocket,
+  stripPublicNeonHeaders,
+  withEnvironment,
+} from "../fixtures/d1-schedule.ts";
 
 const accountId = "11111111111111111111111111111111";
 const name = "berth-fixture-d1";
@@ -186,45 +198,6 @@ function provision() {
   };
 }
 
-const neonTrigger = "trigger-disposable-d1";
-
-/** Construct the v1 Neon delivery that the fixture gateway would attest. */
-function nativeDelivery(
-  id: string,
-  scheduledAt: string,
-  options: {
-    path?: string;
-    header?: string | null;
-    trigger?: string;
-    operationId?: string;
-    rawBody?: string;
-  } = {},
-) {
-  const header = options.header === undefined ? id : options.header;
-  return new Request(`https://function.test${options.path ?? "/scheduled"}`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(header === null ? {} : { "x-neon-trigger-invocation-id": header }),
-    },
-    body:
-      options.rawBody ??
-      JSON.stringify({
-        version: 1,
-        invocation_id: id,
-        trigger: {
-          type: "schedule",
-          id: options.trigger ?? neonTrigger,
-          name: "d1-test",
-        },
-        data: { scheduled_at: scheduledAt },
-        ...(options.operationId && { operation_id: options.operationId }),
-        previous_attempts: [],
-        previous_attempts_omitted: 0,
-      }),
-  });
-}
-
 /** Inspect only committed synthetic receipt digests and their approved operation. */
 async function scheduledReceipts() {
   const { rows } = await administrator.query<{
@@ -242,68 +215,6 @@ async function nextOccurrence() {
   const stamp = new Date(Date.now() + 20).toISOString();
   await delay(25);
   return stamp;
-}
-
-/** Apply runtime environment settings only for the fixture work that exercises them. */
-async function withEnvironment<T>(
-  settings: Record<string, string | undefined>,
-  run: () => Promise<T>,
-): Promise<T> {
-  const previous = Object.entries(settings).map(([key, value]) => {
-    const saved = process.env[key];
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-    return [key, saved] as const;
-  });
-  try {
-    return await run();
-  } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
-}
-
-/** Build the supported artifact and load the unmodified entry under fresh runtime settings. */
-async function archiveHandler(t: TestContext) {
-  const buildReport: unknown = JSON.parse(
-    execFileSync(process.execPath, ["dist/scripts/build-d1-schedule.js"], {
-      encoding: "utf8",
-    }),
-  );
-  const archive = await readFile("dist/d1-schedule.zip");
-  assert.deepEqual(buildReport, {
-    bundle: "dist/d1-schedule.zip",
-    bytes: archive.length,
-    sha256: createHash("sha256").update(archive).digest("hex"),
-  });
-  const entries = unzipSync(archive);
-  assert.deepEqual(Object.keys(entries), ["index.mjs"]);
-  assert.ok(entries["index.mjs"]);
-  const directory = await mkdtemp(join(tmpdir(), "berth-d1-schedule-"));
-  t.after(() => rm(directory, { force: true, recursive: true }));
-  const entry = join(directory, "index.mjs");
-  await writeFile(entry, entries["index.mjs"]);
-  return (settings: Record<string, string | undefined>) =>
-    withEnvironment(settings, async () => {
-      const location = pathToFileURL(entry);
-      location.searchParams.set("instance", randomUUID());
-      const {
-        default: handler,
-      }: { default: { fetch(request: Request): Promise<Response> } } =
-        await import(location.href);
-      return handler;
-    });
-}
-
-/** Reproduce the documented gateway strip on a public request before invoking the worker. */
-function stripPublicNeonHeaders(request: Request) {
-  const headers = new Headers(request.headers);
-  for (const key of [...headers.keys()]) {
-    if (key.startsWith("x-neon-")) headers.delete(key);
-  }
-  return new Request(request, { headers });
 }
 
 /** Point the archive at the disposable scheduler login and the designated HTTP recorder. */
@@ -361,6 +272,178 @@ function observeBundleConnections(t: TestContext, httpPort: number) {
   );
   return { attempted, rejected };
 }
+
+test("the emitted D1 qualification archive requires the exact branch, endpoint, trigger and verified SCRAM-PLUS", async (t) => {
+  const load = await archiveHandler(t, "d1-neon-qualification");
+  const identity = fixtureIdentity();
+  const authorities = getCACertificates("default");
+  t.after(() => setDefaultCACertificates(authorities));
+  const { settings, times, trigger } = qualificationSettings(fixturePassword);
+  const request = () =>
+    nativeDelivery("isolated-fixture", times.first, { trigger });
+
+  for (const mode of ["plain-scram", "scram-plus", "untrusted"] as const) {
+    await t.test(mode, async (subtest) => {
+      const fixture = await postgresAuthenticationFixture(
+        identity,
+        mode === "untrusted" ? "scram-plus" : mode,
+      );
+      subtest.after(() => fixture.close());
+      setDefaultCACertificates(mode === "untrusted" ? [] : [identity.cert]);
+      const attempts = redirectQualificationSocket(subtest, fixture.port, port);
+      const handler = await load(settings);
+      if (mode === "scram-plus") {
+        assert.equal(
+          (await handler.fetch(stripPublicNeonHeaders(request()))).status,
+          401,
+        );
+        assert.equal(
+          (
+            await handler.fetch(
+              nativeDelivery("unsigned-fixture", times.first, {
+                header: null,
+                trigger,
+              }),
+            )
+          ).status,
+          401,
+        );
+        assert.equal(
+          (
+            await handler.fetch(
+              nativeDelivery("wrong-route", times.first, {
+                path: "/scheduled?qualification=fixture",
+                trigger,
+              }),
+            )
+          ).status,
+          404,
+        );
+        assert.equal(
+          (
+            await handler.fetch(
+              nativeDelivery("other-trigger", times.first, {
+                trigger: `trigger-${randomUUID()}`,
+              }),
+            )
+          ).status,
+          400,
+        );
+        assert.equal(
+          (
+            await handler.fetch(
+              nativeDelivery(
+                "unplanned-tick",
+                new Date(Date.parse(times.first) - 60_000).toISOString(),
+                { trigger },
+              ),
+            )
+          ).status,
+          204,
+        );
+        for (const override of [
+          { BERTH_D1_QUALIFICATION_OPERATION_ID: undefined },
+          { BERTH_D1_QUALIFICATION_TRIGGER_ID: undefined },
+          { NEON_BRANCH_ID: "br-other-123456" },
+          { DATABASE_URL: undefined },
+          { DATABASE_URL_UNPOOLED: "postgresql://forbidden.invalid/neondb" },
+          { BERTH_D1_QUALIFICATION_ENDPOINT: "ep-other.aws.neon.tech" },
+          {
+            BERTH_D1_QUALIFICATION_DATABASE_URL:
+              settings.BERTH_D1_QUALIFICATION_DATABASE_URL.replace(
+                "berth_d1_scheduler",
+                "postgres",
+              ),
+          },
+          {
+            BERTH_D1_QUALIFICATION_DATABASE_URL:
+              settings.BERTH_D1_QUALIFICATION_DATABASE_URL.replace(
+                "require",
+                "prefer",
+              ),
+          },
+          { BERTH_D1_QUALIFICATION_SECOND_AT: times.first },
+        ]) {
+          const unbound = await load({ ...settings, ...override });
+          assert.equal((await unbound.fetch(request())).status, 503);
+        }
+        assert.deepEqual(attempts, { hosted: 0, rejected: 0 });
+      }
+      const response = await handler.fetch(request());
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("retry-after"), null);
+      assert.equal(await response.text(), "");
+      assert.deepEqual(attempts, { hosted: 1, rejected: 0 });
+      assert.deepEqual(
+        fixture.mechanisms,
+        mode === "scram-plus" ? ["SCRAM-SHA-256-PLUS"] : [],
+      );
+      assert.equal(fixture.sql.length, mode === "scram-plus" ? 1 : 0);
+      if (mode !== "scram-plus") assert.equal(fixture.replies, 0);
+    });
+  }
+});
+
+test("the emitted qualification ZIP fingerprints valid bindings without hashing credentials", async (t) => {
+  const load = await archiveHandler(t, "d1-neon-qualification");
+  const { settings } = qualificationSettings(
+    fixturePassword,
+    "25700000-0000-4000-8000-000000000003",
+    "25700000-0000-4000-8000-000000000004",
+  );
+  const bound = {
+    ...settings,
+    BERTH_D1_QUALIFICATION_TRIGGER_ID:
+      "trigger-25700000-0000-4000-8000-000000000005",
+    BERTH_D1_QUALIFICATION_FIRST_AT: "2026-03-01T10:01:00.000Z",
+    BERTH_D1_QUALIFICATION_SECOND_AT: "2026-03-01T10:02:00.000Z",
+    BERTH_D1_QUALIFICATION_CUTOFF: "2026-03-01T10:03:00.000Z",
+  };
+  const log = t.mock.method(console, "log", (_message: string) => {});
+  const attempts = redirectQualificationSocket(t, port, port);
+  const publicProbe = () =>
+    stripPublicNeonHeaders(
+      nativeDelivery("forged-fixture", bound.BERTH_D1_QUALIFICATION_FIRST_AT, {
+        trigger: bound.BERTH_D1_QUALIFICATION_TRIGGER_ID,
+      }),
+    );
+  for (const [override, digest] of [
+    [{}, "8cc414367d20e6140e67960922b6f2627432e6b2c18bf59fc56cdd67afd6d646"],
+    [
+      { BERTH_D1_QUALIFICATION_CUTOFF: "2026-03-01T10:03:01.000Z" },
+      "5e7450dac68d11a99d99d0d18528888acf2dce8e551f03eac506a7fe0d8b69e2",
+    ],
+    [
+      {
+        BERTH_D1_QUALIFICATION_DATABASE_URL:
+          bound.BERTH_D1_QUALIFICATION_DATABASE_URL.replace(
+            fixturePassword,
+            "another-disposable-password",
+          ),
+      },
+      "8cc414367d20e6140e67960922b6f2627432e6b2c18bf59fc56cdd67afd6d646",
+    ],
+  ] as const) {
+    log.mock.resetCalls();
+    const handler = await load({ ...bound, ...override });
+    assert.deepEqual(
+      log.mock.calls.map(({ arguments: [message] }) => JSON.parse(message)),
+      [{ d1Qualification: "binding-validated", bindingSha256: digest }],
+    );
+    const response = await handler.fetch(publicProbe());
+    assert.equal(response.status, 401);
+    assert.equal(await response.text(), "");
+    assert.equal(log.mock.callCount(), 1);
+  }
+  log.mock.resetCalls();
+  const invalid = await load({
+    ...bound,
+    NEON_BRANCH_ID: "br-different-branch",
+  });
+  assert.equal((await invalid.fetch(publicProbe())).status, 503);
+  assert.equal(log.mock.callCount(), 0);
+  assert.deepEqual(attempts, { hosted: 0, rejected: 0 });
+});
 
 test("the emitted Neon D1 archive dispatches the approved operation through the restricted login", async (t) => {
   assert.equal(d1ScheduleFunction.slug, "berthd1schedule255");
@@ -1343,10 +1426,8 @@ test("D1 scheduler SQL grants expose only execution of a preapproved operation",
       ],
       ["UPDATE berth_d1.schedule_receipt SET scheduled_at = now()", "42501"],
       ["DELETE FROM berth_d1.schedule_receipt", "42501"],
-      [
-        "SELECT delivery_hash, scheduled_at FROM berth_d1.schedule_receipt",
-        "42501",
-      ],
+      ["SELECT delivery_hash FROM berth_d1.schedule_receipt", "42501"],
+      ["SELECT scheduled_at FROM berth_d1.schedule_receipt", "42501"],
       ["UPDATE berth_d1.request SET reserved_at = now()", "42501"],
       ["DELETE FROM berth_d1.request", "42501"],
       ["SELECT * FROM berth_d1.request", "42501"],
@@ -1460,9 +1541,10 @@ test("D1 scheduler SQL cannot forge teardown settlement before reserving its req
   ]);
 
   const scheduled = postgresD1ScheduleLedger(scheduler);
+  const priorOccurrence = await nextOccurrence();
   const claim = await scheduled.begin(remove.id, {
     hash: "c".repeat(64),
-    scheduledAt: await nextOccurrence(),
+    scheduledAt: priorOccurrence,
   });
   assert.ok(claim);
   const verified = {
@@ -1481,6 +1563,39 @@ test("D1 scheduler SQL cannot forge teardown settlement before reserving its req
   assert.equal(await scheduled.acknowledgeDelete(claim), false);
   await scheduled.settle(claim, verified);
   assert.equal((await app.history(remove.id))?.settledAt, null);
+
+  const delivery = {
+    hash: "e".repeat(64),
+    scheduledAt: await nextOccurrence(),
+  };
+  const receipts = await scheduledReceipts();
+  const acknowledged = await app.history(remove.id);
+  const cutoff = remove.closesAt;
+  for (const qualification of [
+    { cutoff: cutoff.replace("Z", "001Z"), priorOccurrence },
+    { cutoff, priorOccurrence: priorOccurrence.replace("Z", "001Z") },
+  ]) {
+    const qualified = postgresD1ScheduleLedger(scheduler, qualification);
+    assert.equal(await qualified.begin(remove.id, delivery), null);
+    assert.deepEqual(await scheduledReceipts(), receipts);
+    assert.deepEqual(await app.history(remove.id), acknowledged);
+  }
+  const exact = postgresD1ScheduleLedger(scheduler, {
+    cutoff,
+    priorOccurrence,
+  });
+  const resumed = await exact.begin(remove.id, delivery);
+  assert.equal(resumed?.action.kind, "verify-delete");
+  assert.equal(resumed.dispatchId, claim.dispatchId);
+  assert.deepEqual(await scheduledReceipts(), [
+    ...receipts,
+    {
+      delivery_hash: delivery.hash,
+      operation_id: remove.id,
+      scheduled_at: new Date(delivery.scheduledAt),
+    },
+  ]);
+
   assert.equal(await scheduled.reserve(claim, "inventory"), true);
   assert.equal(await scheduled.reserve(claim, "inventory"), false);
   await scheduled.settle(claim, {

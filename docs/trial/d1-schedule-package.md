@@ -64,3 +64,6 @@ delivery on the target Function before authorizing activation. Any real D1
 mutation also needs qualified write exclusion and independent cleanup.
 This fixture package has no real D1 write binding. The partial/no-go verdict
 and OCI #210 hold remain in force.
+
+The separate [Neon replay qualification](d1-neon-qualification.md) uses the
+same ledger with synthetic in-process inventory and a dedicated TLS test.
