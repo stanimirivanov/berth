@@ -87,6 +87,59 @@ test("D1 management implements only its application port and bounded HTTP bounda
   }
 });
 
+test("D1 lifecycle and storage protect the application and retained trial boundaries", () => {
+  const contract = "src/application/d1/contract.ts";
+  const validation = "src/application/d1/validation.ts";
+  const lifecycle = "src/application/d1/lifecycle.ts";
+  const storage = "src/storage/postgres/d1-lifecycle.ts";
+  const provider = "src/providers/cloudflare/d1-management.ts";
+  const trial = "src/trial/live-index.ts";
+  const files = {
+    [contract]: "",
+    [validation]: "",
+    [lifecycle]: [
+      'import type { D1Management } from "./contract.ts";',
+      'import { isD1Uuid } from "./validation.ts";',
+    ].join("\n"),
+    [storage]: [
+      'import type { Pool } from "pg";',
+      'import type { D1OwnedReceipt } from "../../application/d1/contract.ts";',
+      'import type { D1LifecycleLedger } from "../../application/d1/lifecycle.ts";',
+      'import { isD1Uuid } from "../../application/d1/validation.ts";',
+    ].join("\n"),
+    [provider]:
+      'import { isD1Uuid } from "../../application/d1/validation.ts";',
+    [trial]: "",
+    "src/storage/postgres/bucket-teardown.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, forbidden] of /** @type {const} */ ([
+    [lifecycle, 'import "../../storage/postgres/d1-lifecycle.ts";'],
+    [lifecycle, 'import "../../providers/cloudflare/d1-management.ts";'],
+    [lifecycle, 'import "pg";'],
+    [storage, 'import "../../providers/cloudflare/d1-management.ts";'],
+    [storage, 'import "./bucket-teardown.ts";'],
+    [
+      storage,
+      'import { d1Lifecycle } from "../../application/d1/lifecycle.ts";',
+    ],
+    [validation, 'import "./lifecycle.ts";'],
+    [trial, 'import "../application/d1/lifecycle.ts";'],
+    [trial, 'import "../storage/postgres/d1-lifecycle.ts";'],
+  ])) {
+    const findings = analyze({
+      ...files,
+      [file]: `${files[file]}\n${forbidden}`,
+    });
+    assert.ok(
+      findings.some(
+        ({ file: source, rule }) => source === file && rule === "architecture",
+      ),
+      forbidden,
+    );
+  }
+});
+
 test("managed teardown evidence validation has no administrator or network imports", () => {
   const evidence =
     "src/application/bucket-provisioning/owner-teardown-evidence.ts";

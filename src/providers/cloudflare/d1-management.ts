@@ -2,14 +2,21 @@ import { Agent, request as httpsRequest } from "node:https";
 import { Readable } from "node:stream";
 
 import type {
-  D1CreateReceipt,
   D1DatabaseIdentity,
   D1Inventory,
   D1Management,
+  D1OwnedReceipt,
   D1Presence,
   D1Rejected,
+  D1RequestKind,
+  D1ReserveRequest,
   D1Unknown,
 } from "../../application/d1/contract.ts";
+import {
+  isD1AccountId,
+  isD1Name,
+  isD1Uuid,
+} from "../../application/d1/validation.ts";
 import {
   boundedJson,
   discardBody,
@@ -77,9 +84,6 @@ type Reply =
   | D1Rejected
   | D1Unknown;
 
-/** Cloudflare path segments use canonical account tags and database UUIDs. */
-const accountPattern = /^[0-9a-f]{32}$/;
-const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const freeDatabaseLimit = 10;
 
 const inventoryEnvelopeFields = new Set([
@@ -101,19 +105,6 @@ const pageInfoFields = new Set([
 /** Identify a JSON object without accepting an array as an envelope or row. */
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Names are compared as received. Exclude empty, oversized and control data. */
-function validName(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= 128 &&
-    value.trim() === value &&
-    value.length > 0 &&
-    Array.from(value).every(
-      (character) => character >= " " && character !== "\x7f",
-    )
-  );
 }
 
 /** Decode a bounded reply and refuse any member a normal JSON parse would silently overwrite. */
@@ -149,12 +140,7 @@ function decodeDatabaseIdentity(
   value: unknown,
   accountId: string,
 ): D1DatabaseIdentity | undefined {
-  if (
-    !record(value) ||
-    !validName(value.name) ||
-    typeof value.uuid !== "string" ||
-    !uuidPattern.test(value.uuid)
-  )
+  if (!record(value) || !isD1Name(value.name) || !isD1Uuid(value.uuid))
     return undefined;
 
   return { accountId, name: value.name, uuid: value.uuid };
@@ -242,18 +228,42 @@ function operationDeadline(signal: AbortSignal) {
   return AbortSignal.any([signal, AbortSignal.timeout(5000)]);
 }
 
+/** A committed charge survives a cancelled request. Release the abort listener after either result. */
+async function reserveBeforeDeadline(
+  reserve: D1ReserveRequest,
+  kind: D1RequestKind,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const cancelled = Promise.withResolvers<boolean>();
+  const stop = () => cancelled.resolve(false);
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await Promise.race([reserve(kind), cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
 /** Pin all traffic to the configured account and use a single direct request per dispatch. */
 export function d1Management(connection: D1Connection): D1Management {
   const { accountId, name, token, send = sendOnce } = connection;
-  const validScope = accountPattern.test(accountId) && validName(name);
+  const validScope = isD1AccountId(accountId) && isD1Name(name);
   const collection = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database`;
 
   /** Send once, release rejected response bodies, and retain only fixed diagnostic labels. */
   async function request(
     url: string,
-    method: D1Method,
+    kind: D1RequestKind,
     signal: AbortSignal,
+    reserve?: D1ReserveRequest,
   ): Promise<Reply> {
+    const method =
+      kind === "create" ? "POST" : kind === "delete" ? "DELETE" : "GET";
+    if (
+      signal.aborted ||
+      (reserve && !(await reserveBeforeDeadline(reserve, kind, signal)))
+    )
+      return { kind: "blocked", reason: "cancelled" };
     let dispatched = false;
     let response: D1Response;
     try {
@@ -325,12 +335,16 @@ export function d1Management(connection: D1Connection): D1Management {
   }
 
   /** Read only the first page and require it to cover the full account inventory. */
-  async function list(signal: AbortSignal): Promise<D1Inventory> {
+  async function list(
+    signal: AbortSignal,
+    reserve?: D1ReserveRequest,
+  ): Promise<D1Inventory> {
     if (!validScope) return { kind: "blocked", reason: "invalid-scope" };
     const reply = await request(
       `${collection}?page=1&per_page=${freeDatabaseLimit}`,
-      "GET",
+      "inventory",
       signal,
+      reserve,
     );
     if (reply.kind === "ok") return decodeInventory(reply.body, accountId);
     if (reply.kind === "absent" || reply.kind === "rejected")
@@ -339,14 +353,14 @@ export function d1Management(connection: D1Connection): D1Management {
   }
 
   /** Resolve only a retained receipt within the configured account and name. */
-  function receiptUuid(receipt: D1CreateReceipt): string | undefined {
+  function receiptUuid(receipt: D1OwnedReceipt): string | undefined {
     if (
       !validScope ||
-      receipt?.source !== "create-response" ||
+      (receipt?.source !== "create-response" &&
+        receipt?.source !== "synthetic-correlated-create") ||
       receipt.accountId !== accountId ||
       receipt.name !== name ||
-      typeof receipt.uuid !== "string" ||
-      !uuidPattern.test(receipt.uuid)
+      !isD1Uuid(receipt.uuid)
     )
       return undefined;
     return receipt.uuid;
@@ -356,8 +370,14 @@ export function d1Management(connection: D1Connection): D1Management {
   async function getOwned(
     uuid: string,
     signal: AbortSignal,
+    reserve?: D1ReserveRequest,
   ): Promise<D1Presence> {
-    const reply = await request(`${collection}/${uuid}`, "GET", signal);
+    const reply = await request(
+      `${collection}/${uuid}`,
+      "get",
+      signal,
+      reserve,
+    );
     if (reply.kind === "rejected")
       return { kind: "unknown", reason: "provider-response" };
     if (reply.kind !== "ok") return reply;
@@ -369,16 +389,21 @@ export function d1Management(connection: D1Connection): D1Management {
   }
 
   return {
-    inventory: (signal) => list(operationDeadline(signal)),
+    inventory: (signal, reserve) => list(operationDeadline(signal), reserve),
     /** Admit one CREATE using fresh scoped inventory, returning uncertainty after a possible write. */
-    async create(allowance, signal) {
-      if (!validScope || allowance?.accountId !== accountId)
+    async create(allowance, signal, reserve) {
+      if (
+        !validScope ||
+        allowance?.accountId !== accountId ||
+        (allowance.expectedName !== undefined &&
+          allowance.expectedName !== name)
+      )
         return { kind: "blocked", reason: "invalid-scope" };
       if (allowance.plan !== "free")
         return { kind: "blocked", reason: "quota-unverified" };
 
       const deadline = operationDeadline(signal);
-      const reading = await list(deadline);
+      const reading = await list(deadline, reserve);
       if (reading.kind !== "complete") return reading;
       const { databases } = reading;
       if (databases.some((identity) => identity.name === name))
@@ -386,7 +411,7 @@ export function d1Management(connection: D1Connection): D1Management {
       if (databases.length >= freeDatabaseLimit)
         return { kind: "blocked", reason: "capacity" };
 
-      const reply = await request(collection, "POST", deadline);
+      const reply = await request(collection, "create", deadline, reserve);
       if (reply.kind === "blocked" || reply.kind === "rejected") return reply;
       if (reply.kind === "unknown")
         return { kind: "uncertain", reason: reply.reason };
@@ -405,14 +430,14 @@ export function d1Management(connection: D1Connection): D1Management {
       };
     },
     /** Rehydrate the trusted receipt's exact UUID within the pinned scope. */
-    async get(receipt, signal) {
+    async get(receipt, signal, reserve) {
       const uuid = receiptUuid(receipt);
       return uuid
-        ? getOwned(uuid, operationDeadline(signal))
+        ? getOwned(uuid, operationDeadline(signal), reserve)
         : { kind: "blocked", reason: "invalid-scope" };
     },
     /** Require emptiness and write exclusion to cover the checked UUID through dispatch. */
-    async remove(receipt, proof, signal) {
+    async remove(receipt, proof, signal, reserve) {
       const uuid = receiptUuid(receipt);
       if (!uuid) return { kind: "blocked", reason: "invalid-scope" };
       if (
@@ -425,9 +450,14 @@ export function d1Management(connection: D1Connection): D1Management {
         return { kind: "blocked", reason: "teardown-preconditions" };
 
       const deadline = operationDeadline(signal);
-      const reading = await getOwned(uuid, deadline);
+      const reading = await getOwned(uuid, deadline, reserve);
       if (reading.kind !== "present") return reading;
-      const reply = await request(`${collection}/${uuid}`, "DELETE", deadline);
+      const reply = await request(
+        `${collection}/${uuid}`,
+        "delete",
+        deadline,
+        reserve,
+      );
       if (reply.kind === "unknown")
         return { kind: "uncertain", reason: reply.reason };
       if (reply.kind !== "ok") return reply;
