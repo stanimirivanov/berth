@@ -43,6 +43,15 @@ CREATE TABLE berth_d1.request (
   UNIQUE (operation_id, kind)
 );
 
+-- A native invocation is stable across retries and can be charged only once.
+CREATE TABLE berth_d1.schedule_receipt (
+  delivery_hash text PRIMARY KEY CHECK (delivery_hash ~ '^[0-9a-f]{64}$'),
+  operation_id uuid NOT NULL REFERENCES berth_d1.operation (id),
+  scheduled_at timestamptz NOT NULL
+);
+GRANT INSERT ON berth_d1.schedule_receipt TO berth_d1_executor;
+GRANT SELECT (operation_id) ON berth_d1.schedule_receipt TO berth_d1_executor;
+
 GRANT SELECT ON berth_d1.operation, berth_d1.request TO berth_d1_executor;
 GRANT INSERT (id, provisioning_id, account_id, name, opens_at, closes_at, request_limit, emptiness)
   ON berth_d1.operation TO berth_d1_executor;
