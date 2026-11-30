@@ -55,8 +55,40 @@ original hosted outcome and its budget accounting intact. See the
 for the evidence contract. Keep private receipt details and credentials out
 of History and shared logs.
 
-The local application fixture exercises the separate approval, execution, and
-owner evidence intake with disposable PostgreSQL and a synthetic provider.
-Hosted deployment, the production independent intake entry point, and live
-qualification are tracked by [#209](https://github.com/stanimirivanov/berth/issues/209). The historical
-Partial / no-go verdict remains recorded.
+## Local qualification
+
+Set `BERTH_TEST_POSTGRES_PORT` to the port of a fresh disposable loopback
+PostgreSQL instance with the repository's test database. Run these commands
+serially from the repository root. Each suite installs and removes its own
+fixture ledger.
+
+```bash
+pnpm test:bucket-provisioning-db
+pnpm test:bucket-provisioning-browser
+```
+
+The Chromium suite serves the CSP-enabled static build beside the local
+application HTTP handlers. It approves provisioning, closes the owner context,
+delivers the synthetic schedule over loopback HTTP, then advances the fixture
+clock past provisioning expiry. The owner signs in again and sees the dated
+provisioning result and the same bucket. A separate teardown approval precedes
+a second offline schedule, and another sign-in retrieves the linked removal
+report. The procedure uses a synthetic gateway envelope.
+
+The database suite exercises an independent provider session after hosted
+inspection fails. It checks the same instance, verifies empty listings and the
+revision, and uses the actual fixture DELETE and listing receipts as input to
+the independent database login. For a focused run after `pnpm build`, use the
+same disposable database port.
+
+```bash
+node --test --test-name-pattern='independent owner access' \
+  dist/tests/integration/bucket-provisioning.test.js
+```
+
+Live qualification remains gated by a separately approved operation, the
+qualified candidate, fresh verified OCI storage and request headroom, verified
+Free-only eligibility, and independent cleanup access.
+[Live qualification issue #210](https://github.com/stanimirivanov/berth/issues/210)
+
+The historical Partial / no-go verdict remains recorded.

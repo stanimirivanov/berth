@@ -32,7 +32,7 @@ const scope = fixtureBucketScope;
 const trigger = "fixture-bucket-provisioning";
 
 /** A deliberate synthetic provider with no network, credential or object methods. */
-export function bucketProviderFixture() {
+export function bucketProviderFixture(now: () => number = Date.now) {
   const observations = new Map<string, BucketObservation>();
   const calls: {
     action: "create" | "get" | TeardownStep;
@@ -63,7 +63,7 @@ export function bucketProviderFixture() {
             receipt: {
               status: 204,
               requestId: `synthetic/delete/${target.instance}`,
-              observedAt: new Date().toISOString(),
+              observedAt: new Date(now()).toISOString(),
             },
           };
         case "absence":
@@ -77,7 +77,7 @@ export function bucketProviderFixture() {
                 receipt: {
                   status: 200,
                   requestId: `synthetic/list/${target.instance}`,
-                  observedAt: new Date().toISOString(),
+                  observedAt: new Date(now()).toISOString(),
                 },
               };
       }
@@ -374,6 +374,25 @@ export async function bucketProvisioningFixture(
     };
   }
 
+  /** Bind independent owner intake with only the separate evidence-recording login. */
+  function independentOwnerIntake() {
+    const unavailable = async (): Promise<never> => {
+      throw Error(
+        "Independent evidence intake uses only the removal connection",
+      );
+    };
+    const ledger = postgresBucketProvisioning(
+      {
+        read: unavailable,
+        write: unavailable,
+        settlement: unavailable,
+        removal: connect(removal),
+      },
+      scope,
+    );
+    return ledger.recordOwnerTeardownEvidence;
+  }
+
   /** Retain expired synthetic approvals with known timestamps and identifiers for pagination. */
   async function retainApprovals(
     entries: readonly { operation: string; startedAt: string }[],
@@ -405,6 +424,7 @@ export async function bucketProvisioningFixture(
   return {
     restart,
     retainApprovals,
+    independentOwnerIntake,
     now,
     /** Advance only the disposable ledger clock and the evidence time supplied from it. */
     advanceClock(milliseconds: number) {

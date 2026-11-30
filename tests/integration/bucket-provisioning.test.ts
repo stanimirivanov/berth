@@ -3125,6 +3125,19 @@ test("independent owner access can conditionally remove the same instance when h
     await (await workflow.schedule.fetch(bucketScheduleRequest())).json(),
     { phase: "inspection-inconclusive" },
   );
+  const before = await detail(workflow.api, operation);
+  assert.equal(before.outcome, "failed");
+  assert.equal(before.teardown.state, "inspection-inconclusive");
+  assert.equal(before.teardown.ownerRemovedAt, undefined);
+  assert.deepEqual(before.budgets.cleanup, { used: 2, limit: 7 });
+  assert.deepEqual(
+    fake.calls.map(({ action }) => action),
+    ["create", "get", "identity"],
+  );
+  const retained = await inventoryFor(workflow.api, row.operation);
+  assert.equal(retained?.instance, row.instance);
+  assert.equal(retained?.presence, "verified-present");
+
   const target = fake.calls[0]?.target;
   const saved = fake.observations.get(bucketName);
   assert.ok(target && saved);
@@ -3137,6 +3150,9 @@ test("independent owner access can conditionally remove the same instance when h
     signal,
   );
   assert.equal(peek.kind, "identified");
+  assert.deepEqual(peek.bucket, saved);
+  assert.equal(peek.bucket.instance, row.instance);
+  assert.equal(peek.bucket.name, row.displayName);
   for (const step of ["objects", "versions", "uploads"] as const) {
     assert.deepEqual(
       await fake.provider.teardown(
@@ -3175,30 +3191,45 @@ test("independent owner access can conditionally remove the same instance when h
     signal,
   );
   assert.equal(proof.kind, "absent");
-  const observedAt = new Date(fixture.now()).toISOString();
+  const receipt = {
+    target: proof.target,
+    providerId: proof.providerId,
+    observedAt: proof.receipt.observedAt,
+    presence: "verified-absent",
+    teardown: operation,
+    deletion: {
+      kind: "conditional-delete",
+      revision: proof.revision,
+      status: deletion.receipt.status,
+      requestId: deletion.receipt.requestId,
+      acknowledgedAt: deletion.receipt.observedAt,
+    },
+    absence: {
+      kind: "complete-authenticated-listing",
+      scope: proof.target,
+      status: proof.receipt.status,
+      requestId: proof.receipt.requestId,
+    },
+  };
+  const ownerIntake = fixture.independentOwnerIntake();
+  const providerCalls = fake.calls.length;
   assert.equal(
-    await workflow.recordOwnerTeardownEvidence(
-      ownerTeardownReceipt(
-        operation,
-        proof.target,
-        proof.providerId,
-        proof.revision,
-        observedAt,
-        observedAt,
-      ),
-    ),
-    "recorded",
+    await ownerIntake({
+      ...receipt,
+      target: { ...proof.target, namespace: "differentFixtureNamespace" },
+    }),
+    "rejected",
   );
-  const history = await detail(workflow.api, operation);
-  assert.equal(history.outcome, "failed");
-  assert.equal(history.teardown.ownerRemovedAt, observedAt);
-  assert.equal(history.budgets.cleanup.used, 2);
-  const inventory = await (
-    await workflow.api.fetch(ownerRequest("/api/inventory"))
-  ).json();
-  assert.ok(
-    !inventory.items.some(
-      (item: { instance: string }) => item.instance === row.instance,
-    ),
-  );
+  assert.equal(await ownerIntake(receipt), "recorded");
+  assert.equal(await ownerIntake(receipt), "already-recorded");
+  assert.equal(fake.calls.length, providerCalls);
+
+  const { api } = fixture.restart();
+  const history = await detail(api, operation);
+  assert.equal(history.outcome, before.outcome);
+  assert.equal(history.teardown.ownerRemovedAt, receipt.observedAt);
+  assert.equal(history.teardown.state, before.teardown.state);
+  assert.deepEqual(history.budgets, before.budgets);
+  assert.deepEqual(history.unresolved, before.unresolved);
+  assert.equal(await inventoryFor(api, row.operation), undefined);
 });
