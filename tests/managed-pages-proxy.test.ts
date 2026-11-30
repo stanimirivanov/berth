@@ -214,3 +214,90 @@ test("an abandoned managed action cancels a stalled upstream response body", {
   assert.equal((await pending).status, 503);
   assert.equal(cancelled, true);
 });
+
+test("managed Pages keeps the owner's allowance access on separately scoped service credentials", async () => {
+  const allowanceOrigin =
+    "https://fixture-allowance.compute.us-east-2.aws.neon.tech";
+  const allowance = "/api/inventory/oci-storage";
+  const submission = "/api/oci-allowance-evidence";
+  const settings = {
+    ...env,
+    BERTH_HISTORY_ACCESS_TOKEN: "h".repeat(48),
+    BERTH_OCI_STORAGE_NEON_ORIGIN: allowanceOrigin,
+    BERTH_OCI_STORAGE_UPSTREAM_TOKEN: "s".repeat(48),
+    BERTH_OCI_EVIDENCE_UPSTREAM_TOKEN: "e".repeat(48),
+  };
+  const saved = {
+    attemptedAt: null,
+    gap: null,
+    reading: null,
+    ownerEvidenceTarget: "ocid1.tenancy.oc1..fixture",
+    ownerEvidenceServerTime: "2026-12-01T00:00:01.000Z",
+  };
+  const forwarded: string[] = [];
+  const fake: typeof fetch = async (input, init) => {
+    const upstream = new Request(input, init);
+    const target = new URL(upstream.url);
+    assert.equal(target.origin, allowanceOrigin);
+    forwarded.push(target.pathname);
+    if (target.pathname === allowance) {
+      assert.equal(upstream.method, "GET");
+      assert.equal(
+        upstream.headers.get("authorization"),
+        `Bearer ${settings.BERTH_OCI_STORAGE_UPSTREAM_TOKEN}`,
+      );
+      return Response.json(saved);
+    }
+    assert.equal(target.pathname, submission);
+    assert.equal(upstream.method, "POST");
+    assert.equal(
+      upstream.headers.get("authorization"),
+      `Bearer ${settings.BERTH_OCI_EVIDENCE_UPSTREAM_TOKEN}`,
+    );
+    return Response.json(
+      { error: "scope-unverified", diagnostic: "test-only" },
+      { status: 400 },
+    );
+  };
+  const snapshot = await onRequest(
+    { request: request(allowance), env: settings },
+    fake,
+  );
+  assert.equal(snapshot.status, 200);
+  assert.deepEqual(await snapshot.json(), saved);
+  const submit = await onRequest(
+    { request: request(submission, "{}"), env: settings },
+    fake,
+  );
+  assert.equal(submit.status, 400);
+  assert.deepEqual(await submit.json(), { error: "scope-unverified" });
+  assert.deepEqual(forwarded, [allowance, submission]);
+});
+
+test("managed Pages keeps Retry sign-in on its own credential and fixed Neon handler", async () => {
+  const path = "/api/retry/session";
+  const retryOwner = `berth-retry-owner-v1.${"o".repeat(48)}`;
+  /** Retry sign-in carries no JSON body. */
+  const signIn = (key: string) =>
+    new Request(site + path, {
+      method: "POST",
+      headers: { origin: site, authorization: `Bearer ${key}` },
+    });
+  const seen: string[] = [];
+  const fake: typeof fetch = async (input, init) => {
+    const upstream = new Request(input, init);
+    assert.equal(upstream.url, service + path);
+    assert.equal(upstream.method, "POST");
+    assert.equal(upstream.body, null);
+    seen.push(upstream.headers.get("authorization") ?? "");
+    return Response.json({ test: "synthetic-retry-response" });
+  };
+  const denied = await onRequest(
+    { request: signIn(env.BERTH_BUCKET_ACCESS_TOKEN), env },
+    fake,
+  );
+  assert.equal(denied.status, 401);
+  const accepted = await onRequest({ request: signIn(retryOwner), env }, fake);
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(seen, [`Bearer ${retryOwner}`]);
+});
