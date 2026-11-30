@@ -81,6 +81,7 @@ const runtimePackages = {
   "src/providers/oci/client.ts": ["oci-common", "oci-objectstorage"],
   "src/providers/oci/managed-teardown.ts": [],
   "src/providers/oci/managed-bucket.ts": [],
+  "src/providers/oci/managed-request.ts": [],
   "src/trial/ledger.ts": [],
   "src/trial/checkpoint-index.ts": ["node:crypto", "pg"],
   "src/trial/checkpoint-handler.ts": ["node:crypto"],
@@ -146,11 +147,16 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/storage/postgres/bucket-retry.ts",
   ],
   "src/providers/oci/managed-bucket.ts": [
-    "contracts/bucket-review-path.ts",
     "contracts/bucket-teardown.ts",
-    "contracts/history-fields.ts",
     "src/application/bucket-provisioning/contract.ts",
     "src/providers/oci/bucket-evidence.ts",
+    "src/providers/oci/client.ts",
+    "src/providers/oci/managed-request.ts",
+  ],
+  "src/providers/oci/managed-request.ts": [
+    "contracts/bucket-review-path.ts",
+    "contracts/history-fields.ts",
+    "src/application/bucket-provisioning/contract.ts",
     "src/providers/oci/client.ts",
   ],
   "src/application/bucket-provisioning/contract.ts": [
@@ -217,11 +223,11 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/bucket-provisioning/owner-teardown-evidence.ts",
     "contracts/bucket-review-path.ts",
     "contracts/bucket-teardown.ts",
-    "contracts/history-fields.ts",
     "contracts/oci-bucket-identity.ts",
     "src/application/bucket-provisioning/contract.ts",
     "src/application/bucket-provisioning/teardown.ts",
     "src/providers/oci/client.ts",
+    "src/providers/oci/managed-request.ts",
   ],
   "src/storage/postgres/bucket-verification.ts": [
     "contracts/inventory.ts",
@@ -424,6 +430,8 @@ const bucketReviewFixtureImports = [
   "src/application/inventory/contract.ts",
 ];
 const hostingUsageContract = "ui/src/infrastructure/hosting-usage-contract.ts";
+const managedOwnerCommand = "scripts/managed-bucket-owner-receipt.ts";
+const managedOwnerIntake = "src/managed-bucket/owner-intake.ts";
 const angularCompositionRoots = new Set(["ui/src/app.ts", "ui/src/main.ts"]);
 
 /** Identify ESM forwarding and direct exports of private imports.
@@ -695,6 +703,17 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
         const resolved = path.posix
           .join(path.posix.dirname(file), name)
           .replace(/\.js$/, ".ts");
+        if (
+          resolved === managedOwnerCommand ||
+          (resolved === managedOwnerIntake && file !== managedOwnerCommand)
+        ) {
+          fail(
+            node,
+            "architecture",
+            "Only the standalone managed bucket receipt command may import owner intake, and production modules cannot import that command.",
+          );
+          return;
+        }
         if (!(resolved in files))
           fail(
             node,
@@ -877,8 +896,7 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           !(
             (file === "scripts/hosting-usage.ts" &&
               resolved === hostingUsageContract) ||
-            (file === "scripts/managed-bucket-owner-receipt.ts" &&
-              resolved === "src/managed-bucket/owner-intake.ts") ||
+            (file === managedOwnerCommand && resolved === managedOwnerIntake) ||
             resolved.startsWith("scripts/") ||
             resolved === "neon.ts" ||
             resolved === "src/trial/deployment.ts"
@@ -887,7 +905,7 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           fail(
             node,
             "architecture",
-            "Scripts may compose scripts, reviewed owner adapters, shared usage contracts, deployment configuration and the environment allowlist only.",
+            "Scripts may compose other scripts, reviewed usage contracts, deployment configuration and the environment allowlist only.",
           );
         if (!typeOnly) graph.get(file)?.push(resolved);
       } else if (file === bucketReviewFixture) {

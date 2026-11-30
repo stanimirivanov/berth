@@ -74,6 +74,34 @@ jobs:
       - run: pnpm run build:oci-storage
       - run: pnpm run build:inventory
       - run: pnpm run build:managed-bucket
+      - run: pnpm run build:ui:managed
+      - name: Compile the staged managed Pages Functions
+        working-directory: ui/dist/managed/ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          pnpm dlx wrangler@4.168.0 pages functions build functions \
+            --outdir "$scratch/worker" --output-routes-path "$scratch/routes.json" \
+            --compatibility-date 2024-11-11
+          node --input-type=module - "$scratch/routes.json" <<'JS'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+
+          const staged = JSON.parse(readFileSync("browser/_routes.json", "utf8"));
+          assert.deepEqual(staged, {
+            version: 1,
+            include: [
+              "/api/history", "/api/history/*", "/api/inventory", "/api/inventory/*",
+              "/api/retry", "/api/retry/*", "/api/oci-allowance-evidence",
+            ],
+            exclude: [],
+          });
+          const compiled = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          assert.equal(compiled.version, 1);
+          assert.deepEqual(compiled.include, ["/api/*"]);
+          assert.deepEqual(compiled.exclude, []);
+          JS
       - run: pnpm run build:state-probe
       - run: pnpm run test:setup-db
         env:

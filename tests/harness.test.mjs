@@ -1110,6 +1110,31 @@ test("owner usage collector and browser share only the dependency-free usage con
   );
 });
 
+test("managed owner intake construction belongs to the standalone receipt command", () => {
+  const intake = "src/managed-bucket/owner-intake.ts";
+  const command = "scripts/managed-bucket-owner-receipt.ts";
+  const files = {
+    [intake]: "",
+    [command]:
+      'import { managedBucketOwnerIntake } from "../src/managed-bucket/owner-intake.ts";',
+    "src/managed-bucket/host.ts": "",
+    "scripts/other.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, source] of /** @type {[string, string][]} */ ([
+    ["src/managed-bucket/host.ts", 'import "./owner-intake.ts";'],
+    ["scripts/other.ts", 'import "../src/managed-bucket/owner-intake.ts";'],
+    ["scripts/other.ts", 'import "./managed-bucket-owner-receipt.ts";'],
+  ])) {
+    assert.ok(
+      analyze({ ...files, [file]: source }).some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+      source,
+    );
+  }
+});
+
 test("OCI storage adapters share a neutral wire contract with no dependencies", () => {
   const wire = "contracts/oci-storage.ts";
   const bridge = "ui/contracts/oci-storage.ts";

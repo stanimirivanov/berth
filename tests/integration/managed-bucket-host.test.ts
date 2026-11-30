@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   bucketApprovalPath,
   bucketCancellationPath,
@@ -111,6 +112,29 @@ test("managed host authorizes against database evidence and completes exactly on
     { kind: "collision", name: "Fixture.RootCollision" },
   );
 
+  for (const discovery of [
+    { ...fixture.nameEvidence.discovery, tenancy: undefined },
+    { ...fixture.nameEvidence.discovery, region: undefined },
+    {
+      ...fixture.nameEvidence.discovery,
+      tenancy: "ocid1.tenancy.oc1..foreignfixture",
+    },
+    { ...fixture.nameEvidence.discovery, region: "us-ashburn-1" },
+  ]) {
+    const response = await fixture
+      .restart({
+        BERTH_MANAGED_NAME_EVIDENCE: JSON.stringify({
+          ...fixture.nameEvidence,
+          discovery,
+        }),
+      })
+      .fetch(reviewOf(name));
+    assert.equal(response.status, 200);
+    const blocked = await response.json();
+    assert.ok(blocked.blockers.includes("name-unverified"));
+    assert.equal(blocked.approval, undefined);
+  }
+
   for (const nameEvidence of [
     undefined,
     JSON.stringify({
@@ -154,6 +178,22 @@ test("managed host authorizes against database evidence and completes exactly on
   );
   assert.deepEqual(fixture.wire.calls, []);
 
+  await fixture.admin.query(
+    "GRANT EXECUTE ON FUNCTION berth_oci_allowances.storage_snapshot(text) TO berth_bucket_allowance_reader WITH GRANT OPTION",
+  );
+  try {
+    const response = await fixture.restart().fetch(reviewOf(name));
+    assert.equal(response.status, 200);
+    const blocked = await response.json();
+    assert.ok(blocked.blockers.includes("storage-unverified"));
+    assert.equal(blocked.approval, undefined);
+    assert.deepEqual(fixture.wire.calls, []);
+  } finally {
+    await fixture.admin.query(
+      "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION berth_oci_allowances.storage_snapshot(text) FROM berth_bucket_allowance_reader",
+    );
+  }
+
   const review = await api.fetch(reviewOf(name));
   assert.equal(review.status, 200);
   const plan = await review.json();
@@ -190,6 +230,25 @@ test("managed host authorizes against database evidence and completes exactly on
   await fixture.admin.query(
     "REVOKE INSERT (plan) ON berth_bucket.operation FROM berth_bucket_settlement",
   );
+  for (const capability of [
+    "USAGE ON SCHEMA berth_bucket TO berth_bucket_writer",
+    "SELECT ON berth_bucket.operation TO berth_bucket_writer",
+    "INSERT (plan) ON berth_bucket.operation TO berth_bucket_writer",
+  ]) {
+    await fixture.admin.query(`GRANT ${capability} WITH GRANT OPTION`);
+    try {
+      assert.equal(
+        (await fixture.restart().fetch(delivery(id))).status,
+        503,
+        capability,
+      );
+      assert.deepEqual(fixture.wire.calls, []);
+    } finally {
+      await fixture.admin.query(
+        `REVOKE GRANT OPTION FOR ${capability.replace(" TO ", " FROM ")}`,
+      );
+    }
+  }
   assert.deepEqual(fixture.wire.calls, []);
 
   const creation = await fixture.restart().fetch(delivery(id));
@@ -369,7 +428,8 @@ test("signed response loss preserves hosted accounting and admits independent re
   const deletion = await fixture.restart().fetch(delivery());
   assert.deepEqual(fixture.wire.failures, []);
   assert.deepEqual(await deletion.json(), { phase: "removal-unconfirmed" });
-  assert.equal((await inventory()).items[0].presence, "uncertain");
+  const uncertainInventory = (await inventory()).items;
+  assert.equal(uncertainInventory[0].presence, "uncertain");
   const unresolved = await history(teardown);
   assert.equal(unresolved.outcome, "needs-reconciliation");
   assert.deepEqual(unresolved.budgets.cleanup, { used: 6, limit: 7 });
@@ -405,27 +465,76 @@ test("signed response loss preserves hosted accounting and admits independent re
   );
 
   const target = { ...managedFixtureScope, name, instance: current.instance };
-  const observedAt = new Date().toISOString();
-  const evidence: OwnerTeardownEvidence = {
+  assert.deepEqual(fixture.wire.ownerCalls, []);
+  const owner = fixture.independentOwnerProvider();
+  const signal = AbortSignal.timeout(5000);
+  const identity = await owner(
+    "identity",
     target,
+    fixture.wire.id,
+    null,
+    signal,
+  );
+  assert.equal(identity.kind, "identified");
+  assert.equal(identity.bucket.id, fixture.wire.id);
+  for (const step of ["objects", "versions", "uploads"] as const) {
+    assert.deepEqual(
+      await owner(step, target, identity.bucket.id, identity.revision, signal),
+      { kind: "empty" },
+    );
+  }
+  assert.deepEqual(
+    await owner(
+      "revision",
+      target,
+      identity.bucket.id,
+      identity.revision,
+      signal,
+    ),
+    identity,
+  );
+  // The synthetic provider's HTTP Date has whole-second precision and intake requires proof after approval.
+  await delay(1000 - (Date.now() % 1000));
+  const deleted = await owner(
+    "delete",
+    target,
+    identity.bucket.id,
+    identity.revision,
+    signal,
+  );
+  assert.equal(deleted.kind, "deleted");
+  const absent = await owner(
+    "absence",
+    target,
+    identity.bucket.id,
+    identity.revision,
+    signal,
+  );
+  assert.equal(absent.kind, "absent");
+  const observedAt = absent.receipt.observedAt;
+  const evidence: OwnerTeardownEvidence = {
+    target: absent.target,
     teardown,
-    providerId: fixture.wire.id,
+    providerId: absent.providerId,
     observedAt,
     presence: "verified-absent",
     deletion: {
       kind: "conditional-delete",
-      revision: fixture.wire.revision,
+      revision: absent.revision,
       status: 204,
-      requestId: "owner/delete/fixture",
-      acknowledgedAt: observedAt,
+      requestId: deleted.receipt.requestId,
+      acknowledgedAt: deleted.receipt.observedAt,
     },
     absence: {
       kind: "complete-authenticated-listing",
-      scope: managedFixtureScope,
+      scope: absent.target,
       status: 200,
-      requestId: "owner/list/fixture",
+      requestId: absent.receipt.requestId,
     },
   };
+  assert.match(evidence.deletion.requestId, /^owner\/DELETE\//);
+  assert.match(evidence.absence.requestId, /^owner\/GET\//);
+  assert.deepEqual((await inventory()).items, uncertainInventory);
   const submit = fixture.independentIntake();
   assert.equal(
     await submit({
@@ -444,6 +553,16 @@ test("signed response loss preserves hosted accounting and admits independent re
     teardown: { ...unresolved.teardown, ownerRemovedAt: observedAt },
   });
   assert.deepEqual((await inventory()).items, []);
+  assert.deepEqual(fixture.wire.failures, []);
+  assert.deepEqual(fixture.wire.ownerCalls, [
+    "get",
+    "objects",
+    "versions",
+    "uploads",
+    "get",
+    "delete",
+    "absence",
+  ]);
   assert.deepEqual(fixture.wire.calls, [
     "create",
     "get",

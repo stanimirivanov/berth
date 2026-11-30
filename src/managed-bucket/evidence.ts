@@ -75,6 +75,8 @@ function listedNames(
     target.compartment !== scope.compartment ||
     target.namespace !== scope.namespace ||
     !namespaceReceipt ||
+    discovery?.tenancy !== scope.tenancy ||
+    discovery.region !== scope.region ||
     !Array.isArray(compartments) ||
     compartments.length > 1000 ||
     !compartments.every(
@@ -123,7 +125,14 @@ function listedNames(
     names,
     observedAt: new Date(Math.min(...times)).toISOString(),
     latest: Math.max(...times),
-    provenance: { discovery: namespaceReceipt, listings: evidence.slice(1) },
+    provenance: {
+      discovery: {
+        ...namespaceReceipt,
+        tenancy: scope.tenancy,
+        region: scope.region,
+      },
+      listings: evidence.slice(1),
+    },
   };
 }
 

@@ -141,6 +141,9 @@ by the proxy tests. The Angular compiler erases these bindings in browser code.
 History and Retry composition imports their retained adapters for typed
 operations. The package allowlist grants the PostgreSQL driver to the adapters.
 They own credentials, role checks and connection lifetimes.
+The standalone `scripts/managed-bucket-owner-receipt.ts` command alone may import
+`src/managed-bucket/owner-intake.ts` to construct the independent owner capability.
+The import gate rejects production imports of the command itself.
 
 The web graph covers `ui/src/`, `ui/edge/` and `ui/functions/`. The harness
 prefers an exact source file, then uses TypeScript's bundler rules, including

@@ -43,8 +43,9 @@ their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
 individual logins and arrange private passwords. Use direct `neondb` connections
 on the same Neon endpoint with `sslmode=verify-full&channel_binding=require`.
-The runtime checks the effective role, membership, ownership and mutation grants
-on connection. If Neon supplies `DATABASE_URL` or `DATABASE_URL_UNPOOLED`, either
+The runtime checks the effective role, membership, ownership and exact managed
+relation grants on connection. Keep grant options off the managed schema,
+relation, column and snapshot privileges. If Neon supplies `DATABASE_URL` or `DATABASE_URL_UNPOOLED`, either
 must match the validated writer binding.
 
 | Neon binding | Capability |
@@ -63,8 +64,9 @@ must match the validated writer binding.
 
 The name binding records the saved `scope`, the authenticated `discovery` receipt
 for the full compartment list including the tenancy root, and `pages` with one
-terminal authenticated ListBuckets receipt per compartment. Discovery carries
-`compartments`. Each page carries tenancy, region, namespace, compartment and
+terminal authenticated ListBuckets receipt per compartment. Discovery carries its
+own tenancy and home region plus `compartments`. Each page carries tenancy,
+region, namespace, compartment and
 `names`. A receipt carries `source` (`oci-list-compartments` or
 `oci-list-buckets`), `requestId`, `observedAt`, `status` (200), `coverage`
 (`complete`) and `nextPage` (null). Use canonical UTC timestamps. Provide all
@@ -115,13 +117,21 @@ before retrying if acknowledgement is uncertain.
 Keep the trigger disabled until an authorized exercise establishes the actual
 gateway attestation, confirms all scoped database and OCI access, and supplies
 fresh qualified account, name, storage and request evidence. The local candidate
-takes saved name and retained activity bindings. Qualification still needs a
-reviewed way to obtain and refresh complete evidence in the actual tenancy, plus
-current hosting headroom and independent owner access. Review the gateway's
+takes saved name and retained activity bindings. The local tests build name
+evidence from signed, intercepted reads of a complete synthetic tenancy. Live
+collection and refresh of complete authenticated compartment discovery, namespace
+listings and request activity for the exact tenancy and home region are #210
+prerequisites, along with current hosting headroom and independent owner access. Review the gateway's
 treatment of the schedule attestation header before allowing real dispatch.
 Qualify one provision and a separately approved teardown with the owner computer
 offline throughout each hosted operation. Keep the 160 normal and 40 protected
 request bounds and the seven-request teardown cap.
+
+The managed artifact projects the managed ledger for History and Inventory.
+The existing retained-trial History and Inventory deployments and the separate
+read-only rollback artifact remain available. Decide before release whether the
+managed UI should also project retained-trial records. Keep the historical
+ledgers separate.
 
 If qualification cannot proceed or hosted results become uncertain, keep or
 restore the separately staged read-only artifact, keep the managed trigger

@@ -1,6 +1,4 @@
-import { isBucketName } from "../../../contracts/bucket-review-path.ts";
 import { isTeardownRevision } from "../../../contracts/bucket-teardown.ts";
-import { isOperationId } from "../../../contracts/history-fields.ts";
 import {
   type BucketObservation,
   type BucketProvider,
@@ -8,16 +6,18 @@ import {
   type BucketTarget,
   type BucketVerificationObserver,
   privateStandardBucket,
-  sameBucketScope,
 } from "../../application/bucket-provisioning/contract.ts";
 import { bucketConfiguration, isBucketId } from "./bucket-evidence.ts";
 import {
   BucketFailure,
-  type BucketIntent,
   type boundedObjectSdk,
   bucketClient,
   type ObservedBucket,
 } from "./client.ts";
+import {
+  managedBucketIntent,
+  oneShotBucketDispatch,
+} from "./managed-request.ts";
 
 /** A fresh SDK is bound to a single reserved request, the execution signal and optional creation cutoff. */
 type OpenManagedSdk = (
@@ -63,38 +63,13 @@ export function managedBucketProvider(
     signal: AbortSignal,
     creationDeadline?: number,
   ) {
-    if (
-      !sameBucketScope(scope, target) ||
-      !isBucketName(target.name) ||
-      target.name === "." ||
-      target.name === ".." ||
-      !isOperationId(target.instance)
-    ) {
-      throw new BucketFailure("invalid-intent");
-    }
+    const intent = managedBucketIntent(scope, target);
     signal.throwIfAborted();
-    const intent: BucketIntent = {
-      operation: target.instance,
-      marker: target.instance,
-      bucket: target.name,
-      namespace: scope.namespace,
-      compartment: scope.compartment,
-      region: scope.region,
-    };
     const sdk = open(signal, creationDeadline);
     try {
-      let used = false;
       const client = bucketClient(
         sdk,
-        {
-          /** Consume the caller's committed reservation with one SDK request. */
-          async dispatch(_action, request) {
-            signal.throwIfAborted();
-            if (used) throw new BucketFailure("budget");
-            used = true;
-            return request();
-          },
-        },
+        oneShotBucketDispatch(signal),
         scope.region,
       );
       const { bucket, eTag } = await client[action](intent);

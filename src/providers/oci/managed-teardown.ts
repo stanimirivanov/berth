@@ -1,11 +1,9 @@
 import { isBucketName } from "../../../contracts/bucket-review-path.ts";
 import { isTeardownRevision } from "../../../contracts/bucket-teardown.ts";
-import { isOperationId } from "../../../contracts/history-fields.ts";
 import { isBucketId } from "../../../contracts/oci-bucket-identity.ts";
-import {
-  type BucketScope,
-  type BucketTarget,
-  sameBucketScope,
+import type {
+  BucketScope,
+  BucketTarget,
 } from "../../application/bucket-provisioning/contract.ts";
 import {
   isTeardownRequestId,
@@ -24,6 +22,10 @@ import {
   type ObjectSdk,
   objectClient,
 } from "./client.ts";
+import {
+  managedBucketIntent,
+  oneShotBucketDispatch,
+} from "./managed-request.ts";
 
 /** Refuse untyped entries and require a terminal page before asserting emptiness. */
 function contents(
@@ -137,41 +139,16 @@ export function managedBucketTeardown(
   open: (signal: AbortSignal) => TeardownSdk,
 ): TeardownProvider {
   return async (step, target, providerId, revision, signal) => {
-    if (
-      !sameBucketScope(scope, target) ||
-      !isBucketName(target.name) ||
-      target.name === "." ||
-      target.name === ".." ||
-      !isOperationId(target.instance) ||
-      !isBucketId(providerId)
-    ) {
-      throw new BucketFailure("invalid-intent");
-    }
+    const intent = managedBucketIntent(scope, target);
+    if (!isBucketId(providerId)) throw new BucketFailure("invalid-intent");
     signal.throwIfAborted();
     const sdk = open(signal);
     try {
-      let used = false;
       const client = objectClient(
         sdk,
-        {
-          /** Consume the invocation's committed reservation before one SDK call. */
-          async dispatch(_action, send) {
-            signal.throwIfAborted();
-            if (used) throw new BucketFailure("budget");
-            used = true;
-            return send();
-          },
-        },
-        target.region,
+        oneShotBucketDispatch(signal),
+        scope.region,
       );
-      const intent = {
-        operation: target.instance,
-        marker: target.instance,
-        bucket: target.name,
-        namespace: target.namespace,
-        compartment: target.compartment,
-        region: target.region,
-      };
       switch (step) {
         case "identity":
         case "revision":

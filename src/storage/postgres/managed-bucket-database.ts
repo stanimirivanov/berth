@@ -161,22 +161,25 @@ const verifyConnection = `SELECT current_user = $1 AND session_user = current_us
   AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
   AND NOT EXISTS (SELECT FROM pg_database WHERE datdba = r.oid)
   AND NOT EXISTS (SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_temp%'
-    AND (n.nspowner = r.oid OR has_schema_privilege(r.oid, n.oid, 'CREATE')))
+    AND (n.nspowner = r.oid OR has_schema_privilege(r.oid, n.oid, 'CREATE')
+      OR (left(n.nspname, 6) = 'berth_' AND has_schema_privilege(r.oid, n.oid, 'USAGE WITH GRANT OPTION'))))
   AND NOT EXISTS (
     SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE left(n.nspname, 6) = 'berth_' AND (
       c.relowner = r.oid
       OR (c.relkind IN ('r','p','v','m','f') AND (
         has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+        OR has_table_privilege(r.oid,c.oid,'SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')
         OR pg_has_role(r.oid, c.relowner, 'MEMBER')
         OR EXISTS (
           SELECT FROM pg_attribute a CROSS JOIN (VALUES ('select'), ('insert'), ('update'), ('references')) AS p(privilege)
           WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-            AND has_column_privilege(r.oid,c.oid,a.attnum,p.privilege)
-            IS DISTINCT FROM COALESCE(n.nspname = 'berth_bucket' AND (
-              $2::jsonb -> c.relname ->> p.privilege = '*' OR
-              a.attname::text = ANY(string_to_array($2::jsonb -> c.relname ->> p.privilege, ' '))
-            ), false)
+            AND (has_column_privilege(r.oid,c.oid,a.attnum,p.privilege || ' WITH GRANT OPTION')
+              OR has_column_privilege(r.oid,c.oid,a.attnum,p.privilege)
+              IS DISTINCT FROM COALESCE(n.nspname = 'berth_bucket' AND (
+                $2::jsonb -> c.relname ->> p.privilege = '*' OR
+                a.attname::text = ANY(string_to_array($2::jsonb -> c.relname ->> p.privilege, ' '))
+              ), false))
         )
       )) OR (c.relkind = 'S' AND has_sequence_privilege(r.oid,c.oid,'USAGE,SELECT,UPDATE'))
     )
@@ -184,7 +187,8 @@ const verifyConnection = `SELECT current_user = $1 AND session_user = current_us
   AND NOT EXISTS (
     SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE left(n.nspname, 6) = 'berth_' AND (
-      p.proowner = r.oid OR (has_function_privilege(r.oid,p.oid,'EXECUTE')
+      p.proowner = r.oid OR has_function_privilege(r.oid,p.oid,'EXECUTE WITH GRANT OPTION')
+      OR (has_function_privilege(r.oid,p.oid,'EXECUTE')
         AND p.oid IS DISTINCT FROM to_regprocedure($3))
     )
   ) AS restricted FROM pg_roles r WHERE r.rolname = current_user`;
