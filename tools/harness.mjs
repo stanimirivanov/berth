@@ -10,9 +10,11 @@ const runtimePackages = {
   "src/http/bounded-json.ts": [],
   "src/application/d1/contract.ts": [],
   "src/application/d1/lifecycle.ts": [],
+  "src/application/d1/scheduled.ts": ["node:crypto"],
   "src/application/d1/validation.ts": [],
   "src/storage/postgres/d1-lifecycle.ts": ["pg"],
   "src/providers/cloudflare/d1-management.ts": ["node:https", "node:stream"],
+  "src/managed-d1/host.ts": [],
   "src/application/bucket-provisioning/contract.ts": [],
   "src/application/bucket-provisioning/provisioning.ts": ["node:crypto"],
   "src/application/bucket-provisioning/scheduled.ts": ["node:crypto"],
@@ -110,6 +112,16 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   "src/application/d1/lifecycle.ts": [
     "src/application/d1/contract.ts",
     "src/application/d1/validation.ts",
+  ],
+  "src/application/d1/scheduled.ts": [
+    "src/application/d1/validation.ts",
+    "src/http/bounded-json.ts",
+  ],
+  "src/managed-d1/host.ts": [
+    "src/application/d1/contract.ts",
+    "src/application/d1/lifecycle.ts",
+    "src/application/d1/scheduled.ts",
+    "src/storage/postgres/d1-lifecycle.ts",
   ],
   "src/storage/postgres/d1-lifecycle.ts": [
     "src/application/d1/contract.ts",
@@ -775,7 +787,10 @@ export function analyze(files, { requireTsExtensions = false } = {}) {
           file.startsWith("src/") &&
           !(
             applicationImports[file]?.includes(resolved) ||
-            (file === "src/storage/postgres/d1-lifecycle.ts" &&
+            ([
+              "src/storage/postgres/d1-lifecycle.ts",
+              "src/application/d1/scheduled.ts",
+            ].includes(file) &&
               resolved === "src/application/d1/lifecycle.ts" &&
               typeOnly) ||
             ([

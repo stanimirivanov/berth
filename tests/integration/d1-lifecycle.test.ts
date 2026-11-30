@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { after, before, beforeEach, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,6 +10,7 @@ import {
   type D1OwnerRemovalEvidence,
   d1Lifecycle,
 } from "../../src/application/d1/lifecycle.ts";
+import { hostedD1Schedule } from "../../src/managed-d1/host.ts";
 import { d1Management } from "../../src/providers/cloudflare/d1-management.ts";
 import {
   postgresD1Ledger,
@@ -56,7 +57,9 @@ before(async () => {
   );
 });
 beforeEach(async () => {
-  await administrator.query("TRUNCATE berth_d1.request, berth_d1.operation");
+  await administrator.query(
+    "TRUNCATE berth_d1.schedule_receipt, berth_d1.request, berth_d1.operation",
+  );
 });
 after(async () => {
   await executor.end();
@@ -119,6 +122,325 @@ function provision() {
     requestLimit: 3,
   };
 }
+
+const neonTrigger = "trigger-disposable-d1";
+
+/** Construct the v1 Neon delivery that the fixture gateway would attest. */
+function nativeDelivery(
+  id: string,
+  scheduledAt: string,
+  options: {
+    path?: string;
+    header?: string | null;
+    trigger?: string;
+    rawBody?: string;
+  } = {},
+) {
+  const header = options.header === undefined ? id : options.header;
+  return new Request(`https://function.test${options.path ?? "/scheduled"}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(header === null ? {} : { "x-neon-trigger-invocation-id": header }),
+    },
+    body:
+      options.rawBody ??
+      JSON.stringify({
+        version: 1,
+        invocation_id: id,
+        trigger: {
+          type: "schedule",
+          id: options.trigger ?? neonTrigger,
+          name: "d1-test",
+        },
+        data: { scheduled_at: scheduledAt },
+        previous_attempts: [],
+        previous_attempts_omitted: 0,
+      }),
+  });
+}
+
+/** Inspect only committed synthetic receipt digests and their approved operation. */
+async function scheduledReceipts() {
+  const { rows } = await administrator.query<{
+    delivery_hash: string;
+    operation_id: string;
+    scheduled_at: Date;
+  }>(
+    "SELECT delivery_hash, operation_id, scheduled_at FROM berth_d1.schedule_receipt ORDER BY scheduled_at",
+  );
+  return rows;
+}
+
+/** Give the next synthetic occurrence a timestamp after the committed owner approval. */
+async function nextOccurrence() {
+  const stamp = new Date(Date.now() + 20).toISOString();
+  await delay(25);
+  return stamp;
+}
+
+/** Verify that the schedule transaction read the row before its blocker released it. */
+async function waitForScheduleLock(pid: number, closesAt: string) {
+  while (Date.now() < Date.parse(closesAt)) {
+    const { rowCount } = await administrator.query(
+      `SELECT pid FROM pg_stat_activity
+       WHERE usename = 'berth_d1_executor' AND state = 'active'
+         AND wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))
+         AND clock_timestamp() < $2::timestamptz`,
+      [pid, closesAt],
+    );
+    if (rowCount === 1) return;
+    await delay(10);
+  }
+  assert.fail("The schedule claim did not block before the approval closed");
+}
+
+test("D1 native schedule scopes an attested delivery to one approved operation across concurrent hosts and restart", async () => {
+  const approval = { ...provision(), requestLimit: 2 };
+  const created = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<Response>();
+  const { provider, requests } = intercept((_url, method) => {
+    if (method === "GET") return listing([]);
+    assert.equal(method, "POST");
+    created.resolve();
+    return reply.promise;
+  });
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const scheduledAt = await nextOccurrence();
+  const compose = (sql: Pick<pg.Pool, "query">) =>
+    hostedD1Schedule(
+      { operationId: approval.id, triggerId: neonTrigger },
+      sql,
+      provider,
+    );
+  const second = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  let running: Promise<Response> | undefined;
+  const id = "native-create-occurrence";
+  try {
+    const host = compose(executor);
+    for (const [status, request] of [
+      [401, nativeDelivery(id, scheduledAt, { header: null })],
+      [400, nativeDelivery(id, scheduledAt, { header: "different-id" })],
+      [400, nativeDelivery(id, scheduledAt, { trigger: "trigger-foreign" })],
+      [400, nativeDelivery(id, "2026-02-30T01:02:03Z")],
+      [400, nativeDelivery(id, "2026-11-30T01:02:03.123456Z")],
+      [400, nativeDelivery(id, scheduledAt, { rawBody: "[}" })],
+      [
+        400,
+        nativeDelivery(id, scheduledAt, {
+          rawBody: JSON.stringify("x".repeat(4096)),
+        }),
+      ],
+      [
+        404,
+        nativeDelivery(id, scheduledAt, {
+          path: "/scheduled?operationId=another",
+        }),
+      ],
+      [404, new Request("https://function.test/scheduled")],
+    ] as const) {
+      const response = await host.fetch(request);
+      assert.equal(response.status, status);
+      assert.equal(await response.text(), "");
+    }
+    const future = new Date(Date.now() + 15_000).toISOString();
+    assert.equal((await host.fetch(nativeDelivery(id, future))).status, 204);
+    const anotherOperation = hostedD1Schedule(
+      {
+        operationId: randomUUID(),
+        triggerId: neonTrigger,
+      },
+      executor,
+      provider,
+    );
+    assert.equal(
+      (await anotherOperation.fetch(nativeDelivery(id, scheduledAt))).status,
+      204,
+    );
+    assert.deepEqual(requests, []);
+    assert.deepEqual(await scheduledReceipts(), []);
+    // A failed epoch update must roll back the receipt so the same native retry can still claim.
+    await administrator.query(
+      "ALTER TABLE berth_d1.operation ADD CONSTRAINT fixture_dispatch_interrupted CHECK (dispatch_id IS NULL)",
+    );
+    try {
+      const interrupted = await host.fetch(nativeDelivery(id, scheduledAt));
+      assert.equal(interrupted.status, 503);
+      assert.equal(await interrupted.text(), "");
+      assert.deepEqual(await scheduledReceipts(), []);
+      assert.deepEqual(requests, []);
+      const history = await app.history(approval.id);
+      assert.equal(history?.dispatchId, null);
+      assert.deepEqual(history?.requests, []);
+    } finally {
+      await administrator.query(
+        "ALTER TABLE berth_d1.operation DROP CONSTRAINT fixture_dispatch_interrupted",
+      );
+    }
+    running = host.fetch(nativeDelivery(id, scheduledAt.replace("Z", "000Z")));
+    await Promise.race([
+      created.promise,
+      running.then(() => assert.fail("Native trigger never sent CREATE")),
+    ]);
+    const retry = await compose(second).fetch(nativeDelivery(id, scheduledAt));
+    assert.equal(retry.status, 204);
+    assert.equal(await retry.text(), "");
+  } finally {
+    reply.resolve(success({ name, uuid }));
+    await running;
+    await second.end();
+  }
+  assert.equal((await running)?.status, 204);
+  const restarted = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  try {
+    assert.equal(
+      (await compose(restarted).fetch(nativeDelivery(id, scheduledAt))).status,
+      204,
+    );
+  } finally {
+    await restarted.end();
+  }
+  assert.deepEqual(requests, [
+    `GET ${collection}?page=1&per_page=10`,
+    `POST ${collection}`,
+  ]);
+  assert.deepEqual(
+    (await app.history(approval.id))?.requests.map(({ kind }) => kind),
+    ["inventory", "create"],
+  );
+  assert.deepEqual(await scheduledReceipts(), [
+    {
+      delivery_hash: createHash("sha256").update(id).digest("hex"),
+      operation_id: approval.id,
+      scheduled_at: new Date(scheduledAt),
+    },
+  ]);
+});
+
+test("D1 native scheduling checks expiry after the database lock and leaves ineligible work uncharged", async () => {
+  const approval = {
+    ...provision(),
+    closesAt: new Date(Date.now() + 1250).toISOString(),
+  };
+  const { provider, requests } = intercept(() =>
+    assert.fail("Unexpected provider request"),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const scheduledAt = await nextOccurrence();
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    executor,
+    provider,
+  );
+  const holder = await administrator.connect();
+  const {
+    rows: [session],
+  } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+  assert.ok(session);
+  let pending: Promise<Response> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query(
+      "SELECT id FROM berth_d1.operation WHERE id = $1 FOR UPDATE",
+      [approval.id],
+    );
+    pending = host.fetch(nativeDelivery("contended-occurrence", scheduledAt));
+    await waitForScheduleLock(session.pid, approval.closesAt);
+    await delay(Math.max(0, Date.parse(approval.closesAt) - Date.now()) + 20);
+  } finally {
+    await holder.query("ROLLBACK");
+    holder.release();
+    assert.equal((await pending)?.status, 204);
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await scheduledReceipts(), []);
+  const history = await app.history(approval.id);
+  assert.equal(history?.dispatchId, null);
+  assert.deepEqual(history?.requests, []);
+});
+
+test("D1 leaves the receipt uncharged when the contended operation becomes ineligible", async () => {
+  const approval = provision();
+  const { provider, requests } = intercept(() =>
+    assert.fail("Unexpected provider request"),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  const scheduledAt = await nextOccurrence();
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    executor,
+    provider,
+  );
+  const holder = await administrator.connect();
+  let pending: Promise<Response> | undefined;
+  try {
+    const {
+      rows: [session],
+    } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    assert.ok(session);
+    await holder.query("BEGIN");
+    await holder.query(
+      "UPDATE berth_d1.operation SET outcome = 'needs-reconciliation' WHERE id = $1",
+      [approval.id],
+    );
+    pending = host.fetch(nativeDelivery("superseded-occurrence", scheduledAt));
+    await waitForScheduleLock(
+      session.pid,
+      new Date(Date.now() + 1500).toISOString(),
+    );
+    await holder.query("COMMIT");
+  } finally {
+    await holder.query("ROLLBACK");
+    holder.release();
+    assert.equal((await pending)?.status, 204);
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await scheduledReceipts(), []);
+  const history = await app.history(approval.id);
+  assert.equal(history?.dispatchId, null);
+  assert.equal(history?.outcome, "needs-reconciliation");
+  assert.deepEqual(history.requests, []);
+});
+
+test("D1 bounds schedule age independently of the approved operation window", async () => {
+  const now = Date.now();
+  const approval = {
+    ...provision(),
+    opensAt: new Date(now - 420_000).toISOString(),
+    closesAt: new Date(now + 60_000).toISOString(),
+  };
+  const { provider, requests } = intercept(() =>
+    assert.fail("Unexpected provider request"),
+  );
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(approval), true);
+  // Simulate an older approval so only schedule freshness can reject the occurrence.
+  await administrator.query(
+    "UPDATE berth_d1.operation SET authorized_at = opens_at WHERE id = $1",
+    [approval.id],
+  );
+  const host = hostedD1Schedule(
+    { operationId: approval.id, triggerId: neonTrigger },
+    executor,
+    provider,
+  );
+  for (const age of [500_000, 360_000]) {
+    const scheduledAt = new Date(now - age).toISOString();
+    assert.equal(
+      (await host.fetch(nativeDelivery(`occurrence-${age}`, scheduledAt)))
+        .status,
+      204,
+    );
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await scheduledReceipts(), []);
+  const history = await app.history(approval.id);
+  assert.equal(history?.dispatchId, null);
+  assert.deepEqual(history?.requests, []);
+});
 
 test("D1 rejects a provisioning allowance scoped to a different name", async () => {
   const approval = provision();
@@ -249,6 +571,113 @@ function teardown(instanceId: string) {
     } as const,
   };
 }
+
+test("D1 resumes only the final listing for a fresh native occurrence after a committed DELETE acknowledgment", async () => {
+  const create = { ...provision(), requestLimit: 2 };
+  const replacement = { name, uuid: "33333333-3333-4333-8333-333333333333" };
+  let removed = false;
+  const { provider, requests } = intercept((url, method) => {
+    if (method === "POST") return success({ name, uuid });
+    if (method === "DELETE") {
+      removed = true;
+      return success(null);
+    }
+    if (url.endsWith(uuid)) return success({ name, uuid });
+    return listing(removed ? [replacement] : []);
+  });
+  const app = d1Lifecycle(ledger, provider);
+  assert.equal(await app.approveProvisioning(create), true);
+  await app.deliver(create.id);
+  const provisioning = await app.history(create.id);
+  const remove = teardown(create.id);
+  assert.equal(await app.approveTeardown(remove), true);
+  const scheduledAt = await nextOccurrence();
+  const binding = { operationId: remove.id, triggerId: neonTrigger };
+  const receipt = (id: string, at: string) => ({
+    delivery_hash: createHash("sha256").update(id).digest("hex"),
+    operation_id: remove.id,
+    scheduled_at: new Date(at),
+  });
+  // Roll back the final request reservation, as on connection loss before its commit.
+  await administrator.query(`
+    CREATE FUNCTION berth_d1.fixture_interrupt_listing() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.ordinal = 3 THEN RAISE EXCEPTION 'fixture interruption'; END IF;
+      RETURN NEW;
+    END; $$;
+    CREATE TRIGGER fixture_interrupt_listing BEFORE INSERT ON berth_d1.request
+    FOR EACH ROW EXECUTE FUNCTION berth_d1.fixture_interrupt_listing()
+  `);
+  const id = "native-delete-occurrence";
+  try {
+    const original = hostedD1Schedule(binding, executor, provider);
+    const interrupted = await original.fetch(nativeDelivery(id, scheduledAt));
+    assert.equal(interrupted.status, 503);
+    assert.equal(await interrupted.text(), "");
+  } finally {
+    await administrator.query(
+      "DROP TRIGGER fixture_interrupt_listing ON berth_d1.request; DROP FUNCTION berth_d1.fixture_interrupt_listing()",
+    );
+  }
+  const acknowledged = await app.history(remove.id);
+  assert.ok(acknowledged?.hostedDeletionAcknowledgedAt);
+  assert.ok(acknowledged.dispatchId);
+  assert.equal(acknowledged.settledAt, null);
+  assert.deepEqual(
+    acknowledged.requests.map(({ kind }) => kind),
+    ["get", "delete"],
+  );
+  assert.deepEqual(await scheduledReceipts(), [receipt(id, scheduledAt)]);
+  assert.deepEqual(requests, [
+    `GET ${collection}?page=1&per_page=10`,
+    `POST ${collection}`,
+    `GET ${collection}/${uuid}`,
+    `DELETE ${collection}/${uuid}`,
+  ]);
+  assert.deepEqual(await app.inventory(), [
+    { instanceId: create.id, presence: "uncertain", target },
+  ]);
+
+  const restarted = new pg.Pool({ ...config, user: "berth_d1_executor" });
+  const freshId = "native-delete-next-occurrence";
+  const freshAt = await nextOccurrence();
+  try {
+    const host = hostedD1Schedule(binding, restarted, provider);
+    assert.equal(
+      (await host.fetch(nativeDelivery(id, scheduledAt))).status,
+      204,
+    );
+    assert.deepEqual(await app.history(remove.id), acknowledged);
+    assert.equal(requests.length, 4);
+    assert.deepEqual(await scheduledReceipts(), [receipt(id, scheduledAt)]);
+    assert.equal(
+      (await host.fetch(nativeDelivery(freshId, freshAt))).status,
+      204,
+    );
+  } finally {
+    await restarted.end();
+  }
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4], `GET ${collection}?page=1&per_page=10`);
+  assert.deepEqual(await scheduledReceipts(), [
+    receipt(id, scheduledAt),
+    receipt(freshId, freshAt),
+  ]);
+  const settled = await app.history(remove.id);
+  assert.ok(settled?.settledAt);
+  assert.equal(settled.outcome, "succeeded");
+  assert.equal(settled.reason, "verified-removal");
+  assert.equal(settled.dispatchId, acknowledged.dispatchId);
+  assert.equal(
+    settled.hostedDeletionAcknowledgedAt,
+    acknowledged.hostedDeletionAcknowledgedAt,
+  );
+  assert.deepEqual(settled.requests.slice(0, 2), acknowledged.requests);
+  assert.equal(settled.requests[2]?.kind, "inventory");
+  assert.deepEqual(await app.history(create.id), provisioning);
+  assert.deepEqual(await app.inventory(), []);
+});
 
 test("D1 authorizes and verifies teardown separately after provisioning spends its own budget", async () => {
   const create = { ...provision(), requestLimit: 2 };

@@ -140,6 +140,54 @@ test("D1 lifecycle and storage protect the application and retained trial bounda
   }
 });
 
+test("native D1 schedule composes only injected SQL and the application port", () => {
+  const host = "src/managed-d1/host.ts";
+  const schedule = "src/application/d1/scheduled.ts";
+  const provider = "src/providers/cloudflare/d1-management.ts";
+  const fixture = "tests/fixtures/d1-host.ts";
+  const files = {
+    [host]: [
+      'import type { D1Management } from "../application/d1/contract.ts";',
+      'import { d1Lifecycle } from "../application/d1/lifecycle.ts";',
+      'import { d1Schedule } from "../application/d1/scheduled.ts";',
+      'import { postgresD1Ledger } from "../storage/postgres/d1-lifecycle.ts";',
+    ].join("\n"),
+    [schedule]: [
+      'import { createHash } from "node:crypto";',
+      'import { boundedJson } from "../../http/bounded-json.ts";',
+      'import type { D1ScheduledDelivery } from "./lifecycle.ts";',
+      'import { isD1Uuid } from "./validation.ts";',
+    ].join("\n"),
+    [provider]: "",
+    [fixture]: "",
+    "src/application/d1/contract.ts": "",
+    "src/application/d1/lifecycle.ts": "",
+    "src/application/d1/validation.ts": "",
+    "src/storage/postgres/d1-lifecycle.ts": "",
+    "src/http/bounded-json.ts": "",
+    "src/trial/live-index.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const [file, forbidden] of /** @type {const} */ ([
+    [host, 'import "../providers/cloudflare/d1-management.ts";'],
+    [host, 'import "../../tests/fixtures/d1-host.ts";'],
+    [host, 'import "pg";'],
+    [schedule, 'import "../../storage/postgres/d1-lifecycle.ts";'],
+    ["src/trial/live-index.ts", 'import "../managed-d1/host.ts";'],
+  ])) {
+    const findings = analyze({
+      ...files,
+      [file]: `${files[file]}\n${forbidden}`,
+    });
+    assert.ok(
+      findings.some(
+        ({ file: source, rule }) => source === file && rule === "architecture",
+      ),
+      forbidden,
+    );
+  }
+});
+
 test("managed teardown evidence validation has no administrator or network imports", () => {
   const evidence =
     "src/application/bucket-provisioning/owner-teardown-evidence.ts";

@@ -39,6 +39,12 @@ export interface D1TeardownApproval extends Approval {
   readonly proof: D1FixtureEmptiness;
 }
 
+/** An attested Neon occurrence, identified by its SHA-256 digest and canonical UTC date. */
+export interface D1ScheduledDelivery {
+  readonly hash: string;
+  readonly scheduledAt: string;
+}
+
 /** A durable execution epoch issued from the database clock before the adapter is invoked. */
 export interface D1Claim {
   readonly id: string;
@@ -164,7 +170,7 @@ export interface D1Settlement {
 export interface D1LifecycleLedger {
   authorizeProvisioning(approval: D1ProvisioningApproval): Promise<boolean>;
   authorizeTeardown(approval: D1TeardownApproval): Promise<boolean>;
-  begin(id: string): Promise<D1Claim | null>;
+  begin(id: string, delivery?: D1ScheduledDelivery): Promise<D1Claim | null>;
   reserve(
     claim: Pick<D1Claim, "id" | "dispatchId">,
     kind: D1ReservedRequest["kind"],
@@ -231,9 +237,9 @@ export function d1Lifecycle(
     },
 
     /** Claim a schedule delivery once, retaining every possible send before it reaches the transport. */
-    async deliver(id: string): Promise<void> {
+    async deliver(id: string, delivery?: D1ScheduledDelivery): Promise<void> {
       const startedAt = performance.now();
-      const claim = await ledger.begin(id);
+      const claim = await ledger.begin(id, delivery);
       if (!claim) return;
       const remaining =
         claim.remainingMilliseconds - Math.ceil(performance.now() - startedAt);

@@ -168,9 +168,15 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
       return rowCount === 1;
     },
 
-    /** Issue the only dispatch epoch, or resume an acknowledged teardown within that epoch. */
-    async begin(id) {
-      if (!isD1Uuid(id)) return null;
+    /** Atomically fence a native occurrence and issue or resume the sole dispatch epoch. */
+    async begin(id, delivery) {
+      if (
+        !isD1Uuid(id) ||
+        (delivery &&
+          (!/^[0-9a-f]{64}$/.test(delivery.hash) ||
+            !isD1FixtureTimestamp(delivery.scheduledAt)))
+      )
+        return null;
       const {
         rows: [row],
       } = await sql.query<
@@ -180,19 +186,38 @@ export function postgresD1Ledger(sql: Pick<Pool, "query">): D1LifecycleLedger {
           provisioning_ownership: D1OwnedReceipt | null;
         }
       >(
-        `WITH ${lockOperation}, claim AS (
-           UPDATE berth_d1.operation SET dispatch_id = coalesce(dispatch_id, gen_random_uuid())
-           FROM decision
-           WHERE id = locked_id AND outcome = 'active' AND owner_evidence IS NULL
-             AND checked_at >= opens_at AND checked_at < closes_at
-             AND (dispatch_id IS NULL OR (provisioning_id IS NOT NULL AND acknowledged_at IS NOT NULL
-               AND request_count = 2 AND request_count < request_limit))
-           RETURNING berth_d1.operation.*
+        // Read eligibility from the locked row version, which can differ from
+        // the statement snapshot after waiting on the old version of the row.
+        `WITH locked AS MATERIALIZED (
+           SELECT * FROM berth_d1.operation WHERE id = $1 FOR UPDATE
+         ), decision AS MATERIALIZED (
+           SELECT locked.*, clock_timestamp() AS checked_at FROM locked
+         ), eligible AS MATERIALIZED (
+           SELECT d.id, d.checked_at, p.ownership AS provisioning_ownership
+           FROM decision d LEFT JOIN berth_d1.operation p ON p.id = d.provisioning_id
+           WHERE d.outcome = 'active' AND d.owner_evidence IS NULL
+             AND d.checked_at >= d.opens_at AND d.checked_at <= d.closes_at - interval '1 millisecond'
+             AND (d.provisioning_id IS NULL OR (d.emptiness IS NOT NULL AND p.ownership IS NOT NULL))
+             AND (d.dispatch_id IS NULL OR (d.provisioning_id IS NOT NULL AND d.acknowledged_at IS NOT NULL
+               AND d.request_count = 2 AND d.request_count < d.request_limit))
+             AND ($2::text IS NULL OR (
+               $3::timestamptz >= greatest(d.opens_at, d.authorized_at)
+               AND $3::timestamptz <= d.checked_at
+               AND $3::timestamptz >= d.checked_at - interval '5 minutes'))
+         ), receipt AS (
+           INSERT INTO berth_d1.schedule_receipt (delivery_hash, operation_id, scheduled_at)
+           SELECT $2, id, $3 FROM eligible WHERE $2::text IS NOT NULL
+           ON CONFLICT DO NOTHING
+           RETURNING operation_id
+         ), claim AS (
+           UPDATE berth_d1.operation AS o SET dispatch_id = coalesce(o.dispatch_id, gen_random_uuid())
+           FROM eligible LEFT JOIN receipt ON receipt.operation_id = eligible.id
+           WHERE o.id = eligible.id AND ($2::text IS NULL OR receipt.operation_id IS NOT NULL)
+           RETURNING o.*, eligible.checked_at, eligible.provisioning_ownership
          )
-         SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - clock_timestamp())) * 1000)::integer AS remaining_ms,
-           p.ownership AS provisioning_ownership
-         FROM claim LEFT JOIN berth_d1.operation p ON p.id = claim.provisioning_id`,
-        [id],
+         SELECT claim.*, floor(extract(epoch FROM (claim.closes_at - claim.checked_at)) * 1000)::integer AS remaining_ms
+         FROM claim`,
+        [id, delivery?.hash ?? null, delivery?.scheduledAt ?? null],
       );
       if (!row || row.remaining_ms < 1) return null;
       let action: D1Claim["action"] = {

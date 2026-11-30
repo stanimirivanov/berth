@@ -86,6 +86,33 @@ listing provenance and write exclusion are trusted fixture inputs. Live
 Audit correlation, write exclusion and account qualification require separate
 evidence.
 
+## Native schedule candidate
+
+Issue [#251](https://github.com/stanimirivanov/berth/issues/251) composes a
+native Neon handler with the existing lifecycle, an injected SQL connection and
+an intercepted D1 adapter. It adds no deployment entry point or D1 credential
+binding. The handler accepts only `POST /scheduled` behind Neon's authenticated
+gateway. It matches the native invocation header to the bounded v1 envelope and
+the configured trigger. The host binds one preapproved operation ID. The request
+does not choose an approval or a provider target.
+
+PostgreSQL samples its clock after locking the operation. An occurrence must be
+at or after both authorization and window opening, at most five minutes old and
+at or before the sampled time. The operation must still be eligible before its
+window closes. A single transaction inserts the SHA-256 invocation receipt
+and issues or resumes the operation's execution epoch. The hosted response
+contains no operation details. Old deliveries leave the receipt and request
+counts unchanged. A new eligible occurrence can charge the single final
+listing after a saved DELETE acknowledgment, within the original epoch and
+request budget.
+
+The disposable executor login still supports the fixture's approval operations.
+A separately qualified schedule-only login is required for deployment. The
+existing [Neon proof](d1-neon-schedule-evidence.md) qualified gateway
+attestation and retry behavior without D1 access. The replay fence and
+interrupted DELETE continuation were verified locally. The partial/no-go verdict
+and OCI #210 hold remain in force.
+
 ## Local owner journey
 
 Run `BERTH_TEST_POSTGRES_PORT=<loopback-port> pnpm test:d1-fixture-browser`
