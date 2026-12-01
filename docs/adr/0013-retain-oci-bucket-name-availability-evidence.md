@@ -28,7 +28,9 @@ coverage and receipt summaries and dispatch accounting for older attempts.
 
 ## Shared request accounting
 
-Reserve the exact listing count after discovery under the tenancy lock. Each
+Retain the complete discovery receipt and required listing count when the count
+exceeds the cap or headroom cannot cover it. Reserve the exact listing count
+under the tenancy lock only when the cap and headroom allow it. Each
 eligible delivery can durably commit one provider dispatch, and a replay
 cannot commit another. Recheck headroom and the applicable authorization
 before each dispatch. An explicit diagnostic is available when monthly
@@ -47,3 +49,22 @@ The local workflow and ledger are delivered in
 delivery and lifecycle gates in
 [#262](https://github.com/stanimirivanov/berth/issues/262). See the
 [approved decisions](https://github.com/stanimirivanov/berth/issues/199#issuecomment-7313610657).
+
+## Local database access
+
+Apply `024_bucket_name_refresh.sql` before passing `{ nameRefresh: true }`
+as the fourth argument to `postgresBucketProvisioning`. Grant local roles
+access to `berth_bucket` and the refresh tables as follows.
+
+- The read connection selects from `name_refresh` and `name_refresh_request`.
+- The write connection selects from and inserts into the five refresh tables.
+  It updates attempt progress on `name_refresh` and settlement metadata on
+  `name_refresh_request`.
+- Settlement and independent removal select `id`, `tenancy`, `phase`,
+  `period_start` and `expires_at` from `name_refresh` and `attempt`,
+  `settled_at` and `deadline` from `name_refresh_request`. They update only
+  `phase`, `gap` and `names` on `name_refresh` to persist expiry under the lock.
+
+The [disposable fixture](../../tests/fixtures/bucket-provisioning.ts) shows
+the local grants. Hosted composition uses the default provisioning adapter
+and its migration 023 credentials.

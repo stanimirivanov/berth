@@ -355,16 +355,34 @@ async function activity(
   };
 }
 
+/** Use the managed bucket ledger with the default migration 023 access. */
+export function postgresBucketProvisioning(
+  connections: BucketConnections,
+  scope: BucketScope,
+  leaseMs?: number,
+): ProvisioningStore;
+
+/** Opt in to the local refresh ledger after applying migration 024 and its local grants. */
+export function postgresBucketProvisioning(
+  connections: BucketConnections,
+  scope: BucketScope,
+  leaseMs: number | undefined,
+  options: { nameRefresh: true },
+): ProvisioningStore & {
+  nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
+};
+
 /** Wire the durable ledger without coupling it to either the hosted trial or a provider SDK. */
 export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
-  includeNameRefresh = false,
+  options?: { nameRefresh: true },
 ): ProvisioningStore & {
-  nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
+  nameRefresh?: ReturnType<typeof postgresBucketNameRefresh>;
 } {
   const { tenancy, namespace, region, compartment } = scope;
+  const includeNameRefresh = options?.nameRefresh === true;
   if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 20_000)
     throw Error("Invalid lease");
 
@@ -387,7 +405,7 @@ export function postgresBucketProvisioning(
 
   /** Serialize all admissions and request commitments for the same OCI tenancy. */
   function transaction<T>(
-    work: (sql: BucketDatabase) => Promise<T>,
+    work: (sql: BucketDatabase, expired: ReadonlySet<string>) => Promise<T>,
     connect = connections.write,
   ): Promise<T> {
     return connect(async (sql) => {
@@ -397,9 +415,10 @@ export function postgresBucketProvisioning(
           "SELECT pg_advisory_xact_lock(hashtextextended($1, 175778))",
           [tenancy],
         );
-        if (includeNameRefresh && connect === connections.write)
-          await persistExpiredNameRefreshes(sql, tenancy);
-        const result = await work(sql);
+        const expired = includeNameRefresh
+          ? await persistExpiredNameRefreshes(sql, tenancy)
+          : new Set<string>();
+        const result = await work(sql, expired);
         await sql.query("COMMIT");
         return result;
       } catch (error) {
@@ -536,16 +555,18 @@ export function postgresBucketProvisioning(
   );
 
   return {
-    nameRefresh: postgresBucketNameRefresh(
-      scope,
-      {
-        transaction,
-        readOnly,
-        activity: (sql, now, exclude) =>
-          activity(sql, tenancy, now, null, false, true, exclude),
-      },
-      leaseMs,
-    ),
+    ...(includeNameRefresh && {
+      nameRefresh: postgresBucketNameRefresh(
+        scope,
+        {
+          transaction,
+          readOnly,
+          activity: (sql, now, exclude) =>
+            activity(sql, tenancy, now, null, false, true, exclude),
+        },
+        leaseMs,
+      ),
+    }),
     retry,
     teardown,
     verification: postgresBucketVerification(

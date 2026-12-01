@@ -1,4 +1,5 @@
 -- Local OCI bucket name refresh workflow and start request replay.
+-- Apply local opt-in grants separately. The managed migration 023 roles keep their existing grants.
 BEGIN;
 CREATE TABLE berth_bucket.name_refresh (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -13,10 +14,12 @@ CREATE TABLE berth_bucket.name_refresh (
   phase text NOT NULL DEFAULT 'pending' CHECK (phase IN ('pending', 'complete', 'incomplete')),
   observed_at timestamptz,
   gap text,
+  required integer CHECK (required > 0),
   compartments text[],
   covered integer NOT NULL DEFAULT 0 CHECK (covered BETWEEN 0 AND 7),
   names jsonb,
   CHECK (cardinality(compartments) BETWEEN 1 AND 7),
+  CHECK (compartments IS NULL OR (required IS NOT NULL AND cardinality(compartments) = required)),
   CHECK ((phase = 'incomplete') = (gap IS NOT NULL)),
   CHECK (names IS NULL OR jsonb_typeof(names) = 'array'),
   UNIQUE (tenancy, region, namespace, id)

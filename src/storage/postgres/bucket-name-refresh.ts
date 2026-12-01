@@ -18,7 +18,9 @@ import type { BucketDatabase } from "./bucket-retry.ts";
 
 /** Share the managed bucket transaction and request view for every accepted refresh. */
 interface NameRefreshAccess {
-  transaction<T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T>;
+  transaction<T>(
+    work: (sql: BucketDatabase, expired: ReadonlySet<string>) => Promise<T>,
+  ): Promise<T>;
   readOnly<T>(work: (sql: BucketDatabase) => Promise<T>): Promise<T>;
   activity(
     sql: BucketDatabase,
@@ -37,10 +39,12 @@ interface AttemptRow {
   period_start: Date;
   observed_at: Date | null;
   gap: NameRefreshGap | null;
+  required: number | null;
   compartments: string[] | null;
   covered: number;
   names: string[] | null;
   dispatches: number;
+  expiry_gap: NameRefreshGap | null;
   pending_deadline: Date | null;
 }
 
@@ -54,27 +58,42 @@ async function databaseTime(sql: BucketDatabase): Promise<number> {
   return now;
 }
 
-/** Project the attempt cutoff or an abandoned in-flight request. */
-function expiry(row: AttemptRow, now: number): NameRefreshGap | null {
-  if (row.phase !== "pending") return null;
-  if (row.period_start.toISOString() !== usagePeriod(now).periodStart)
-    return "period-ended";
-  if (row.expires_at.getTime() <= now) return "expired";
-  if (row.pending_deadline && row.pending_deadline.getTime() <= now)
-    return "provider-timeout";
-  return null;
+/** Use one expiry policy for the attempt projection, active holds and durable settlement. */
+const expiryGap = `CASE WHEN a.period_start <> $3 THEN 'period-ended'
+    WHEN a.expires_at <= $2 THEN 'expired'
+    WHEN EXISTS (SELECT FROM berth_bucket.name_refresh_request r WHERE r.attempt = a.id
+      AND r.settled_at IS NULL AND r.deadline <= $2) THEN 'provider-timeout' END`;
+
+/** Close expired attempts while retaining their receipts and committed requests. */
+async function expireNameRefreshes(
+  sql: BucketDatabase,
+  tenancy: string,
+  now: number,
+  attempt: string | null = null,
+): Promise<Set<string>> {
+  const { rows } = await sql.query<{ id: string }>(
+    `WITH expiring AS (
+      SELECT a.id, ${expiryGap} AS gap FROM berth_bucket.name_refresh a
+        WHERE a.tenancy = $1 AND a.phase = 'pending' AND ($4::uuid IS NULL OR a.id = $4)
+    )
+    UPDATE berth_bucket.name_refresh a SET phase = 'incomplete', gap = expiring.gap, names = NULL
+      FROM expiring WHERE a.id = expiring.id AND expiring.gap IS NOT NULL RETURNING a.id`,
+    [tenancy, new Date(now), usagePeriod(now).periodStart, attempt],
+  );
+  return new Set(rows.map(({ id }) => id));
 }
 
 /** Wire durable refresh state into the same tenancy ledger as provisioning. */
 export function postgresBucketNameRefresh(
-  scope: NameRefreshScope,
+  { tenancy, region, namespace }: NameRefreshScope,
   access: NameRefreshAccess,
   dispatchWindowMs: number,
 ): NameRefreshLedger {
-  const scopeValues = [scope.tenancy, scope.region, scope.namespace];
+  const scope = Object.freeze({ tenancy, region, namespace });
+  const scopeValues = [tenancy, region, namespace];
   const scoped = "(tenancy, region, namespace) = ($1, $2, $3)";
   const projection = `a.id, a.mode, a.phase, a.accepted_at, a.expires_at,
-    a.period_start, a.observed_at, a.gap, a.compartments, a.covered,
+    a.period_start, a.observed_at, a.gap, a.required, a.compartments, a.covered,
     (SELECT count(*)::int FROM berth_bucket.name_refresh_request WHERE attempt = a.id) AS dispatches,
     (SELECT deadline FROM berth_bucket.name_refresh_request WHERE attempt = a.id
       AND settled_at IS NULL) AS pending_deadline`;
@@ -84,12 +103,22 @@ export function postgresBucketNameRefresh(
     sql: BucketDatabase,
     id?: string,
     includeNames = false,
+    expiryAt?: number,
   ) {
     const { rows } = await sql.query<AttemptRow>(
-      `SELECT ${projection}${includeNames ? ", a.names" : ""}
-      FROM berth_bucket.name_refresh a WHERE ${scoped} AND ($4::uuid IS NULL OR id = $4)
+      `SELECT ${projection}${includeNames ? ", a.names" : ""},
+          CASE WHEN a.phase = 'pending' AND $2::timestamptz IS NOT NULL THEN ${expiryGap} END AS expiry_gap
+        FROM berth_bucket.name_refresh a
+        WHERE a.tenancy = $1 AND (a.region, a.namespace) = ($4, $5) AND ($6::uuid IS NULL OR a.id = $6)
         ORDER BY ordinal DESC LIMIT 1`,
-      [...scopeValues, id ?? null],
+      [
+        tenancy,
+        expiryAt === undefined ? null : new Date(expiryAt),
+        expiryAt === undefined ? null : usagePeriod(expiryAt).periodStart,
+        region,
+        namespace,
+        id ?? null,
+      ],
     );
     return rows[0] ?? null;
   }
@@ -114,9 +143,10 @@ export function postgresBucketNameRefresh(
     row: AttemptRow | null,
     now: number,
   ) {
-    const gap = row && expiry(row, now);
-    if (gap && row) await incomplete(sql, row.id, gap);
-    return gap;
+    return (
+      row?.phase === "pending" &&
+      (await expireNameRefreshes(sql, tenancy, now, row.id)).has(row.id)
+    );
   }
 
   /** Refresh saved evidence and confirm its deadline against the latest database time. */
@@ -135,13 +165,11 @@ export function postgresBucketNameRefresh(
       required,
     );
     const checkedAt = await databaseTime(sql);
-    const reason =
-      typeof result === "string"
-        ? result
-        : checkedAt >= result
-          ? "headroom-stale"
-          : null;
-    return { checkedAt, reason } as const;
+    if (typeof result === "string")
+      return { checkedAt, reason: result } as const;
+    if (checkedAt >= result)
+      return { checkedAt, reason: "headroom-stale" } as const;
+    return { checkedAt, reason: null, eligibleUntil: result } as const;
   }
 
   /** The single monthly diagnostic slot can be reused only by its original attempt. */
@@ -159,6 +187,7 @@ export function postgresBucketNameRefresh(
   }
 
   return {
+    scope,
     /** Replay a start receipt before checking current headroom for a new attempt. */
     start(requestId, mode, qualifies) {
       return access.transaction(async (sql) => {
@@ -231,8 +260,7 @@ export function postgresBucketNameRefresh(
     status(id) {
       return access.readOnly(async (sql): Promise<NameRefreshStatus> => {
         const now = await databaseTime(sql);
-        const row = await current(sql, id);
-        const expired = row && expiry(row, now);
+        const row = await current(sql, id, false, now);
         const last = await sql.query<{ observed_at: Date }>(
           `SELECT observed_at FROM berth_bucket.name_refresh
             WHERE ${scoped} AND phase = 'complete' ORDER BY ordinal DESC LIMIT 1`,
@@ -243,17 +271,17 @@ export function postgresBucketNameRefresh(
             ? {
                 id: row.id,
                 mode: row.mode,
-                phase: expired ? "incomplete" : row.phase,
+                phase: row.expiry_gap ? "incomplete" : row.phase,
                 acceptedAt: row.accepted_at.toISOString(),
                 expiresAt: row.expires_at.toISOString(),
                 dispatches: row.dispatches,
-                required: row.compartments?.length ?? null,
+                required: row.required,
                 covered: row.covered,
                 observedAt:
                   row.phase === "complete"
                     ? (row.observed_at?.toISOString() ?? null)
                     : null,
-                gap: expired ?? row.gap,
+                gap: row.expiry_gap ?? row.gap,
               }
             : null,
           lastCompleteAt: last.rows[0]?.observed_at.toISOString() ?? null,
@@ -262,24 +290,26 @@ export function postgresBucketNameRefresh(
     },
     /** Fence all delivery IDs and commit one possible send before granting provider access. */
     reserve(delivery, qualifies) {
-      return access.transaction(async (sql) => {
+      return access.transaction(async (sql, expiredInTransaction) => {
         const now = await databaseTime(sql);
         const row = await current(sql);
-        const expired = await expire(sql, row, now);
+        const expired =
+          row &&
+          (expiredInTransaction.has(row.id) || (await expire(sql, row, now)));
         const admitted = await sql.query(
           `INSERT INTO berth_bucket.name_refresh_delivery (tenancy, id)
             VALUES ($1, $2) ON CONFLICT DO NOTHING`,
           [scope.tenancy, delivery],
         );
-        if (admitted.rowCount !== 1 || !row || row.phase !== "pending")
-          return "idle";
+        if (admitted.rowCount !== 1 || !row) return "idle";
         if (expired) return "incomplete";
+        if (row.phase !== "pending") return "idle";
         if (row.pending_deadline !== null) return "idle";
         const compartment = row.compartments?.[row.covered] ?? null;
         const required = row.compartments
           ? row.compartments.length - row.covered
           : 1;
-        const { checkedAt: dispatchedAt, reason } = await checkEligibility(
+        const eligibility = await checkEligibility(
           sql,
           qualifies,
           row.mode,
@@ -287,44 +317,75 @@ export function postgresBucketNameRefresh(
           required,
           row.id,
         );
-        if (await expire(sql, row, dispatchedAt)) return "incomplete";
-        if (reason) return incomplete(sql, row.id, reason);
+        if (await expire(sql, row, eligibility.checkedAt)) return "incomplete";
+        if (eligibility.reason)
+          return incomplete(sql, row.id, eligibility.reason);
+        const cutoff = Math.min(
+          row.expires_at.getTime(),
+          eligibility.eligibleUntil,
+        );
+
+        // A lock or trigger can delay either insert. Roll back both if their authority is gone once SQL finishes.
+        await sql.query("SAVEPOINT name_refresh_dispatch");
+        let slotSaved = true;
         if (row.mode === "diagnostic" && row.dispatches === 0) {
           const slot = await sql.query(
             `INSERT INTO berth_bucket.name_refresh_diagnostic (tenancy, period_start, attempt)
               VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
             [scope.tenancy, row.period_start, row.id],
           );
-          if (slot.rowCount !== 1)
-            return incomplete(sql, row.id, "diagnostic-limit-reached");
+          slotSaved = slot.rowCount === 1;
         }
-        const remainingMs = Math.min(
-          dispatchWindowMs,
-          row.expires_at.getTime() - dispatchedAt,
-        );
-        const request = await sql.query<{ id: string }>(
-          `INSERT INTO berth_bucket.name_refresh_request (attempt, step, compartment, dispatched_at, deadline)
-            VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-          [
-            row.id,
-            row.dispatches,
+        const dispatch = slotSaved
+          ? await sql.query<{ id: string; deadline: Date }>(
+              `WITH checked AS (SELECT clock_timestamp() AS now)
+              INSERT INTO berth_bucket.name_refresh_request (attempt, step, compartment, dispatched_at, deadline)
+              SELECT $1, $2, $3, now, LEAST($4::timestamptz, now + $5::integer * interval '1 millisecond')
+                FROM checked WHERE now < $4 RETURNING id, deadline`,
+              [
+                row.id,
+                row.dispatches,
+                compartment,
+                new Date(cutoff),
+                dispatchWindowMs,
+              ],
+            )
+          : null;
+        const recorded = dispatch?.rows[0];
+        const finalizedAt = await databaseTime(sql);
+        if (recorded && recorded.deadline.getTime() > finalizedAt) {
+          await sql.query("RELEASE SAVEPOINT name_refresh_dispatch");
+          return {
+            id: recorded.id,
+            attempt: row.id,
             compartment,
-            new Date(dispatchedAt),
-            new Date(dispatchedAt + remainingMs),
-          ],
+            remainingMs: recorded.deadline.getTime() - finalizedAt,
+          };
+        }
+        await sql.query("ROLLBACK TO SAVEPOINT name_refresh_dispatch");
+        await sql.query("RELEASE SAVEPOINT name_refresh_dispatch");
+        if (await expire(sql, row, finalizedAt)) return "incomplete";
+        if (finalizedAt >= eligibility.eligibleUntil)
+          return incomplete(sql, row.id, "headroom-stale");
+        return incomplete(
+          sql,
+          row.id,
+          slotSaved ? "provider-timeout" : "diagnostic-limit-reached",
         );
-        const id = request.rows[0]?.id;
-        if (!id) throw Error("Missing name refresh dispatch");
-        return { id, attempt: row.id, compartment, remainingMs };
       });
     },
     /** Record validated receipt metadata and advance only the matching, unexpired attempt. */
     settle(dispatch: NameRefreshDispatch, result, qualifies) {
-      return access.transaction(async (sql) => {
+      return access.transaction(async (sql, expiredInTransaction) => {
         const now = await databaseTime(sql);
         const row = await current(sql, dispatch.attempt, true);
-        if (row?.phase !== "pending") return "idle";
-        if (await expire(sql, row, now)) return "incomplete";
+        if (
+          !row ||
+          (row.phase !== "pending" && !expiredInTransaction.has(row.id))
+        )
+          return "idle";
+        const expired =
+          expiredInTransaction.has(row.id) || (await expire(sql, row, now));
         const request = await sql.query<{ dispatched_at: Date }>(
           `SELECT dispatched_at FROM berth_bucket.name_refresh_request
             WHERE id = $1 AND attempt = $2 AND settled_at IS NULL
@@ -333,6 +394,7 @@ export function postgresBucketNameRefresh(
         );
         const sent = request.rows[0]?.dispatched_at.getTime();
         if (sent === undefined) return "idle";
+        if (expired) return "incomplete";
         if (result.kind === "incomplete") {
           await sql.query(
             "UPDATE berth_bucket.name_refresh_request SET settled_at = $2 WHERE id = $1",
@@ -351,17 +413,29 @@ export function postgresBucketNameRefresh(
             settled_at = $2, charged_at = $2, receipt = $3 WHERE id = $1`,
           [dispatch.id, new Date(now), result.receipt],
         );
-        if (result.kind === "discovery") {
+        if (
+          result.kind === "discovery" ||
+          result.kind === "discovery-over-limit"
+        ) {
+          const required =
+            result.kind === "discovery"
+              ? result.compartments.length
+              : result.required;
+          await sql.query(
+            "UPDATE berth_bucket.name_refresh SET required = $2 WHERE id = $1",
+            [row.id, required],
+          );
+          if (result.kind === "discovery-over-limit")
+            return incomplete(sql, row.id, "listing-limit-exceeded");
           const { checkedAt, reason } = await checkEligibility(
             sql,
             qualifies,
             row.mode,
             now,
-            result.compartments.length,
+            required,
             row.id,
           );
-          if (await expire(sql, { ...row, pending_deadline: null }, checkedAt))
-            return "incomplete";
+          if (await expire(sql, row, checkedAt)) return "incomplete";
           if (reason) return incomplete(sql, row.id, reason);
           const held = await sql.query(
             `UPDATE berth_bucket.name_refresh SET compartments = $2, observed_at = $3, names = '[]'::jsonb
@@ -369,11 +443,7 @@ export function postgresBucketNameRefresh(
             [row.id, result.compartments, observation],
           );
           if (held.rowCount !== 1) {
-            await expire(
-              sql,
-              { ...row, pending_deadline: null },
-              await databaseTime(sql),
-            );
+            await expire(sql, row, await databaseTime(sql));
             return "incomplete";
           }
           return "pending";
@@ -396,11 +466,7 @@ export function postgresBucketNameRefresh(
           ],
         );
         if (recorded.rowCount !== 1) {
-          await expire(
-            sql,
-            { ...row, pending_deadline: null },
-            await databaseTime(sql),
-          );
+          await expire(sql, row, await databaseTime(sql));
           return "incomplete";
         }
         if (complete)
@@ -457,12 +523,10 @@ export async function nameRefreshActivity(
 ): Promise<Pick<RequestActivity, "activeReserves" | "dispatches">> {
   const active = await sql.query<{ id: string; requests: number }>(
     `SELECT a.id, cardinality(a.compartments) AS requests FROM berth_bucket.name_refresh a
-      WHERE a.tenancy = $1 AND a.phase = 'pending' AND a.expires_at > $2
-        AND a.id IS DISTINCT FROM $3::uuid AND a.compartments IS NOT NULL
-        AND NOT EXISTS (SELECT FROM berth_bucket.name_refresh_request r
-          WHERE r.attempt = a.id AND r.settled_at IS NULL AND r.deadline <= $2)
+      WHERE a.tenancy = $1 AND a.phase = 'pending' AND (${expiryGap}) IS NULL
+        AND a.id IS DISTINCT FROM $4::uuid AND a.compartments IS NOT NULL
       LIMIT 100001`,
-    [tenancy, new Date(now), exclude],
+    [tenancy, new Date(now), periodStart, exclude],
   );
   const billed = await sql.query<{
     id: string;
@@ -492,16 +556,6 @@ export async function nameRefreshActivity(
 export async function persistExpiredNameRefreshes(
   sql: BucketDatabase,
   tenancy: string,
-): Promise<void> {
-  const now = await databaseTime(sql);
-  await sql.query(
-    `UPDATE berth_bucket.name_refresh a SET phase = 'incomplete', names = NULL,
-       gap = CASE WHEN period_start <> $3 THEN 'period-ended'
-                  WHEN expires_at <= $2 THEN 'expired' ELSE 'provider-timeout' END
-      WHERE a.tenancy = $1 AND a.phase = 'pending'
-        AND (a.expires_at <= $2 OR a.period_start <> $3 OR EXISTS (
-          SELECT FROM berth_bucket.name_refresh_request r WHERE r.attempt = a.id
-            AND r.settled_at IS NULL AND r.deadline <= $2))`,
-    [tenancy, new Date(now), usagePeriod(now).periodStart],
-  );
+): Promise<ReadonlySet<string>> {
+  return expireNameRefreshes(sql, tenancy, await databaseTime(sql));
 }

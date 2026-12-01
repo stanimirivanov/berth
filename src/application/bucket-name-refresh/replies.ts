@@ -92,5 +92,5 @@ export function nameRefreshResult(
   }
   return compartments.length <= nameRefreshListingLimit
     ? { kind: "discovery", receipt, compartments }
-    : incomplete("listing-limit-exceeded");
+    : { kind: "discovery-over-limit", receipt, required: compartments.length };
 }

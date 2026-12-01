@@ -26,14 +26,20 @@ export function bucketNameRefresh(
   ledger: NameRefreshLedger,
   provider: NameRefreshProvider,
 ) {
-  if (!isStorageTarget(scope) || !/^[A-Za-z0-9_-]{1,64}$/.test(scope.namespace))
+  if (
+    !isStorageTarget(scope) ||
+    !/^[A-Za-z0-9_-]{1,64}$/.test(scope.namespace) ||
+    scope.tenancy !== ledger.scope.tenancy ||
+    scope.region !== ledger.scope.region ||
+    scope.namespace !== ledger.scope.namespace
+  )
     throw Error("Invalid bucket name refresh scope");
 
-  const target = {
+  const target = Object.freeze({
     tenancy: scope.tenancy,
     region: scope.region,
     namespace: scope.namespace,
-  };
+  });
 
   /** Apply the same saved evidence gates before admission and each provider dispatch. */
   const qualifies: QualifyNameRefresh = async (
@@ -51,9 +57,9 @@ export function bucketNameRefresh(
       return "evidence-unavailable";
     }
     if (
-      source.target.tenancy !== scope.tenancy ||
-      source.target.region !== scope.region ||
-      source.target.namespace !== scope.namespace
+      source.target.tenancy !== target.tenancy ||
+      source.target.region !== target.region ||
+      source.target.namespace !== target.namespace
     )
       return "account-unverified";
     const current = combineRequestActivity(
@@ -115,7 +121,7 @@ export function bucketNameRefresh(
               : provider.list(target, compartment, signal),
           );
           signal.throwIfAborted();
-          result = nameRefreshResult(scope, compartment, reply);
+          result = nameRefreshResult(target, compartment, reply);
         } catch {
           result = {
             kind: "incomplete",

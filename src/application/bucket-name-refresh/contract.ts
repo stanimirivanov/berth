@@ -128,6 +128,11 @@ export interface NameRefreshDispatch {
 /** Receipt metadata and validated data can settle only their matching committed request. */
 export type NameRefreshResult =
   | { kind: "discovery"; receipt: NameRefreshReceipt; compartments: string[] }
+  | {
+      kind: "discovery-over-limit";
+      receipt: NameRefreshReceipt;
+      required: number;
+    }
   | { kind: "listing"; receipt: NameRefreshReceipt; names: string[] }
   | { kind: "incomplete"; gap: NameRefreshGap };
 
@@ -138,6 +143,7 @@ export type NameRefreshDelivery =
 
 /** Durable admission, progress, and reads for one configured scope. */
 export interface NameRefreshLedger {
+  readonly scope: Readonly<NameRefreshScope>;
   start(
     requestId: string,
     mode: NameRefreshMode,
