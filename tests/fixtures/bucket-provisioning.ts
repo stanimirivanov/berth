@@ -226,7 +226,8 @@ export async function bucketProvisioningFixture(
         berth_bucket_fixture_reader, berth_bucket_fixture_writer, berth_bucket_fixture_removal;
       GRANT SELECT ON berth_bucket.teardown TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
       GRANT SELECT ON berth_bucket.teardown_request TO berth_bucket_fixture_writer, berth_bucket_fixture_settlement;
-      GRANT SELECT (teardown, step, charged_at) ON berth_bucket.teardown_request TO berth_bucket_fixture_reader;
+      GRANT SELECT (teardown, step, charged_at, id, dispatched_at)
+        ON berth_bucket.teardown_request TO berth_bucket_fixture_reader;
       GRANT SELECT ON berth_bucket.teardown, berth_bucket.operation, berth_bucket.plan TO berth_bucket_fixture_settlement;
       GRANT SELECT (id, provisioning, provider_id, approved_at, state, owner_removed_at)
         ON berth_bucket.teardown TO berth_bucket_fixture_removal;
@@ -264,6 +265,8 @@ export async function bucketProvisioningFixture(
         TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
       GRANT SELECT ON berth_bucket.name_refresh_start,
         berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
+      GRANT SELECT (tenancy, period_start, attempt) ON berth_bucket.name_refresh_diagnostic
+        TO berth_bucket_fixture_reader;
       GRANT INSERT ON berth_bucket.name_refresh, berth_bucket.name_refresh_start,
         berth_bucket.name_refresh_request, berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
       GRANT UPDATE (phase, observed_at, gap, required, compartments, covered, names) ON berth_bucket.name_refresh
