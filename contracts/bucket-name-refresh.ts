@@ -30,9 +30,13 @@ const gaps = [
 ] as const;
 const phases = ["pending", "complete", "incomplete"] as const;
 
+/** The owner chooses standard headroom admission or the bounded diagnostic exception. */
 export type NameRefreshMode = (typeof modes)[number];
+/** Fixed admission reasons safe to disclose to the owner. */
 export type NameRefreshRejection = (typeof rejections)[number];
+/** The saved reason an accepted attempt could not establish complete coverage. */
 export type NameRefreshGap = (typeof gaps)[number];
+/** An owner start yields the durable attempt identifier or the admission reason. */
 export type NameRefreshStart =
   | { kind: "accepted"; id: string }
   | { kind: "rejected"; reason: NameRefreshRejection };

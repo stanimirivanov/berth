@@ -141,7 +141,8 @@ test("signed refreshes stop at the first coverage gap and retain the root in the
       ).json()
     ).attempt;
 
-  wire.refresh.compartments = nested(7);
+  const managed = wire.refresh.compartments;
+  wire.refresh.compartments = [...managed, ...nested(6)];
   const overLimit = await startRefresh(fixture);
   await schedule();
   assert.equal((await status(overLimit)).gap, "listing-limit-exceeded");
@@ -149,7 +150,8 @@ test("signed refreshes stop at the first coverage gap and retain the root in the
   assert.deepEqual(wire.refreshCalls, ["discovery"]);
 
   wire.refresh.compartments = [
-    ...nested(6),
+    ...managed,
+    ...nested(5),
     {
       id: "ocid1.compartment.oc1..deletedfixture",
       compartmentId: tenancy,
@@ -172,10 +174,16 @@ test("signed refreshes stop at the first coverage gap and retain the root in the
   assert.deepEqual(wire.refreshCalls.slice(0, 3), [
     "discovery",
     tenancy,
-    nested(1)[0]?.id,
+    managedFixtureScope.compartment,
   ]);
 
   const compartments = wire.refresh.compartments;
+  wire.refresh.compartments = nested(1);
+  const missingTarget = await startRefresh(fixture);
+  await schedule();
+  assert.equal((await status(missingTarget)).gap, "invalid-reply");
+  assert.equal((await status(missingTarget)).dispatches, 1);
+
   wire.refresh.compartments = [
     {
       id: "ocid1.compartment.oc1..childfixture0",
@@ -196,11 +204,25 @@ test("signed refreshes stop at the first coverage gap and retain the root in the
   assert.equal((await status(denied)).dispatches, 1);
   wire.refresh.discoveryStatus = 200;
 
+  wire.refresh.listingStatus = 403;
+  const listingDenied = await startRefresh(fixture);
+  await schedule();
+  await schedule();
+  await schedule();
+  assert.equal((await status(listingDenied)).gap, "provider-failed");
+  assert.equal((await status(listingDenied)).dispatches, 2);
+  wire.refresh.listingStatus = 200;
+
   for (const { listingHeader, badNamespace, gap } of [
     {
       listingHeader: { "opc-next-page": "next-private-token" },
       badNamespace: false,
       gap: "paginated",
+    },
+    {
+      listingHeader: { "opc-next-page": "" },
+      badNamespace: false,
+      gap: "invalid-reply",
     },
     {
       listingHeader: { "opc-request-id": "contains spaces" },
@@ -295,6 +317,189 @@ test("saved plans and queued creation wait for settled retained name coverage", 
     await api.fetch(request(`/api/history/${operation}`, managedFixtureRead))
   ).json();
   assert.equal(history.outcome, "succeeded");
+});
+
+/** Queue a real managed create under the owner's saved plan. */
+async function queueManagedCreate(fixture: ManagedFixture, name: string) {
+  const api = fixture.restart();
+  const review = await api.fetch(request(`${bucketReviewPath}?name=${name}`));
+  const { approval } = await review.json();
+  assert.ok(approval);
+  const approved = await api.fetch(
+    request(bucketApprovalPath, managedFixtureAction, { plan: approval.id }),
+  );
+  assert.equal(approved.status, 200);
+  const { operation } = await approved.json();
+  return {
+    operation: operation as string,
+    cutoff: approval.executionExpiresAt,
+  };
+}
+
+/** Leave one exact signed create unresolved without creating an OCI instance. */
+async function interruptManagedCreate(fixture: ManagedFixture, name: string) {
+  const queued = await queueManagedCreate(fixture, name);
+  fixture.wire.behavior.rejectCreate = true;
+  const first = await fixture.restart().fetch(delivery());
+  assert.deepEqual(await first.json(), { phase: "needs-reconciliation" });
+  assert.deepEqual(fixture.wire.calls, ["create"]);
+  fixture.wire.behavior.rejectCreate = false;
+  return queued;
+}
+
+/** Authenticate the Retry owner and send empty control requests with the Retry session. */
+async function managedRetry(fixture: ManagedFixture, operation: string) {
+  const base = `/api/retry/operations/${operation}`;
+  const signedIn = await fixture.restart().fetch(
+    new Request(`${managedFixtureOrigin}/api/retry/session`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${fixtureRetryOwner}` },
+    }),
+  );
+  assert.equal(signedIn.status, 200);
+  const { session } = await signedIn.json();
+  return (suffix: string, method = "GET") =>
+    fixture.restart().fetch(
+      new Request(`${managedFixtureOrigin}${base}${suffix}`, {
+        method,
+        headers: { authorization: `Bearer ${session}` },
+      }),
+    );
+}
+
+test("an incomplete managed refresh blocks the queued first create", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  await completeRefresh(fixture);
+  const { operation } = await queueManagedCreate(
+    fixture,
+    "Fixture.IncompleteCreate",
+  );
+  const id = await startRefresh(fixture);
+  const schedule = () => fixture.restart().fetch(delivery());
+  const history = async () =>
+    (
+      await fixture
+        .restart()
+        .fetch(request(`/api/history/${operation}`, managedFixtureRead))
+    ).json();
+  const queued = await history();
+  assert.equal(queued.provisioning.state, "queued");
+  assert.deepEqual(await (await schedule()).json(), {
+    phase: "name-refresh-pending",
+  });
+  assert.deepEqual(fixture.wire.calls, []);
+  fixture.wire.refresh.listingHeader = { "opc-next-page": "next" };
+  assert.deepEqual(await (await schedule()).json(), {
+    phase: "name-refresh-incomplete",
+  });
+  const status = await fixture
+    .restart()
+    .fetch(request(`${refreshPath}?id=${id}`));
+  assert.equal((await status.json()).attempt.gap, "paginated");
+  assert.deepEqual(await (await schedule()).json(), { phase: "idle" });
+  const waiting = await history();
+  assert.equal(waiting.provisioning.state, "waiting");
+  assert.equal(waiting.expiresAt, queued.expiresAt);
+  assert.deepEqual(fixture.wire.calls, []);
+  assert.deepEqual(fixture.wire.failures, []);
+});
+
+for (const outcome of ["incomplete", "complete"] as const) {
+  test(`queued managed Retry requalifies within its saved cutoff after ${outcome} refresh`, async (t) => {
+    const fixture = await managedHostingFixture();
+    t.after(() => fixture.close());
+    await completeRefresh(fixture);
+    const { operation, cutoff } = await interruptManagedCreate(
+      fixture,
+      "Fixture.RetryRefresh",
+    );
+    const proof = await fixture.retainTerminalCreateProof(operation);
+    assert.equal(proof?.stage, "completed");
+    const retry = await managedRetry(fixture, operation);
+    const continuation = async () => (await retry("/continuation")).json();
+    const schedule = () => fixture.restart().fetch(delivery());
+    const queued = await continuation();
+    assert.equal(queued.scope, "original-window");
+    assert.equal(queued.stage, "continuing-provisioning");
+    assert.equal(queued.creationCutoff, cutoff);
+    await startRefresh(fixture);
+    assert.deepEqual(await (await schedule()).json(), {
+      phase: "name-refresh-pending",
+    });
+    assert.deepEqual(await continuation(), queued);
+    assert.deepEqual(fixture.wire.calls, ["create"]);
+    if (outcome === "incomplete") {
+      fixture.wire.refresh.listingHeader = { "opc-next-page": "next" };
+    } else {
+      assert.deepEqual(await (await schedule()).json(), {
+        phase: "name-refresh-pending",
+      });
+    }
+    assert.deepEqual(await (await schedule()).json(), {
+      phase: `name-refresh-${outcome}`,
+    });
+    assert.deepEqual(await continuation(), queued);
+    assert.deepEqual(fixture.wire.calls, ["create"]);
+    if (outcome === "incomplete") {
+      assert.deepEqual(await (await schedule()).json(), { phase: "idle" });
+      assert.equal((await continuation()).reason, "execution-stopped");
+      assert.deepEqual(fixture.wire.calls, ["create"]);
+    } else {
+      assert.deepEqual(await (await schedule()).json(), { phase: "created" });
+      assert.deepEqual(await continuation(), queued);
+      assert.deepEqual(await (await schedule()).json(), { phase: "verified" });
+      assert.equal((await continuation()).stage, "completed");
+      assert.deepEqual(fixture.wire.calls, ["create", "create", "get"]);
+    }
+    assert.deepEqual(fixture.wire.failures, []);
+  });
+}
+
+test("new retained name evidence invalidates an after-expiry Retry proposal and queued approval", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  await completeRefresh(fixture);
+  const { operation } = await interruptManagedCreate(
+    fixture,
+    "Fixture.ExpiredRetryRefresh",
+  );
+  // Age the original execution window while the independent allowance and name receipts remain fresh.
+  const moved = await fixture.admin.query(
+    `UPDATE berth_bucket.plan p SET reviewed_at = p.reviewed_at - interval '16 minutes',
+       execution_expires_at = clock_timestamp() - interval '1 second'
+       FROM berth_bucket.operation o WHERE o.plan = p.id AND o.id = $1`,
+    [operation],
+  );
+  assert.equal(moved.rowCount, 1);
+  await fixture.retainTerminalCreateProof(operation);
+  const retry = await managedRetry(fixture, operation);
+  const continuation = async () => (await retry("/continuation")).json();
+  const proposal = await continuation();
+  assert.equal(proposal.stage, "waiting-for-approval");
+  await completeRefresh(fixture);
+  const stale = await retry(`/proposals/${proposal.proposal}/approve`, "POST");
+  assert.equal(stale.status, 409);
+  assert.equal((await continuation()).reason, "preparation-changed");
+
+  await fixture.retainTerminalCreateProof(operation);
+  const replacement = await continuation();
+  assert.equal(replacement.stage, "waiting-for-approval");
+  assert.notEqual(replacement.proposal, proposal.proposal);
+  const approval = await retry(
+    `/proposals/${replacement.proposal}/approve`,
+    "POST",
+  );
+  assert.equal(approval.status, 200);
+  assert.equal((await continuation()).progress, "executing");
+  await completeRefresh(fixture);
+  const scheduled = await fixture.restart().fetch(delivery());
+  assert.deepEqual(await scheduled.json(), { phase: "idle" });
+  const stopped = await continuation();
+  assert.equal(stopped.continuation, replacement.proposal);
+  assert.equal(stopped.reason, "execution-stopped");
+  assert.deepEqual(fixture.wire.calls, ["create"]);
+  assert.deepEqual(fixture.wire.failures, []);
 });
 
 test("managed owner starts a durable name refresh and reads its saved status", async (t) => {

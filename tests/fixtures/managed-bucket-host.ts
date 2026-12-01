@@ -3,6 +3,7 @@ import {
   createHash,
   generateKeyPairSync,
   type KeyObject,
+  randomUUID,
   verify,
 } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -12,7 +13,9 @@ import {
   bucketReviewFixtureReader,
   fixtureBucketScope,
 } from "../../scripts/bucket-review-fixtures.ts";
+import { bucketProvisioning } from "../../src/application/bucket-provisioning/provisioning.ts";
 import type { HostedPostgresConfig } from "../../src/application/retained-trial-ledger/hosted-postgres.ts";
+import { managedBucketEvidence } from "../../src/managed-bucket/evidence.ts";
 import { managedBucketHost } from "../../src/managed-bucket/host.ts";
 import { managedBucketOwnerIntake } from "../../src/managed-bucket/owner-intake.ts";
 import {
@@ -21,7 +24,13 @@ import {
 } from "../../src/providers/oci/client.ts";
 import { managedBucketTeardown } from "../../src/providers/oci/managed-teardown.ts";
 import { storageEvidenceSigner } from "../../src/providers/oci/storage-evidence.ts";
-import { managedBucketRoles } from "../../src/storage/postgres/managed-bucket-database.ts";
+import { postgresBucketProvisioning } from "../../src/storage/postgres/bucket-provisioning.ts";
+import {
+  managedBucketAllowanceSnapshot,
+  managedBucketConnection,
+  managedBucketDatabaseConfig,
+  managedBucketRoles,
+} from "../../src/storage/postgres/managed-bucket-database.ts";
 import { fixtureRetryOwner } from "./bucket-provisioning.ts";
 
 export const managedFixtureOrigin =
@@ -91,7 +100,12 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
   const refreshCalls: string[] = [];
   const ownerCalls: string[] = [];
   const failures: unknown[] = [];
-  const behavior = { loseCreate: false, loseDelete: false, versions: false };
+  const behavior = {
+    loseCreate: false,
+    loseDelete: false,
+    rejectCreate: false,
+    versions: false,
+  };
   const refresh = {
     compartments: [
       {
@@ -102,6 +116,7 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
     ],
     discoveryStatus: 200,
     listingHeader: {} as Record<string, string>,
+    listingStatus: 200,
     badNamespace: false,
   };
   const bucketRoot = `/n/${scope.namespace}/b`;
@@ -179,6 +194,7 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
               ]
             : [];
         return Response.json(items, {
+          status: refresh.listingStatus,
           headers: { ...headers, ...refresh.listingHeader },
         });
       }
@@ -204,6 +220,7 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
           body.freeformTags["berth-marker"],
           body.freeformTags["berth-operation"],
         );
+        if (behavior.rejectCreate) return new Response(null, { status: 502 });
         retained = {
           ...body,
           id,
@@ -415,8 +432,53 @@ export async function managedHostingFixture() {
     BERTH_MANAGED_SETTLEMENT_DATABASE_URL: url(managedBucketRoles.settlement),
     BERTH_MANAGED_ALLOWANCE_DATABASE_URL: url(managedBucketRoles.allowance),
   };
+
+  /** Settle fixture-only terminal proof against the real retained Retry ledger. */
+  async function retainTerminalCreateProof(operation: string) {
+    const connect = (role: "read" | "write" | "settlement" | "allowance") =>
+      managedBucketConnection(
+        role,
+        managedBucketDatabaseConfig(role, url(managedBucketRoles[role])),
+        database,
+      );
+    const store = postgresBucketProvisioning(
+      {
+        read: connect("read"),
+        write: connect("write"),
+        settlement: connect("settlement"),
+        async removal() {
+          throw Error("No removal connection in the Retry fixture");
+        },
+      },
+      scope,
+      undefined,
+      { nameRefresh: true },
+    );
+    const evidence = managedBucketEvidence(
+      scope,
+      env,
+      () => managedBucketAllowanceSnapshot(connect("allowance"), scope.tenancy),
+      store.nameRefresh.observe,
+    );
+    const workflow = bucketProvisioning(scope, evidence.bucketReview, store);
+    const now = Date.now();
+    const reservation = await store.retry.begin(operation, {
+      id: randomUUID(),
+      issuedAt: now,
+      expiresAt: now + 300_000,
+    });
+    assert.ok(reservation);
+    return store.retry.finish(
+      operation,
+      reservation,
+      { kind: "create-cannot-complete", dispatch: reservation.source },
+      workflow.qualifies,
+    );
+  }
+
   return {
     wire,
+    retainTerminalCreateProof,
     restart(
       overrides: Partial<Record<keyof typeof env, string | undefined>> = {},
     ) {

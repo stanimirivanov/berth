@@ -9,7 +9,8 @@ import {
   fetchUntilAborted,
   untilAborted,
 } from "../../http/bounded-json.ts";
-import { managedBucketPageLimit } from "./client.ts";
+import { listNameRefreshBuckets, managedBucketPageLimit } from "./client.ts";
+import { nameRefreshPageHeaders } from "./response-receipt.ts";
 
 const responseLimit = 1024 * 1024;
 
@@ -50,8 +51,8 @@ function hierarchy(root: string, rows: readonly unknown[] | null) {
 
 /** Restrict discovery and listings to signed, terminal reads in the configured home region. */
 export function ociBucketNameRefresh(
-  configured: NameRefreshScope,
-  signer: Pick<RequestSigner, "signHttpRequest">,
+  configured: NameRefreshScope & { compartment: string },
+  signer: RequestSigner,
   send: typeof fetch = fetch,
 ): NameRefreshProvider {
   /** Check the configured scope before deriving either provider URL. */
@@ -64,8 +65,8 @@ export function ociBucketNameRefresh(
       throw Error("Unexpected refresh scope");
   }
 
-  /** Send a single request and tie its provider receipt to this exchange. */
-  async function inspect(uri: string, signal: AbortSignal) {
+  /** Send the fixed Identity discovery request and read at most one terminal page. */
+  async function inspectIdentity(uri: string, signal: AbortSignal) {
     const headers = new Headers();
     const method = "GET" as const;
     const started = Date.now();
@@ -83,33 +84,12 @@ export function ociBucketNameRefresh(
     );
     try {
       if (response.status !== 200) throw Error("OCI name refresh unavailable");
-      const next = response.headers.get("opc-next-page");
-      const context = {
-        scope: configured,
-        coverage: "complete",
-        nextPage: next,
-      };
-      if (next !== null)
-        return {
-          context: { ...context, nextPage: next ? "present" : "" },
-          items: null,
-        };
-      const requestId = response.headers.get("opc-request-id");
-      const date = response.headers.get("date");
-      const observed = Date.now();
-      const providerTime = Date.parse(date ?? "");
-      if (
-        !requestId ||
-        !/^[A-Za-z0-9._:/-]{1,256}$/.test(requestId) ||
-        !Number.isFinite(providerTime) ||
-        providerTime < started - 30_000 ||
-        providerTime > observed ||
-        new Date(providerTime).toUTCString() !== date ||
-        !/^application\/json(?:\s*;|$)/i.test(
-          response.headers.get("content-type") ?? "",
-        )
-      )
-        return { context, items: null };
+      const page = nameRefreshPageHeaders(
+        response.headers,
+        started,
+        Date.now(),
+      );
+      if (!page.receipt) return { ...page, items: null };
       let items: unknown;
       try {
         items = await boundedJson(response.body, signal, responseLimit);
@@ -117,19 +97,25 @@ export function ociBucketNameRefresh(
         signal.throwIfAborted();
         items = null;
       }
-      return {
-        context: {
-          ...context,
-          receipt: { requestId, observedAt: new Date(observed).toISOString() },
-        },
-        items:
-          Array.isArray(items) && items.length <= managedBucketPageLimit
-            ? items
-            : null,
-      };
+      return { ...page, items };
     } finally {
       if (!response.bodyUsed) discardBody(response.body);
     }
+  }
+
+  /** Bound the page and attach its committed scope for durable validation. */
+  function readPage({
+    nextPage,
+    receipt,
+    items,
+  }: ReturnType<typeof nameRefreshPageHeaders> & { items: unknown }) {
+    return {
+      context: { scope: configured, coverage: "complete", nextPage, receipt },
+      items:
+        Array.isArray(items) && items.length <= managedBucketPageLimit
+          ? items
+          : null,
+    };
   }
 
   return {
@@ -143,8 +129,18 @@ export function ociBucketNameRefresh(
       url.searchParams.set("accessLevel", "ANY");
       url.searchParams.set("compartmentIdInSubtree", "true");
       url.searchParams.set("limit", String(managedBucketPageLimit));
-      const { context, items } = await inspect(url.href, signal);
-      return { ...context, compartments: hierarchy(scope.tenancy, items) };
+      const { context, items } = readPage(
+        await inspectIdentity(url.href, signal),
+      );
+      const compartments = hierarchy(scope.tenancy, items);
+      return {
+        ...context,
+        compartments: compartments?.some(
+          ({ id }) => id === configured.compartment,
+        )
+          ? compartments
+          : null,
+      };
     },
     /** Bind every returned bucket to the exact namespace and accepted compartment. */
     async list(scope, compartment, signal) {
@@ -154,12 +150,14 @@ export function ociBucketNameRefresh(
         !/^ocid1\.compartment\.oc1\.\.[a-z0-9]{8,}$/.test(compartment)
       )
         throw Error("Invalid refresh compartment");
-      const url = new URL(
-        `https://objectstorage.${scope.region}.oraclecloud.com/n/${encodeURIComponent(scope.namespace)}/b`,
+      const { context, items } = readPage(
+        await listNameRefreshBuckets(
+          { ...scope, compartment },
+          signer,
+          signal,
+          send,
+        ),
       );
-      url.searchParams.set("compartmentId", compartment);
-      url.searchParams.set("limit", String(managedBucketPageLimit));
-      const { context, items } = await inspect(url.href, signal);
       const buckets = items?.map((row: unknown) =>
         row &&
         typeof row === "object" &&

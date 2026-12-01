@@ -1449,7 +1449,12 @@ test("retained trial readers and OCI transports may reuse only their reviewed HT
       "import './schedule-envelope.js'; import '../http/empty-control.js';",
     "src/providers/oci/readiness.ts": "import '../../http/bounded-json.js';",
     "src/providers/oci/usage.ts": "import '../../http/bounded-json.js';",
-    "src/providers/oci/client.ts": "import '../../http/bounded-json.js';",
+    "src/providers/oci/client.ts":
+      "import '../../http/bounded-json.js'; import './response-receipt.js';",
+    "src/providers/oci/bucket-name-refresh.ts":
+      "import './response-receipt.js';",
+    "src/providers/oci/storage-evidence.ts": "import './response-receipt.js';",
+    "src/providers/oci/response-receipt.ts": "",
     "src/trial/state-probe.ts": "",
   };
   assert.deepEqual(analyze(files), []);
@@ -1463,6 +1468,7 @@ test("retained trial readers and OCI transports may reuse only their reviewed HT
     ["src/providers/oci/readiness.ts", "../../http/empty-control.js"],
     ["src/providers/oci/usage.ts", "../../http/empty-control.js"],
     ["src/providers/oci/client.ts", "../../http/empty-control.js"],
+    ["src/providers/oci/response-receipt.ts", "./client.js"],
     ["src/trial/state-probe.ts", "../http/bounded-json.js"],
   ]))
     assert.ok(

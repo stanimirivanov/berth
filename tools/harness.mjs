@@ -92,6 +92,7 @@ const runtimePackages = {
   "src/providers/oci/trial-object.ts": ["node:crypto", "node:stream"],
   "src/providers/oci/bucket.ts": ["alchemy", "effect"],
   "src/providers/oci/client.ts": ["oci-common", "oci-objectstorage"],
+  "src/providers/oci/response-receipt.ts": [],
   "src/providers/oci/bucket-name-refresh.ts": ["oci-common"],
   "src/providers/oci/managed-teardown.ts": [],
   "src/providers/oci/managed-bucket.ts": [],
@@ -201,7 +202,9 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/bucket-name-refresh/contract.ts",
     "src/http/bounded-json.ts",
     "src/providers/oci/client.ts",
+    "src/providers/oci/response-receipt.ts",
   ],
+  "src/providers/oci/client.ts": ["src/providers/oci/response-receipt.ts"],
   "src/providers/oci/managed-bucket.ts": [
     "contracts/bucket-teardown.ts",
     "src/application/bucket-provisioning/contract.ts",
@@ -370,6 +373,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   ],
   "src/providers/oci/storage-evidence.ts": [
     "src/providers/oci/monthly-usage-report.ts",
+    "src/providers/oci/response-receipt.ts",
     "src/application/oci-storage/contract.ts",
     "src/http/bounded-json.ts",
   ],

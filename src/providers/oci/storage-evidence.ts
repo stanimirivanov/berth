@@ -17,20 +17,10 @@ import {
 } from "../../application/oci-storage/contract.ts";
 import { boundedJson, untilAborted } from "../../http/bounded-json.ts";
 import { monthlyUsageReport } from "./monthly-usage-report.ts";
+import { responseTime } from "./response-receipt.ts";
 
 const hour = 3_600_000;
 const day = 24 * hour;
-
-/** Validate what OCI served independently of when that data may have been accounted. */
-function responseTime(date: string | null, started: number, observed: number) {
-  const responded = Date.parse(date ?? "");
-  return Number.isFinite(responded) &&
-    responded >= started - 30_000 &&
-    responded <= observed &&
-    new Date(responded).toUTCString() === date
-    ? responded
-    : null;
-}
 
 /** Validate and construct the restricted OCI signer without loading environment or files. */
 export function storageEvidenceSigner(
