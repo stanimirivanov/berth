@@ -372,6 +372,9 @@ export async function reviewBucket(
     tier: "Standard",
     limits: bucketRequestLimits,
     reviewedAt: new Date(now).toISOString(),
+    ...(found?.kind === "available" && found.refreshId
+      ? { nameObservedAt: found.observedAt }
+      : {}),
     validUntil,
     accountVerified,
     accountExpiresAt: accountVerified

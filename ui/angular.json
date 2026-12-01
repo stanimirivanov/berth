@@ -42,6 +42,15 @@
                 "fonts": false
               }
             },
+            "managed": {
+              "outputPath": "dist/managed-build",
+              "fileReplacements": [
+                {
+                  "replace": "src/owner-access/bucket-name-refresh-path.ts",
+                  "with": "src/owner-access/managed/bucket-name-refresh-path.ts"
+                }
+              ]
+            },
             "read-only": {
               "outputPath": "dist/read-only",
               "fileReplacements": [

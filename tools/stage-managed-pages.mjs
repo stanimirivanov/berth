@@ -41,7 +41,7 @@ function stage(relativePath) {
 // Replace only the generated managed tree so stale Function source cannot be staged.
 rmSync(output, { recursive: true, force: true });
 cpSync(
-  resolve(repo, "ui/dist/history/browser"),
+  resolve(repo, "ui/dist/managed-build/browser"),
   resolve(output, "ui/browser"),
   { recursive: true },
 );

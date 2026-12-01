@@ -36,6 +36,12 @@ export type NameRefreshMode = (typeof modes)[number];
 export type NameRefreshRejection = (typeof rejections)[number];
 /** The saved reason an accepted attempt could not establish complete coverage. */
 export type NameRefreshGap = (typeof gaps)[number];
+/** A deliberate request keeps its identity until the owner receives a definitive reply. */
+export interface NameRefreshRequest {
+  requestId: string;
+  mode: NameRefreshMode;
+}
+
 /** An owner start yields the durable attempt identifier or the admission reason. */
 export type NameRefreshStart =
   | { kind: "accepted"; id: string }
@@ -56,6 +62,7 @@ export interface NameRefreshStatus {
     gap: NameRefreshGap | null;
   } | null;
   lastCompleteAt: string | null;
+  diagnosticEligible: boolean;
 }
 
 /** Narrow an untrusted JSON object before decoding its fields. */
@@ -93,7 +100,7 @@ function count(value: unknown, min: number, max: number): value is number {
 }
 
 /** Admit exactly one deliberate owner intent. */
-export function decodeNameRefreshRequest(value: unknown) {
+export function decodeNameRefreshRequest(value: unknown): NameRefreshRequest {
   const input = record(value);
   const { requestId, mode } = input;
   if (
@@ -129,10 +136,12 @@ export function decodeNameRefreshStatus(
   value: unknown,
   requested?: string,
 ): NameRefreshStatus {
-  const { attempt, lastCompleteAt } = record(value);
+  const { attempt, lastCompleteAt, diagnosticEligible } = record(value);
+  if (typeof diagnosticEligible !== "boolean")
+    throw Error("Invalid diagnostic refresh eligibility");
   if (lastCompleteAt !== null && !timestamp(lastCompleteAt))
     throw Error("Invalid name refresh observation time");
-  if (attempt === null) return { attempt, lastCompleteAt };
+  if (attempt === null) return { attempt, lastCompleteAt, diagnosticEligible };
   const {
     id,
     mode,
@@ -173,5 +182,6 @@ export function decodeNameRefreshStatus(
       gap,
     },
     lastCompleteAt,
+    diagnosticEligible,
   };
 }

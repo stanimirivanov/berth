@@ -214,6 +214,8 @@ test("the staged Pages root publishes only History and Inventory Functions", asy
     );
     expect(bundle).not.toContain("/api/inventory/bucket-review");
     expect(bundle).not.toContain("/api/inventory/bucket-name-refresh");
+    expect(bundle).not.toContain("Refresh name evidence");
+    expect(bundle).not.toContain("Run diagnostic name refresh");
     expect(bundle).not.toContain("/api/inventory/bucket-approval");
     expect(bundle).not.toContain("/api/history/cancel-provisioning");
     expect(bundle).not.toContain("Cancel provisioning");

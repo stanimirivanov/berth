@@ -6,9 +6,10 @@ import {
   withMethods,
   withState,
 } from "@ngrx/signals";
-import type {
-  BucketPlanReview,
-  Headroom,
+import {
+  type BucketPlanReview,
+  bucketNameEvidenceAgeMs,
+  type Headroom,
 } from "../../../contracts/bucket-review";
 import { OWNER_SESSION } from "../../owner-access/owner-session";
 import {
@@ -60,6 +61,11 @@ export const BucketReviewStore = signalStore(
       const through = observedThrough();
       return {
         ...review,
+        nameObservedAt:
+          review.nameObservedAt &&
+          Date.parse(review.nameObservedAt) + bucketNameEvidenceAgeMs > through
+            ? review.nameObservedAt
+            : undefined,
         expired:
           review.validUntil !== null &&
           Date.parse(review.validUntil) <= through,
@@ -98,6 +104,13 @@ export const BucketReviewStore = signalStore(
     ) {
       const reviewedAt = Date.parse(plan.reviewedAt);
       const deadlines = [plan.validUntil, plan.accountExpiresAt];
+      if (plan.nameObservedAt) {
+        deadlines.push(
+          new Date(
+            Date.parse(plan.nameObservedAt) + bucketNameEvidenceAgeMs,
+          ).toISOString(),
+        );
+      }
       for (const meter of [plan.storage, plan.requests, plan.outbound]) {
         if (meter.status === "current") {
           deadlines.push(meter.expiresAt);

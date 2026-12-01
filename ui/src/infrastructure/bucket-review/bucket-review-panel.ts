@@ -20,8 +20,10 @@ import {
   monthlyAllowance,
   storageAllowance,
 } from "../../../contracts/oci-storage";
+import { bucketNameRefreshPath } from "../../owner-access/bucket-name-refresh-path";
 import type { InventoryInstance } from "../inventory-model";
 import { warningMessage, warningThreshold } from "../oci-allowance-model";
+import { BucketNameRefreshPanel } from "./bucket-name-refresh-panel";
 import { BucketReviewStore } from "./bucket-review-store";
 
 const evidenceStatus = { unknown: "Unknown", stale: "Stale" } as const;
@@ -44,6 +46,7 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
 @Component({
   selector: "berth-bucket-review-panel",
   imports: [
+    BucketNameRefreshPanel,
     DatePipe,
     DecimalPipe,
     MatButtonModule,
@@ -60,6 +63,7 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
 })
 export class BucketReviewPanel {
   protected readonly store = inject(BucketReviewStore);
+  protected readonly refreshEnabled = bucketNameRefreshPath !== null;
   protected readonly name = signal("");
   protected readonly invalidName = signal(false);
   protected readonly blockerMessage = blockerMessage;

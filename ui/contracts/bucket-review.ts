@@ -4,6 +4,7 @@ export type {
   Headroom,
 } from "../../contracts/bucket-review.js";
 export {
+  bucketNameEvidenceAgeMs,
   bucketRequestLimits,
   decodeBucketApproval,
   decodeBucketCancellation,

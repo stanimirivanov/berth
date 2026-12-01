@@ -1,13 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { type Browser, expect, test } from "@playwright/test";
+import { type Browser, chromium, expect, test } from "@playwright/test";
 import {
   managedFixtureAction,
   managedFixtureOrigin,
   managedFixtureRead,
+  managedFixtureScope,
   managedFixtureTrigger,
   managedHostingFixture,
 } from "../../../tests/fixtures/managed-bucket-host.ts";
-import { bucketNameRefreshPath } from "../../contracts/bucket-name-refresh.js";
+import {
+  bucketNameRefreshPath,
+  decodeNameRefreshRequest,
+  decodeNameRefreshStart,
+} from "../../contracts/bucket-name-refresh.js";
+import { usagePeriod } from "../../contracts/oci-storage.js";
 import { onRequest as pagesHandler } from "../../functions/api/[[managed]].ts";
 import { expectNoAxeViolations } from "../axe";
 import { hostBucketFixture } from "./bucket-hosting";
@@ -38,8 +44,11 @@ function atPagesOrigin(request: Request) {
 /** Use the actual Pages handler and intercept its one fixed upstream before any network call. */
 function composeHostedFixture(
   fixture: Awaited<ReturnType<typeof managedHostingFixture>>,
+  overrides?: Parameters<
+    Awaited<ReturnType<typeof managedHostingFixture>>["restart"]
+  >[0],
 ) {
-  const neon = fixture.restart();
+  const neon = fixture.restart(overrides);
   return {
     api: {
       fetch(request: Request) {
@@ -74,6 +83,310 @@ async function closeLocalHosting(
   }
 }
 
+/** Emulate one native scheduling delivery at the real loopback handler. */
+async function deliverSchedule(
+  schedule: string,
+  expected: string,
+  id: string = randomUUID(),
+) {
+  const response = await fetch(schedule, {
+    method: "POST",
+    headers: { "x-neon-trigger-invocation-id": id },
+    body: JSON.stringify({
+      version: 1,
+      invocation_id: id,
+      trigger: { type: "schedule", id: managedFixtureTrigger },
+      data: { scheduled_at: new Date().toISOString() },
+    }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ phase: expected });
+}
+
+test("the owner reopens the browser to review a name after signed OCI refresh delivery", async ({
+  baseURL,
+}) => {
+  if (!baseURL) {
+    throw Error("The managed browser preview is required");
+  }
+  const fixture = await managedHostingFixture();
+  let host: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
+  let ownerBrowser: Browser | undefined;
+  try {
+    const running = await hostBucketFixture(baseURL, () =>
+      composeHostedFixture(fixture),
+    );
+    host = running;
+    ownerBrowser = await chromium.launch();
+    const firstContext = await ownerBrowser.newContext({
+      baseURL: running.origin,
+    });
+    const first = await firstContext.newPage();
+    await first.goto("/");
+    await expect(
+      first.getByRole("button", { name: "Refresh name evidence", exact: true }),
+    ).toHaveCount(0);
+    await first.getByLabel("Owner access token").fill(browserToken);
+    await first.getByRole("button", { name: "Connect" }).click();
+    const refresh = first.getByRole("region", { name: "Bucket name evidence" });
+    await expect(refresh).toContainText("No refresh recorded");
+    await expect(
+      refresh.getByRole("button", { name: "Run diagnostic name refresh" }),
+    ).toHaveCount(0);
+    const start = first.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === bucketNameRefreshPath &&
+        response.request().method() === "POST",
+    );
+    await refresh
+      .getByRole("button", { name: "Refresh name evidence", exact: true })
+      .click();
+    const firstStart = await start;
+    expect(firstStart.status()).toBe(200);
+    const accepted = decodeNameRefreshStart(await firstStart.json());
+    expect(accepted.kind).toBe("accepted");
+    const request = firstStart.request().postDataJSON();
+    await expect(refresh).toContainText("Queued");
+    await expect(
+      refresh.getByRole("button", { name: "Check refresh status" }),
+    ).toBeVisible();
+    expect(fixture.wire.refreshCalls).toEqual([]);
+    await ownerBrowser.close();
+    expect(ownerBrowser.isConnected()).toBe(false);
+    ownerBrowser = undefined;
+
+    running.restart();
+    for (const phase of [
+      "name-refresh-pending",
+      "name-refresh-pending",
+      "name-refresh-complete",
+    ]) {
+      await deliverSchedule(`${running.origin}/scheduled`, phase);
+    }
+    expect(fixture.wire.failures).toEqual([]);
+    expect(fixture.wire.refreshCalls).toEqual([
+      "discovery",
+      managedFixtureScope.tenancy,
+      managedFixtureScope.compartment,
+    ]);
+
+    ownerBrowser = await chromium.launch();
+    const returnedContext = await ownerBrowser.newContext({
+      baseURL: running.origin,
+    });
+    const returned = await returnedContext.newPage();
+    await returned.goto("/");
+    await expect(returned.getByLabel("Owner access token")).toHaveValue("");
+    await returned.getByLabel("Owner access token").fill(browserToken);
+    await returned.getByRole("button", { name: "Connect" }).click();
+    const saved = returned.getByRole("region", {
+      name: "Bucket name evidence",
+    });
+    await expect(saved.getByText("Complete", { exact: true })).toBeVisible();
+    await expect(saved).toContainText("2 of 2 compartments covered");
+    const observed = await saved.locator("time").getAttribute("datetime");
+    expect(observed).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    await expect(saved).not.toContainText("Fixture.RootCollision");
+    const replay = await returned.request.post(bucketNameRefreshPath, {
+      headers: {
+        authorization: `Bearer ${browserToken}`,
+        origin: running.origin,
+      },
+      data: request,
+    });
+    expect(await replay.json()).toEqual(accepted);
+
+    const plan = returned.getByRole("region", {
+      name: "Review a private OCI bucket",
+    });
+    await plan
+      .getByRole("textbox", { name: "Bucket name" })
+      .fill("Fixture.Refreshed");
+    await plan.getByRole("button", { name: "Review plan" }).click();
+    const collision = plan.getByText("No collision observed", { exact: true });
+    await expect(collision).toBeVisible();
+    await expect(
+      plan
+        .locator("dd")
+        .filter({ hasText: "No collision observed" })
+        .locator("time"),
+    ).toHaveAttribute("datetime", observed ?? "");
+    await expectNoAxeViolations(returned);
+    await returned
+      .getByRole("button", { name: "Disconnect", exact: true })
+      .click();
+    await expect(saved).toHaveCount(0);
+    await expect(collision).toHaveCount(0);
+  } finally {
+    try {
+      await ownerBrowser?.close();
+    } finally {
+      await host?.close();
+      await fixture.close();
+    }
+  }
+});
+
+test("diagnostic refresh retries the original intent and reports incomplete coverage", async ({
+  browser,
+  baseURL,
+}) => {
+  if (!baseURL) {
+    throw Error("The managed browser preview is required");
+  }
+  const fixture = await managedHostingFixture();
+  let host: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
+  try {
+    const observed = Date.now();
+    const running = await hostBucketFixture(baseURL, () =>
+      composeHostedFixture(fixture, {
+        BERTH_MANAGED_REQUEST_ACTIVITY: JSON.stringify({
+          source: "retained-tenant-ledgers",
+          coverage: "complete",
+          tenancy: managedFixtureScope.tenancy,
+          observedAt: new Date(observed).toISOString(),
+          periodStart: usagePeriod(observed).periodStart,
+          dispatches: [],
+          activeReserves: [],
+        }),
+      }),
+    );
+    host = running;
+    const schedule = `${running.origin}/scheduled`;
+    const headers = {
+      authorization: `Bearer ${browserToken}`,
+      origin: running.origin,
+    };
+    const context = await browser.newContext({ baseURL: running.origin });
+    const page = await context.newPage();
+    const earlier = await page.request.post(bucketNameRefreshPath, {
+      headers,
+      data: { requestId: randomUUID(), mode: "standard" },
+    });
+    expect(decodeNameRefreshStart(await earlier.json()).kind).toBe("accepted");
+    await deliverSchedule(schedule, "name-refresh-pending");
+    await deliverSchedule(schedule, "name-refresh-pending");
+    await deliverSchedule(schedule, "name-refresh-complete");
+    await fixture.admin.query(
+      "UPDATE berth_oci_allowances.storage SET monthly = NULL",
+    );
+
+    await page.goto("/");
+    await page.getByLabel("Owner access token").fill(browserToken);
+    await page.getByRole("button", { name: "Connect" }).click();
+    const refresh = page.getByRole("region", { name: "Bucket name evidence" });
+    const diagnostic = refresh.getByRole("button", {
+      name: "Run diagnostic name refresh",
+      exact: true,
+    });
+    await expect(diagnostic).toBeVisible();
+    const lastComplete = await refresh.locator("time").getAttribute("datetime");
+    await refresh
+      .getByRole("button", { name: "Refresh name evidence", exact: true })
+      .click();
+    await expect(refresh).toContainText(
+      "Refresh rejected. Monthly OCI request headroom is unknown.",
+    );
+    await expect(refresh.getByText("Complete", { exact: true })).toBeVisible();
+
+    const attempts: unknown[] = [];
+    const intents: string[] = [];
+    await page.route(
+      (url) => url.pathname === bucketNameRefreshPath,
+      async (route) => {
+        if (route.request().method() !== "POST") {
+          await route.continue();
+          return;
+        }
+        const intent = decodeNameRefreshRequest(route.request().postDataJSON());
+        expect(intent.mode).toBe("diagnostic");
+        intents.push(intent.requestId);
+        const reply = await route.fetch();
+        expect(reply.status()).toBe(200);
+        const result = decodeNameRefreshStart(await reply.json());
+        expect(result.kind).toBe("accepted");
+        attempts.push(result);
+        if (attempts.length === 1) {
+          await route.abort("connectionreset");
+        } else {
+          await route.fulfill({ response: reply });
+        }
+      },
+    );
+    await diagnostic.click();
+    await expect(refresh).toContainText(
+      "Refresh start could not be confirmed.",
+    );
+    await expect(refresh.getByText("Queued", { exact: true })).toBeVisible();
+    const joined = await page.request.post(bucketNameRefreshPath, {
+      headers,
+      data: { requestId: randomUUID(), mode: "standard" },
+    });
+    expect(await joined.json()).toEqual(attempts[0]);
+    await refresh
+      .getByRole("button", { name: "Retry diagnostic name refresh" })
+      .click();
+    await expect(refresh).not.toContainText(
+      "Refresh start could not be confirmed.",
+    );
+    expect(intents).toHaveLength(2);
+    expect(intents[1]).toBe(intents[0]);
+    expect(attempts[1]).toEqual(attempts[0]);
+    await page.unrouteAll();
+
+    const check = refresh.getByRole("button", { name: "Check refresh status" });
+    await deliverSchedule(schedule, "name-refresh-pending");
+    await check.click();
+    await expect(refresh.getByText("Running", { exact: true })).toBeVisible();
+    await expect(refresh).toContainText("0 of 2 compartments covered.");
+    fixture.wire.refresh.listingHeader = { "opc-next-page": "fixture-page" };
+    await deliverSchedule(schedule, "name-refresh-incomplete");
+    await check.click();
+    await expect(
+      refresh.getByText("Incomplete", { exact: true }),
+    ).toBeVisible();
+    await expect(refresh).toContainText("OCI returned a paginated response.");
+    await expect(refresh.locator("time")).toHaveAttribute(
+      "datetime",
+      lastComplete ?? "",
+    );
+    await expect(diagnostic).toHaveCount(0);
+    expect(fixture.wire.failures).toEqual([]);
+
+    const plan = page.getByRole("region", {
+      name: "Review a private OCI bucket",
+    });
+    await plan
+      .getByRole("textbox", { name: "Bucket name" })
+      .fill("Fixture.Incomplete");
+    await plan.getByRole("button", { name: "Review plan" }).click();
+    await expect(plan).toContainText(
+      "Availability and ownership of this name could not be verified.",
+    );
+    await expect(
+      plan.getByText("No collision observed", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      plan.getByRole("button", { name: "Approve bucket plan" }),
+    ).toHaveCount(0);
+
+    await page.route(
+      (url) => url.pathname === bucketNameRefreshPath,
+      (route) => route.fulfill({ status: 401 }),
+    );
+    await refresh
+      .getByRole("button", { name: "Refresh name evidence", exact: true })
+      .click();
+    await expect(page.getByLabel("Owner access token")).toBeVisible();
+    await expect(refresh).toHaveCount(0);
+    await expect(plan).toHaveCount(0);
+  } finally {
+    await closeLocalHosting(browser, host, fixture);
+  }
+});
+
 test("managed Pages and Neon complete separately approved OCI work with the owner browser closed", async ({
   browser,
   baseURL,
@@ -89,23 +402,8 @@ test("managed Pages and Neon complete separately approved OCI work with the owne
     );
     host = running;
     const schedule = `${running.origin}/scheduled`;
-    const deliver = async (expected: string, id = randomUUID()) => {
-      const response = await fetch(schedule, {
-        method: "POST",
-        headers: { "x-neon-trigger-invocation-id": id },
-        body: JSON.stringify({
-          version: 1,
-          invocation_id: id,
-          trigger: { type: "schedule", id: managedFixtureTrigger },
-          data: { scheduled_at: new Date().toISOString() },
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
-      });
-      expect(fixture.wire.failures).toEqual([]);
-      expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ phase: expected });
-    };
+    const deliver = (phase: string, id?: string) =>
+      deliverSchedule(schedule, phase, id);
     const deniedTrigger = await fetch(schedule, {
       method: "POST",
       headers: { authorization: `Bearer ${browserToken}` },

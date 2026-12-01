@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { expect, type Page, test } from "@playwright/test";
 import { d1FixtureActionToken } from "../../../tests/fixtures/d1-host.ts";
+import { bucketNameRefreshPath } from "../../contracts/bucket-name-refresh";
 import {
   type D1FixtureHistory,
   d1FixtureName,
@@ -437,6 +438,19 @@ test("D1 routes and browser controls are confined to the separately staged fixtu
   );
   expect(JSON.parse(routes).include).toContain(d1FixturePath);
   expect(JSON.parse(routes).include).not.toContain("/scheduled");
+  expect(JSON.parse(routes).include).not.toContain(bucketNameRefreshPath);
+  expect(await readdir(new URL("functions/api/", fixture))).not.toContain(
+    "[[managed]].ts",
+  );
+  const fixtureAssets = new URL("browser/", fixture);
+  for (const file of await readdir(fixtureAssets)) {
+    if (file.endsWith(".js")) {
+      const chunk = await readFile(new URL(file, fixtureAssets), "utf8");
+      expect(chunk).not.toContain(bucketNameRefreshPath);
+      expect(chunk).not.toContain("Refresh name evidence");
+      expect(chunk).not.toContain("Run diagnostic name refresh");
+    }
+  }
   expect(await readdir(new URL("functions/api/", fixture))).toContain(
     "d1-fixture.ts",
   );
