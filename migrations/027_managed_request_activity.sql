@@ -11,6 +11,7 @@ REVOKE ALL ON SCHEMA berth_request_activity FROM PUBLIC;
 CREATE TABLE berth_request_activity.authority (
   tenancy text PRIMARY KEY CHECK (tenancy ~ '^ocid1\.tenancy\.oc1\.\.[A-Za-z0-9]{1,128}$'),
   held_at timestamptz NOT NULL,
+  held boolean NOT NULL DEFAULT true,
   attested_at timestamptz,
   checks jsonb
 );
@@ -81,7 +82,7 @@ BEGIN
   PERFORM berth_request_activity.lock_tenancy(p_tenancy);
   INSERT INTO berth_request_activity.authority (tenancy, held_at)
     VALUES (p_tenancy, clock_timestamp())
-    ON CONFLICT (tenancy) DO UPDATE SET held_at = EXCLUDED.held_at;
+    ON CONFLICT (tenancy) DO UPDATE SET held_at = EXCLUDED.held_at, held = true;
 END
 $$;
 
@@ -471,7 +472,7 @@ BEGIN
        "ownerRunsStopped":true,"inventoryComplete":true,"reservesVerified":true}'::jsonb
      OR berth_request_activity.facts(p_tenancy, date_trunc('milliseconds', now_at)) IS NULL
   THEN RAISE EXCEPTION 'Cutover evidence incomplete'; END IF;
-  UPDATE berth_request_activity.authority SET attested_at = p_checked_at, checks = p_checks
+  UPDATE berth_request_activity.authority SET held = false, attested_at = p_checked_at, checks = p_checks
     WHERE tenancy = p_tenancy AND p_checked_at >= held_at;
   IF NOT FOUND THEN RAISE EXCEPTION 'Attestation predates the admission hold'; END IF;
 END
@@ -481,7 +482,7 @@ $$;
 CREATE FUNCTION berth_request_activity.admission_open(p_tenancy text)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT EXISTS (
-    SELECT FROM berth_request_activity.authority WHERE tenancy = p_tenancy AND attested_at >= held_at
+    SELECT FROM berth_request_activity.authority WHERE tenancy = p_tenancy AND NOT held AND attested_at >= held_at
   )
 $$;
 

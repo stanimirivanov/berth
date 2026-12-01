@@ -96,6 +96,12 @@ claim UUID, and ordinal, where 1 is the bucket GET and 2 is the list.
 | One probe represented in `berth_retry.reconciliations` or `berth_retry.original_window_checks` | `legacy-retry-` followed by the probe hash. Use `started_at` as the earliest possible send time for both probes. |
 | Trial normal or cleanup reserve | `legacy-normal-` or `legacy-cleanup-` followed by the operation UUID hash. Link original-window Retry probes to the normal reserve. After-expiry Retry probes have their own authority and carry no trial reserve ID. |
 
+Use the same identity for copies of an original fact. If a restored branch
+independently spends a copied claim or reserve, preserve the distinct dispatch
+or reserve with a separate opaque identity and record the fork provenance in
+the private inventory. Attest completeness only when the owner can distinguish
+copied facts from independent activity.
+
 Object Storage requests use the legacy normal and cleanup meters. Monitoring
 requests and Neon invocations have separate meters. A reservation, Retry run
 timestamp, or settlement time provides no provider charge time. For a
