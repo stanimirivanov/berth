@@ -187,10 +187,28 @@ export function managedBucketDatabaseConfig(
 }
 
 const snapshot = "berth_oci_allowances.storage_snapshot(text)";
-const verifyConnection = `SELECT current_user = $1 AND session_user = current_user
+const projection =
+  "berth_request_activity.projection(text,timestamp with time zone)";
+const admission = "berth_request_activity.admission_open(text)";
+const functions: Record<ManagedBucketAccess, string[]> = {
+  read: [projection],
+  write: [projection, admission],
+  settlement: [],
+  removal: [],
+  allowance: [snapshot],
+};
+const verifyConnection = `WITH expected_functions AS (
+  SELECT to_regprocedure(signature)::oid AS oid FROM unnest($3::text[]) AS expected(signature)
+)
+SELECT current_user = $1 AND session_user = current_user
   AND current_database() = 'neondb' AND r.rolcanlogin
   AND has_schema_privilege(r.oid, $4, 'USAGE')
-  AND ($3::text IS NULL OR COALESCE(has_function_privilege(r.oid, to_regprocedure($3), 'EXECUTE'), false))
+  AND NOT EXISTS (
+    SELECT FROM expected_functions e
+    LEFT JOIN pg_proc p ON p.oid = e.oid
+    WHERE p.oid IS NULL OR NOT has_function_privilege(r.oid, p.oid, 'EXECUTE')
+      OR NOT has_schema_privilege(r.oid, p.pronamespace, 'USAGE')
+  )
   AND NOT (r.rolsuper OR r.rolinherit OR r.rolcreatedb OR r.rolcreaterole
     OR r.rolreplication OR r.rolbypassrls OR has_database_privilege(r.oid, current_database(), 'CREATE'))
   AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
@@ -224,7 +242,7 @@ const verifyConnection = `SELECT current_user = $1 AND session_user = current_us
     WHERE left(n.nspname, 6) = 'berth_' AND (
       p.proowner = r.oid OR has_function_privilege(r.oid,p.oid,'EXECUTE WITH GRANT OPTION')
       OR (has_function_privilege(r.oid,p.oid,'EXECUTE')
-        AND p.oid IS DISTINCT FROM to_regprocedure($3))
+        AND NOT EXISTS (SELECT FROM expected_functions e WHERE e.oid = p.oid))
     )
   ) AS restricted FROM pg_roles r WHERE r.rolname = current_user`;
 
@@ -241,7 +259,7 @@ export function managedBucketConnection(
       const check = await connection.query(verifyConnection, [
         managedBucketRoles[access],
         JSON.stringify(grants[access]),
-        access === "allowance" ? snapshot : null,
+        functions[access],
         access === "allowance" ? "berth_oci_allowances" : "berth_bucket",
       ]);
       if (check.rows.length !== 1 || check.rows[0]?.restricted !== true)

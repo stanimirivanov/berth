@@ -37,7 +37,7 @@ invocation and has no Pages route.
 
 ## Private bindings and roles
 
-Use versions 014 through 026 of the migrations relevant to this application, in
+Use versions 014 through 027 of the migrations relevant to this application, in
 order. The separate OCI allowance collector and owner evidence writer retain
 their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
@@ -72,7 +72,6 @@ staged read-only release uses its own logins.
 | `BERTH_OCI_TENANCY`, `BERTH_OCI_NAMESPACE`, `BERTH_OCI_REGION`, `BERTH_OCI_COMPARTMENT` | Exact tenancy, namespace, home region and managed compartment. |
 | `BERTH_OCI_USER`, `BERTH_OCI_KEY`, `BERTH_OCI_FINGERPRINT` | Scoped service signer with matching RSA key and fingerprint. |
 | `BERTH_OCI_FREE_PLAN_EVIDENCE` | Dated account evidence with `tenancy`, `region`, `plan` (`always-free-only`) and `observedAt`. |
-| `BERTH_MANAGED_REQUEST_ACTIVITY` | Dated external request-accounting evidence for the configured tenancy. |
 
 Owner refreshes start when the managed Pages route receives
 `POST /api/inventory/bucket-name-refresh` with `requestId` and `mode` (either
@@ -93,12 +92,13 @@ and all active compartments require one terminal bucket listing each in the
 configured home-region namespace, with eight total dispatches at most.
 A denied, paginated, invalid or timed-out reply leaves coverage incomplete.
 
-The request activity binding uses the `retained-tenant-ledgers` source, tenancy,
-`coverage` (`complete`), `observedAt`, UTC `periodStart`, and `dispatches` and
-`activeReserves` for activity from other retained ledgers. The application adds
-its own saved activity, including unresolved requests and active reserves,
-against the period and cutoff on the retained allowance snapshot. See the
-[allowance evidence contract](../oci-storage-allowance.md).
+Managed review, approval, and scheduled eligibility read external request
+evidence from PostgreSQL. The runtime adds native managed requests and unused
+reserves and applies the qualified OCI monthly meter cutoff. Use the
+[request activity cutover procedure](managed-request-activity.md) to register
+sources, publish evidence, attest shutdown, and hold admission for independent
+cleanup. See the [allowance evidence contract](../oci-storage-allowance.md) for
+meter qualification.
 
 Bind `BERTH_HISTORY_SITE_ORIGIN` to the canonical Pages origin and
 `BERTH_BUCKET_NEON_ORIGIN` to the managed Function's HTTPS origin. Match
@@ -143,8 +143,8 @@ configured namespace in the root and every active compartment. Qualify those
 reads with the durable refresh, including terminal-page and receipt validation.
 The disposable signed fixture verifies the wire contract. The signer grants
 and current hosting headroom require separate live evidence under #210.
-Independently verify owner cleanup access and maintain a durable external
-request-activity source before routine use. Review the gateway's treatment of
+Independently verify owner cleanup access and attest the verified
+request source inventory before routine use. Review the gateway's treatment of
 the schedule attestation header before allowing real dispatch.
 Qualify one provision and a separately approved teardown with the owner computer
 offline throughout each hosted operation. Keep the 160 normal and 40 protected

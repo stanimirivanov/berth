@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -83,6 +83,362 @@ async function completeRefresh(fixture: ManagedFixture) {
   }
   return id;
 }
+
+test("a running managed handler reads replacement request evidence on its next review", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  await completeRefresh(fixture);
+  const api = fixture.restart();
+  const review = () =>
+    api.fetch(request(`${bucketReviewPath}?name=Fixture.Revision`));
+  const baseline = await (await review()).json();
+  assert.equal(baseline.requests.status, "current");
+  const stamp = new Date().toISOString();
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 2, {
+      observedAt: stamp,
+      dispatches: [
+        {
+          id: "fixture-revision-charge",
+          dispatchedAt: stamp,
+          chargedAt: stamp,
+        },
+      ],
+    }),
+    "published",
+  );
+  const revised = await (await review()).json();
+  assert.equal(revised.requests.status, "current");
+  assert.equal(revised.requests.unreported, baseline.requests.unreported + 1);
+
+  const requestApproval = (plan: string) =>
+    api.fetch(request(bucketApprovalPath, managedFixtureAction, { plan }));
+  const saved = await (
+    await api.fetch(request(`${bucketReviewPath}?name=Fixture.OtherRevision`))
+  ).json();
+  assert.equal((await requestApproval(revised.approval.id)).status, 200);
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 3, {
+      dispatches: [
+        {
+          id: "fixture-revision-charge",
+          dispatchedAt: stamp,
+          chargedAt: stamp,
+        },
+      ],
+      reserves: [{ id: "fixture-exhaustion", requests: 50_000, kind: "other" }],
+    }),
+    "published",
+  );
+  assert.equal((await requestApproval(saved.approval.id)).status, 409);
+  assert.deepEqual(await (await api.fetch(delivery())).json(), {
+    phase: "idle",
+  });
+  assert.deepEqual(fixture.wire.calls, []);
+});
+
+test("managed admission remains held until the owner re-attests complete stopped-writer evidence", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  await completeRefresh(fixture);
+  const api = fixture.restart();
+  const review = async (name: string) =>
+    (await api.fetch(request(`${bucketReviewPath}?name=${name}`))).json();
+  const approve = (id: string) =>
+    api.fetch(request(bucketApprovalPath, managedFixtureAction, { plan: id }));
+  const first = await review("Fixture.QueuedBeforeHold");
+  const second = await review("Fixture.ReviewedBeforeHold");
+  assert.equal((await approve(first.approval.id)).status, 200);
+
+  await fixture.admin.query("SELECT berth_request_activity.hold($1)", [
+    managedFixtureScope.tenancy,
+  ]);
+  assert.equal((await review("Fixture.Held")).requests.status, "unknown");
+  assert.equal((await approve(second.approval.id)).status, 409);
+  assert.deepEqual(await (await api.fetch(delivery())).json(), {
+    phase: "idle",
+  });
+  assert.deepEqual(fixture.wire.calls, []);
+  await assert.rejects(fixture.attestActivity(), /Cutover evidence incomplete/);
+
+  await fixture.publishActivity("fixture-journal", 2);
+  await fixture.admin.query("SET ROLE berth_request_importer");
+  try {
+    await assert.rejects(
+      fixture.admin.query("SELECT berth_request_activity.hold($1)", [
+        managedFixtureScope.tenancy,
+      ]),
+      { code: "42501" },
+    );
+    await assert.rejects(
+      fixture.admin.query(
+        "SELECT berth_request_activity.attest($1, clock_timestamp(), '{}')",
+        [managedFixtureScope.tenancy],
+      ),
+      { code: "42501" },
+    );
+    await assert.rejects(
+      fixture.admin.query("SELECT * FROM berth_request_activity.dispatch"),
+      { code: "42501" },
+    );
+  } finally {
+    await fixture.admin.query("RESET ROLE");
+  }
+
+  for (const access of ["read", "write"] as const) {
+    const role = fixture.testRole(access);
+    await role.connect();
+    try {
+      await assert.rejects(
+        role.query(
+          "SELECT berth_request_activity.publish($1, 'fixture-journal', 3, clock_timestamp(), '[]', '[]')",
+          [managedFixtureScope.tenancy],
+        ),
+        { code: "42501" },
+      );
+      await assert.rejects(
+        role.query("SELECT * FROM berth_request_activity.source"),
+        { code: "42501" },
+      );
+    } finally {
+      await role.end();
+    }
+  }
+
+  await fixture.attestActivity();
+  assert.deepEqual(await (await api.fetch(delivery())).json(), {
+    phase: "created",
+  });
+  assert.deepEqual(fixture.wire.calls, ["create"]);
+});
+
+test("rollover preserves uncertain requests and debits against active reserves across copied revisions", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  await completeRefresh(fixture);
+  const api = fixture.restart();
+  const review = async () =>
+    (
+      await api.fetch(request(`${bucketReviewPath}?name=Fixture.Rollover`))
+    ).json();
+  await fixture.registerActivity("fixture-copy");
+  const now = new Date();
+  const previousMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) - 1000,
+  ).toISOString();
+  const unresolved = {
+    id: "fixture-uncertain-put",
+    dispatchedAt: previousMonth,
+    chargedAt: null,
+  };
+  const debit = {
+    id: "fixture-prior-debit",
+    reserve: "fixture-active",
+    dispatchedAt: previousMonth,
+    chargedAt: previousMonth,
+  };
+  const reserves = [{ id: "fixture-active", requests: 40, kind: "cleanup" }];
+  assert.equal(
+    await fixture.publishActivity("fixture-copy", 1, {
+      observedAt: previousMonth,
+      dispatches: [unresolved, debit],
+      reserves,
+    }),
+    "published",
+  );
+  assert.equal((await review()).requests.status, "unknown");
+  await assert.rejects(fixture.attestActivity(), /Cutover evidence incomplete/);
+  await assert.rejects(
+    fixture.publishActivity("fixture-copy", 2, {
+      dispatches: [debit],
+      reserves,
+    }),
+    /Revision omitted retained request activity/,
+  );
+  await assert.rejects(
+    fixture.publishActivity("fixture-copy", 2, {
+      dispatches: [unresolved],
+      reserves,
+    }),
+    /Revision omitted retained request activity/,
+  );
+
+  const revision = {
+    observedAt: new Date().toISOString(),
+    dispatches: [debit, unresolved],
+    reserves,
+  };
+  assert.equal(
+    await fixture.publishActivity("fixture-copy", 2, revision),
+    "published",
+  );
+  assert.equal(
+    await fixture.publishActivity("fixture-copy", 2, {
+      ...revision,
+      dispatches: [unresolved, debit],
+    }),
+    "replayed",
+  );
+  await fixture.publishActivity("fixture-journal", 2, revision);
+  await fixture.attestActivity();
+  const covering = (await review()).requests;
+  assert.equal(covering.status, "current");
+  assert.equal(covering.uncertain, 1);
+  assert.equal(covering.reserved, 39);
+
+  const changedReserve = [
+    { id: "fixture-active", requests: 41, kind: "cleanup" },
+  ];
+  assert.equal(
+    await fixture.publishActivity("fixture-copy", 2, {
+      ...revision,
+      reserves: changedReserve,
+    }),
+    "conflicting",
+  );
+  assert.equal((await review()).requests.status, "unknown");
+  await assert.rejects(
+    fixture.publishActivity("fixture-copy", 3, {
+      ...revision,
+      reserves: changedReserve,
+    }),
+    /Evidence correction requires owner authorization/,
+  );
+  assert.equal(
+    await fixture.publishActivity("fixture-copy", 3, revision),
+    "published",
+  );
+  assert.equal((await review()).requests.uncertain, 1);
+
+  const future = await fixture.admin.query<{ usable: boolean }>(
+    "SELECT berth_request_activity.facts($1, clock_timestamp() + interval '16 minutes') IS NOT NULL AS usable",
+    [managedFixtureScope.tenancy],
+  );
+  assert.equal(future.rows[0]?.usable, false);
+});
+
+test("diagnostic admission requires classified cleanup evidence independently of the monthly meter", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const api = fixture.restart();
+  await fixture.admin.query(
+    "UPDATE berth_oci_allowances.storage SET monthly = NULL",
+  );
+  await fixture.publishActivity("fixture-journal", 2, {
+    reserves: [{ id: "fixture-unclassified-reserve", requests: 12 }],
+  });
+  const start = () =>
+    api.fetch(
+      request(refreshPath, managedFixtureAction, {
+        requestId: randomUUID(),
+        mode: "diagnostic",
+      }),
+    );
+  const blocked = await (await start()).json();
+  assert.equal(blocked.kind, "rejected");
+  assert.equal(blocked.reason, "cleanup-unverified");
+
+  const tenancy = managedFixtureScope.tenancy;
+  const close = (revision: number) =>
+    fixture.admin.query(
+      "SELECT berth_request_activity.close_source($1, 'fixture-journal', $2)",
+      [tenancy, revision],
+    );
+  await assert.rejects(close(2), /Unresolved or missing source evidence/);
+  const observedAt = new Date().toISOString();
+  await fixture.admin.query(
+    "SELECT berth_request_activity.authorize_correction($1, 'fixture-journal', 3, $2, '[]', '[]')",
+    [tenancy, observedAt],
+  );
+  await assert.rejects(
+    fixture.publishActivity("fixture-journal", 3, {
+      observedAt,
+      reserves: [{ id: "fixture-unclassified-reserve", requests: 13 }],
+    }),
+    /Evidence correction requires owner authorization/,
+  );
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 3, { observedAt }),
+    "published",
+  );
+  await close(3);
+  assert.equal((await (await start()).json()).kind, "accepted");
+  assert.deepEqual(fixture.wire.refreshCalls, []);
+});
+
+test("co-located trial and archived Retry retain possible charges without inventing dispatch times", async (t) => {
+  const fixture = await managedHostingFixture(true);
+  t.after(() => fixture.close());
+  const parent = randomUUID();
+  const child = randomUUID();
+  const parentPut = randomUUID();
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  const scope = managedFixtureScope;
+  const { admin } = fixture;
+
+  await admin.query(
+    `INSERT INTO berth_ledger.trials (
+      operation, compartment, region, namespace, digest, bucket, started_at, expires_at,
+      outcome, normal_used, cleanup_used, monitoring_limit, neon_limit, retry_slot_released
+    ) VALUES
+      ($1, $3, $4, $5, repeat('a',64), 'fixture-parent',
+       clock_timestamp() - interval '5 hours', clock_timestamp() - interval '1 hour', 'needs-reconciliation', 2, 0, 20, 40, true),
+      ($2, $3, $4, $5, repeat('b',64), 'fixture-child',
+       clock_timestamp() - interval '2 hours', clock_timestamp() + interval '2 hours', 'active', 2, 1, 20, 40, false)`,
+    [parent, child, scope.compartment, scope.region, scope.namespace],
+  );
+  for (const [operation, id, action, meter, basis] of [
+    [parent, parentPut, "put_object", "normal", null],
+    [child, randomUUID(), "inspect", "normal", "not-dispatched"],
+    [child, randomUUID(), "inspect_cleanup", "cleanup", "provider-response"],
+    [child, randomUUID(), "monitor", "monitoring", null],
+  ]) {
+    await admin.query(
+      `WITH attempt AS (
+         INSERT INTO berth_ledger.attempts (id, operation, action, generation, ordinal)
+         VALUES (gen_random_uuid(), $1, $3, 1, 1) RETURNING id
+       )
+       INSERT INTO berth_ledger.requests (id, attempt, operation, generation, meter, mutation, reserved_at, outcome, basis)
+       SELECT $2, attempt.id, $1, 1, $4, $3 = 'put_object', $5,
+         CASE WHEN $6::text IS NULL THEN 'unresolved' ELSE 'rejected' END, $6 FROM attempt`,
+      [operation, id, action, meter, at, basis],
+    );
+  }
+  await admin.query(
+    `INSERT INTO berth_retry.original_window_checks (operation, claim, generation, scope, started_at, deadline, used)
+      VALUES ($1, gen_random_uuid(), 1, 'original-window', $2, $2::timestamptz + interval '5 seconds', 1)
+    `,
+    [parent, at],
+  );
+  await admin.query(
+    `INSERT INTO berth_retry.reconciliations (operation, claim, generation, scope, started_at, deadline, used)
+      VALUES ($1, gen_random_uuid(), 1, 'after-expiry', $3, $3::timestamptz + interval '5 seconds', 2),
+        ($2, gen_random_uuid(), 1, 'original-window', $3, $3::timestamptz + interval '5 seconds', 1)`,
+    [parent, child, at],
+  );
+  await fixture.registerActivity("fixture-production", "local-trial");
+  await fixture.registerActivity("fixture-d1-backup", "synthetic");
+  await fixture.publishActivity("fixture-journal", 2, {
+    dispatches: [
+      {
+        id: `legacy-request-${createHash("sha256").update(parentPut).digest("hex")}`,
+        reserve: `legacy-normal-${createHash("sha256").update(parent).digest("hex")}`,
+        dispatchedAt: at,
+        chargedAt: null,
+      },
+    ],
+  });
+  await fixture.attestActivity();
+  await completeRefresh(fixture);
+  const response = await fixture
+    .restart()
+    .fetch(request(`${bucketReviewPath}?name=Fixture.Legacy`));
+  assert.equal(response.status, 200);
+  const { requests } = await response.json();
+  assert.equal(requests.status, "current");
+  assert.equal(requests.uncertain, 6);
+  assert.equal(requests.reserved, 197);
+});
 
 test("the signed managed schedule advances one bounded hierarchy step per delivery across restarts", async (t) => {
   const fixture = await managedHostingFixture();
@@ -607,15 +963,17 @@ test("managed host authorizes against database evidence and completes exactly on
     { kind: "collision", name: "Fixture.RootCollision" },
   );
 
-  const missingActivity = await fixture
-    .restart({ BERTH_MANAGED_REQUEST_ACTIVITY: undefined })
-    .fetch(reviewOf(name));
+  await fixture.registerActivity("fixture-missing-journal");
+  const missingActivity = await api.fetch(reviewOf(name));
   assert.ok(
     (await missingActivity.json()).blockers.includes(
       "request-accounting-unverified",
     ),
   );
   assert.deepEqual(fixture.wire.calls, []);
+  await fixture.publishActivity("fixture-journal", 2);
+  await fixture.publishActivity("fixture-missing-journal", 1);
+  await fixture.attestActivity();
 
   await fixture.admin.query(
     "GRANT EXECUTE ON FUNCTION berth_oci_allowances.storage_snapshot(text) TO berth_bucket_allowance_reader WITH GRANT OPTION",
@@ -907,6 +1265,9 @@ test("signed response loss preserves hosted accounting and admits independent re
     { code: "42501" },
   );
 
+  await fixture.admin.query("SELECT berth_request_activity.hold($1)", [
+    managedFixtureScope.tenancy,
+  ]);
   const target = { ...managedFixtureScope, name, instance: current.instance };
   assert.deepEqual(fixture.wire.ownerCalls, []);
   const owner = fixture.independentOwnerProvider();

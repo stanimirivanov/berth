@@ -51,6 +51,7 @@ export function postgresBucketTeardown(
     evidence: VerifiedBucketRemoval,
   ) => Promise<boolean>,
   leaseMs: number,
+  admissionOpen: (sql: BucketDatabase) => Promise<boolean>,
 ): BucketTeardownLedger {
   const coordinates = [
     scope.tenancy,
@@ -123,7 +124,7 @@ export function postgresBucketTeardown(
               changed_at = clock_timestamp()
             FROM ${source}
             WHERE t.id = $1 AND t.provisioning = o.id AND ${scopeMatch} = ($2,$3,$4,$5)
-              AND t.approved_at IS NULL AND t.approval_expires_at > clock_timestamp()
+              AND $8::boolean AND t.approved_at IS NULL AND t.approval_expires_at > clock_timestamp()
               AND o.removed_at IS NULL AND t.provider_id = o.provider_id
               AND NOT EXISTS (${activeProvision}) AND NOT EXISTS (${activeBucketTeardown})
               AND NOT EXISTS (SELECT FROM berth_bucket.teardown prior
@@ -139,6 +140,7 @@ export function postgresBucketTeardown(
             ...coordinates,
             bucketRequestLimits.cleanup,
             bucketTeardownLimit,
+            await admissionOpen(sql),
           ],
         );
         return rows[0] ? { kind: "approved", operation: rows[0].id } : null;
@@ -147,6 +149,7 @@ export function postgresBucketTeardown(
     /** Claim one approved teardown and consume the delivery before beginning inspection. */
     claim(delivery) {
       return transaction(async (sql) => {
+        if (!(await admissionOpen(sql))) return null;
         const { rows } = await sql.query<{
           id: string;
           name: string;
@@ -189,6 +192,7 @@ export function postgresBucketTeardown(
     reserve(claim, step) {
       const order = teardownSteps.indexOf(step);
       return transaction(async (sql) => {
+        if (!(await admissionOpen(sql))) return null;
         const result = await sql.query<{ remaining: number }>(
           `WITH allowed AS (
              UPDATE berth_bucket.teardown t SET

@@ -17,7 +17,10 @@ import {
   type VerifiedBucketRemoval,
 } from "../../application/bucket-provisioning/contract.ts";
 import { decodeOwnerTeardownEvidence } from "../../application/bucket-provisioning/owner-teardown-evidence.ts";
-import type { RequestActivity } from "../../application/bucket-review/contract.ts";
+import type {
+  ProjectedRequestActivity,
+  RequestActivity,
+} from "../../application/bucket-review/contract.ts";
 import type { HistoryDetail } from "../../application/history/contract.ts";
 
 import { untilAborted } from "../../http/bounded-json.ts";
@@ -367,7 +370,7 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs: number | undefined,
-  options: { nameRefresh: true },
+  options: { nameRefresh: true; requestActivity?: true },
 ): ProvisioningStore & {
   nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
 };
@@ -377,7 +380,7 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
-  options?: { nameRefresh: true },
+  options?: { nameRefresh: true; requestActivity?: true },
 ): ProvisioningStore & {
   nameRefresh?: ReturnType<typeof postgresBucketNameRefresh>;
 } {
@@ -386,21 +389,41 @@ export function postgresBucketProvisioning(
   if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 20_000)
     throw Error("Invalid lease");
 
-  /** Include local name refresh holds and listing activity when this ledger has migration 024. */
-  function managedActivity(
+  /** Read both request ledgers in the current transaction, with independent coverage watermarks. */
+  async function managedActivity(
     sql: BucketDatabase,
     now: number,
     exclude: string | null = null,
     retainOwnCleanup = false,
-  ) {
-    return activity(
+    excludeRefresh: string | null = null,
+  ): Promise<RequestActivity> {
+    const local = await activity(
       sql,
       tenancy,
       now,
       exclude,
       retainOwnCleanup,
       includeNameRefresh,
+      excludeRefresh,
     );
+    if (!options?.requestActivity) return local;
+    const { rows } = await sql.query<{
+      retained: ProjectedRequestActivity | null;
+    }>("SELECT berth_request_activity.projection($1, $2) AS retained", [
+      tenancy,
+      new Date(now),
+    ]);
+    return { ...local, external: rows[0]?.retained ?? null };
+  }
+
+  /** Pause new managed reservations while the owner holds admission for independent cleanup. */
+  async function admissionOpen(sql: BucketDatabase): Promise<boolean> {
+    if (!options?.requestActivity) return true;
+    const { rows } = await sql.query<{ open: boolean }>(
+      "SELECT berth_request_activity.admission_open($1) AS open",
+      [tenancy],
+    );
+    return rows[0]?.open === true;
   }
 
   /** Serialize all admissions and request commitments for the same OCI tenancy. */
@@ -489,6 +512,7 @@ export function postgresBucketProvisioning(
     readOnly,
     expire,
     nameRefreshPending,
+    admissionOpen,
     /** Read the current saved plan and shared meter activity within the tenancy lock. */
     async qualify(sql, operation, now, qualifies, afterExpiry) {
       await sql.query("SET LOCAL statement_timeout = '2500ms'");
@@ -564,6 +588,7 @@ export function postgresBucketProvisioning(
     (work) => transaction(work, connections.settlement),
     recordRemoval,
     leaseMs,
+    admissionOpen,
   );
 
   return {
@@ -574,7 +599,7 @@ export function postgresBucketProvisioning(
           transaction,
           readOnly,
           activity: (sql, now, exclude) =>
-            activity(sql, tenancy, now, null, false, true, exclude),
+            managedActivity(sql, now, null, false, exclude),
         },
         leaseMs,
       ),
@@ -729,6 +754,7 @@ export function postgresBucketProvisioning(
     /** Deduplicate the gateway delivery and allocate authority only for an eligible queued phase. */
     claim(delivery, priority) {
       return transaction(async (sql) => {
+        if (!(await admissionOpen(sql))) return null;
         await expire(sql);
         const duplicate = await sql.query(
           "SELECT FROM berth_bucket.delivery WHERE tenancy = $1 AND id = $2",
@@ -774,6 +800,7 @@ export function postgresBucketProvisioning(
     reserve(claim, qualifies) {
       if (claim.retry) return retry.reserve(claim, qualifies);
       return transaction(async (sql) => {
+        if (!(await admissionOpen(sql))) return null;
         const pending = await sql.query<SavedPlanRow & { now: Date }>(
           `SELECT ${savedPlanProjection}, clock_timestamp() AS now
             FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
