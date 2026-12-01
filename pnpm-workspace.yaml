@@ -4,7 +4,8 @@ ignoreScripts: true
 # Preserve the already-reviewed npm graph where import chose older patch versions.
 overrides:
   graceful-fs: 4.2.12
-  tar: 7.5.23
+  # Stay within node-pre-gyp's range while avoiding GHSA-25mm-r35j-6hgm.
+  tar: 7.5.21
 # Exact versions retained from the pre-migration lockfile; no new package exceptions.
 minimumReleaseAgeStrict: true
 minimumReleaseAgeExclude:
@@ -23,4 +24,3 @@ minimumReleaseAgeExclude:
   - alchemy@2.0.0-beta.86
   - graceful-fs@4.2.12
   - neon@9.4.0
-  - tar@7.5.23
