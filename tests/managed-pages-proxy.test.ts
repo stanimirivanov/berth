@@ -301,3 +301,64 @@ test("managed Pages keeps Retry sign-in on its own credential and fixed Neon han
   assert.equal(accepted.status, 200);
   assert.deepEqual(seen, [`Bearer ${retryOwner}`]);
 });
+
+test("managed Pages authorizes and projects deliberate refresh start and saved status", async () => {
+  const path = "/api/inventory/bucket-name-refresh";
+  const requestId = "deliberate-refresh";
+  const mode = "diagnostic";
+  let sends = 0;
+  const send: typeof fetch = async (target, init) => {
+    sends++;
+    const upstream = new Request(target, init);
+    assert.equal(
+      upstream.headers.get("authorization"),
+      `Bearer ${env.BERTH_BUCKET_ACTION_UPSTREAM_TOKEN}`,
+    );
+    if (upstream.method === "POST") {
+      assert.equal(upstream.url, service + path);
+      assert.equal(upstream.headers.get("origin"), service);
+      assert.deepEqual(await upstream.json(), { requestId, mode });
+      return Response.json({
+        kind: "rejected",
+        reason: "cleanup-reserve-active",
+        private: "provider receipt",
+      });
+    }
+    assert.equal(upstream.url, `${service}${path}?id=${plan}`);
+    return Response.json({
+      attempt: null,
+      lastCompleteAt: null,
+      names: ["Private"],
+    });
+  };
+  const body = JSON.stringify({ requestId, mode });
+  const denied = await onRequest(
+    {
+      request: request(path, body, site, env.BERTH_BUCKET_READ_UPSTREAM_TOKEN),
+      env,
+    },
+    send,
+  );
+  assert.equal(denied.status, 401);
+  const unknownQuery = await onRequest(
+    { request: request(`${path}?name=Foreign`), env },
+    send,
+  );
+  assert.equal(unknownQuery.status, 400);
+  const started = await onRequest({ request: request(path, body), env }, send);
+  assert.equal(started.status, 200);
+  assert.deepEqual(await started.json(), {
+    kind: "rejected",
+    reason: "cleanup-reserve-active",
+  });
+  const status = await onRequest(
+    { request: request(`${path}?id=${plan}`), env },
+    send,
+  );
+  assert.equal(status.status, 200);
+  assert.deepEqual(await status.json(), {
+    attempt: null,
+    lastCompleteAt: null,
+  });
+  assert.equal(sends, 2);
+});

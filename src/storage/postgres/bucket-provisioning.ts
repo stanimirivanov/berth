@@ -473,10 +473,22 @@ export function postgresBucketProvisioning(
     );
   }
 
+  /** A pending refresh pauses only work which would send a new create. */
+  async function nameRefreshPending(sql: BucketDatabase) {
+    if (!includeNameRefresh) return false;
+    const pending = await sql.query(
+      `SELECT FROM berth_bucket.name_refresh
+        WHERE (tenancy, region, namespace) = ($1, $2, $3) AND phase = 'pending'`,
+      [tenancy, region, namespace],
+    );
+    return pending.rowCount === 1;
+  }
+
   const retry = postgresBucketRetry(scope, {
     transaction,
     readOnly,
     expire,
+    nameRefreshPending,
     /** Read the current saved plan and shared meter activity within the tenancy lock. */
     async qualify(sql, operation, now, qualifies, afterExpiry) {
       await sql.query("SET LOCAL statement_timeout = '2500ms'");
@@ -715,14 +727,16 @@ export function postgresBucketProvisioning(
       });
     },
     /** Deduplicate the gateway delivery and allocate authority only for an eligible queued phase. */
-    claim(delivery) {
+    claim(delivery, priority) {
       return transaction(async (sql) => {
         await expire(sql);
-        const receipt = await sql.query(
-          "INSERT INTO berth_bucket.delivery (tenancy, id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        const duplicate = await sql.query(
+          "SELECT FROM berth_bucket.delivery WHERE tenancy = $1 AND id = $2",
           [tenancy, delivery],
         );
-        if (!receipt.rowCount) return null;
+        if (duplicate.rowCount) return null;
+        const mayCreate =
+          priority === undefined && !(await nameRefreshPending(sql));
         const result = await sql.query<BucketClaim>(
           `UPDATE berth_bucket.operation o SET lease = gen_random_uuid(),
               lease_until = LEAST(p.execution_expires_at, clock_timestamp() + $5::integer * interval '1 millisecond'),
@@ -732,12 +746,28 @@ export function postgresBucketProvisioning(
               AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
               AND p.execution_expires_at > clock_timestamp()
               AND (o.state = 'created' OR
-                (o.state IN ${preDispatch} AND o.evidence_checks < $6
+                ($7 AND o.state IN ${preDispatch} AND o.evidence_checks < $6
                   AND (o.next_check_at IS NULL OR o.next_check_at <= clock_timestamp())))
             RETURNING o.id AS operation, o.lease`,
-          [tenancy, namespace, region, compartment, leaseMs, maxEvidenceChecks],
+          [
+            tenancy,
+            namespace,
+            region,
+            compartment,
+            leaseMs,
+            maxEvidenceChecks,
+            mayCreate,
+          ],
         );
-        return result.rows[0] ?? retry.claim(sql, leaseMs);
+        const claim =
+          result.rows[0] ?? (await retry.claim(sql, leaseMs, mayCreate));
+        // A reconciliation probe leaves the delivery available when no read needed a lease.
+        if (claim || priority === undefined)
+          await sql.query(
+            "INSERT INTO berth_bucket.delivery (tenancy, id) VALUES ($1,$2)",
+            [tenancy, delivery],
+          );
+        return claim;
       });
     },
     /** Commit one normal request while the claim and required provisioning evidence are current. */
@@ -760,6 +790,10 @@ export function postgresBucketProvisioning(
           ],
         );
         const plan = pending.rows[0];
+        if (plan && (await nameRefreshPending(sql))) {
+          await deferCreation(sql, claim, "waiting");
+          return null;
+        }
         const qualification = plan
           ? await qualifies(
               savedPlan(plan),

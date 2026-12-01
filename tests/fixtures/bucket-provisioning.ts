@@ -262,10 +262,10 @@ export async function bucketProvisioningFixture(
         berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
       GRANT SELECT ON berth_bucket.name_refresh, berth_bucket.name_refresh_request
         TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
-      GRANT SELECT ON berth_bucket.name_refresh_start, berth_bucket.name_refresh_delivery,
+      GRANT SELECT ON berth_bucket.name_refresh_start,
         berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
       GRANT INSERT ON berth_bucket.name_refresh, berth_bucket.name_refresh_start,
-        berth_bucket.name_refresh_request, berth_bucket.name_refresh_delivery, berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
+        berth_bucket.name_refresh_request, berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
       GRANT UPDATE (phase, observed_at, gap, required, compartments, covered, names) ON berth_bucket.name_refresh
         TO berth_bucket_fixture_writer;
       GRANT UPDATE (settled_at, charged_at, receipt) ON berth_bucket.name_refresh_request TO berth_bucket_fixture_writer;

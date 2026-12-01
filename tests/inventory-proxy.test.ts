@@ -207,14 +207,16 @@ test("Pages routes only the two read APIs through Functions and catches nested I
       exclude: [],
     },
   );
-  const response = await inventoryMiss(
-    {
-      request: new Request(`${site}/api/inventory/extra`),
-      env,
-    },
-    async () => assert.fail("unexpected upstream request"),
-  );
-  assert.equal(response.status, 404);
+  for (const path of [
+    "/api/inventory/extra",
+    "/api/inventory/bucket-name-refresh",
+  ]) {
+    const response = await inventoryMiss(
+      { request: new Request(site + path), env },
+      async () => assert.fail("unexpected upstream request"),
+    );
+    assert.equal(response.status, 404);
+  }
 });
 
 test("Inventory Pages validates successful upstream JSON and removes nonpublic fields", async () => {

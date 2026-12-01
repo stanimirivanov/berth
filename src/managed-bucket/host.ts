@@ -1,3 +1,4 @@
+import { bucketNameRefreshPath } from "../../contracts/bucket-name-refresh.ts";
 import {
   bucketApprovalPath,
   bucketCancellationPath,
@@ -8,6 +9,7 @@ import {
   bucketTeardownApprovalPath,
   bucketTeardownReviewPath,
 } from "../../contracts/bucket-teardown.ts";
+import { bucketNameRefresh } from "../application/bucket-name-refresh/refresh.ts";
 import { bucketProvisioning } from "../application/bucket-provisioning/provisioning.ts";
 import { bucketRetryActions } from "../application/bucket-provisioning/retry.ts";
 import { bucketProvisioningSchedule } from "../application/bucket-provisioning/scheduled.ts";
@@ -17,6 +19,7 @@ import { historyApi } from "../application/history/api.ts";
 import { inventoryApi } from "../application/inventory/api.ts";
 import type { hostedPostgresClient } from "../application/retained-trial-ledger/hosted-postgres.ts";
 import { retryApi } from "../application/retry/api.ts";
+import { ociBucketNameRefresh } from "../providers/oci/bucket-name-refresh.ts";
 import { boundedObjectSdk } from "../providers/oci/client.ts";
 import { managedBucketProvider } from "../providers/oci/managed-bucket.ts";
 import { managedBucketTeardown } from "../providers/oci/managed-teardown.ts";
@@ -42,6 +45,7 @@ interface ManagedHandler {
 }
 
 const bucketRoutes = new Set([
+  bucketNameRefreshPath,
   bucketReviewPath,
   bucketApprovalPath,
   bucketCancellationPath,
@@ -124,16 +128,27 @@ function compose(
       removal: unavailableOwnerConnection,
     },
     scope,
+    undefined,
+    { nameRefresh: true },
   );
   const allowances = managedBucketConnection(
     "allowance",
     allowance,
     transports.database,
   );
-  const evidence = managedBucketEvidence(scope, env, () =>
-    managedBucketAllowanceSnapshot(allowances, scope.tenancy),
+  const evidence = managedBucketEvidence(
+    scope,
+    env,
+    () => managedBucketAllowanceSnapshot(allowances, scope.tenancy),
+    store.nameRefresh.observe,
   );
-  const workflow = bucketProvisioning(scope, evidence, store);
+  const refresh = bucketNameRefresh(
+    scope,
+    evidence.readRefresh,
+    store.nameRefresh,
+    ociBucketNameRefresh(scope, signer, transports.oci),
+  );
+  const workflow = bucketProvisioning(scope, evidence.bucketReview, store);
   const { provider, verification } = managedBucketProvider(scope, sdk);
   const actions = bucketReviewApi(
     actionToken,
@@ -146,6 +161,7 @@ function compose(
       workflow.qualifiesVerification,
     ),
     store.teardown,
+    refresh,
   );
   const retry = retryApi(
     retryToken,
@@ -176,6 +192,7 @@ function compose(
     provider,
     workflow.qualifies,
     teardown,
+    refresh,
   );
   return {
     actions,

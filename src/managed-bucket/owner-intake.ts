@@ -29,6 +29,8 @@ export function managedBucketOwnerIntake(
       removal: managedBucketConnection("removal", config, open),
     },
     scope,
+    undefined,
+    { nameRefresh: true },
   );
   return ledger.recordOwnerTeardownEvidence;
 }

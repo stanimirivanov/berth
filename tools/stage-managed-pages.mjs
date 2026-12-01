@@ -17,6 +17,7 @@ const files = [
   "src/http/empty-control.ts",
 ];
 const contracts = [
+  "bucket-name-refresh.ts",
   "bucket-review-path.ts",
   "bucket-review.ts",
   "bucket-teardown.ts",

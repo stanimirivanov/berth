@@ -97,6 +97,10 @@ jobs:
             ],
             exclude: [],
           });
+          assert.match(
+            readFileSync("../contracts/bucket-name-refresh.ts", "utf8"),
+            /"\/api\/inventory\/bucket-name-refresh"/,
+          );
           const compiled = JSON.parse(readFileSync(process.argv[2], "utf8"));
           assert.equal(compiled.version, 1);
           assert.deepEqual(compiled.include, ["/api/*"]);

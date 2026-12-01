@@ -85,129 +85,25 @@ function verifySignature(key: KeyObject, url: URL, init: RequestInit) {
   }
 }
 
-/** Capture the dated receipts returned by fixed, signed and intercepted discovery reads. */
-async function syntheticNameEvidence(
-  credentials: ReturnType<typeof fixtureCredentials>,
-) {
-  const signer = storageEvidenceSigner(
-    scope.tenancy,
-    hostedUser,
-    credentials.pem,
-    credentials.fingerprint,
-  );
-  const identityHost = `identity.${scope.region}.oci.oraclecloud.com`;
-  const identityPath = "/20160918/compartments";
-  const bucketPath = `/n/${scope.namespace}/b`;
-
-  /** Serve the entire two-compartment synthetic tenancy, after validating the signed scope. */
-  const send: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
-    assert.ok(init);
-    assert.equal(init.method, "GET");
-    verifySignature(credentials.publicKey, url, init);
-    const compartment = url.searchParams.get("compartmentId");
-    const headers = { date: new Date().toUTCString() };
-    if (url.hostname === identityHost) {
-      assert.equal(url.pathname, identityPath);
-      assert.equal(compartment, scope.tenancy);
-      assert.equal(url.searchParams.get("compartmentIdInSubtree"), "true");
-      assert.equal(url.searchParams.get("accessLevel"), "ANY");
-      return Response.json([{ id: scope.compartment }], {
-        headers: { ...headers, "opc-request-id": "fixture/discovery" },
-      });
-    }
-    assert.equal(url.hostname, regionHost);
-    assert.equal(url.pathname, bucketPath);
-    assert.equal(url.searchParams.get("limit"), String(managedBucketPageLimit));
-    assert.ok(
-      compartment === scope.tenancy || compartment === scope.compartment,
-    );
-    const root = compartment === scope.tenancy;
-    return Response.json(
-      root
-        ? [
-            {
-              name: "Fixture.RootCollision",
-              compartmentId: compartment,
-              namespace: scope.namespace,
-            },
-          ]
-        : [],
-      {
-        headers: {
-          ...headers,
-          "opc-request-id": root ? "fixture/list/root" : "fixture/list/managed",
-        },
-      },
-    );
-  };
-
-  /** Retain request scope, response date and terminal-page metadata from the signed exchange. */
-  async function read(uri: URL, source: string) {
-    const headers = new Headers();
-    const method = "GET" as const;
-    await signer.signHttpRequest({ uri: uri.href, method, headers });
-    const response = await send(uri, { method, headers });
-    const requestId = response.headers.get("opc-request-id");
-    const date = response.headers.get("date");
-    const nextPage = response.headers.get("opc-next-page");
-    assert.ok(requestId && date);
-    assert.equal(response.status, 200);
-    assert.equal(nextPage, null);
-    return {
-      items: await response.json(),
-      receipt: {
-        source,
-        requestId,
-        observedAt: new Date(date).toISOString(),
-        status: response.status,
-        coverage: "complete",
-        nextPage,
-      },
-    };
-  }
-
-  const discoverAt = new URL(`https://${identityHost}${identityPath}`);
-  discoverAt.searchParams.set("compartmentId", scope.tenancy);
-  discoverAt.searchParams.set("compartmentIdInSubtree", "true");
-  discoverAt.searchParams.set("accessLevel", "ANY");
-  const discovered = await read(discoverAt, "oci-list-compartments");
-  const compartments = [
-    scope.tenancy,
-    ...discovered.items.map((item: { id: string }) => item.id),
-  ];
-  const pages = await Promise.all(
-    compartments.map(async (compartment) => {
-      const listAt = new URL(`https://${regionHost}${bucketPath}`);
-      listAt.searchParams.set("compartmentId", compartment);
-      listAt.searchParams.set("limit", String(managedBucketPageLimit));
-      const { receipt, items } = await read(listAt, "oci-list-buckets");
-      return {
-        ...receipt,
-        ...scope,
-        compartment,
-        names: items.map((item: { name: string }) => item.name),
-      };
-    }),
-  );
-  return {
-    scope,
-    discovery: {
-      ...discovered.receipt,
-      tenancy: scope.tenancy,
-      region: scope.region,
-      compartments,
-    },
-    pages,
-  };
-}
-
 /** A protocol fixture at the signed fetch boundary with lost responses and retained versions. */
 function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
   const calls: string[] = [];
+  const refreshCalls: string[] = [];
   const ownerCalls: string[] = [];
   const failures: unknown[] = [];
   const behavior = { loseCreate: false, loseDelete: false, versions: false };
+  const refresh = {
+    compartments: [
+      {
+        id: scope.compartment,
+        compartmentId: scope.tenancy,
+        lifecycleState: "ACTIVE",
+      },
+    ],
+    discoveryStatus: 200,
+    listingHeader: {} as Record<string, string>,
+    badNamespace: false,
+  };
   const bucketRoot = `/n/${scope.namespace}/b`;
   let retained: Record<string, unknown> | null = null;
   const revision = "fixture-managed-revision";
@@ -226,6 +122,66 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
     try {
       assert.ok(init?.signal && !init.signal.aborted);
       assert.equal(init.redirect, "error");
+      if (init.cache === "no-store") {
+        assert.equal(actor, "hosted");
+        assert.equal(init.method, "GET");
+        assert.equal(init.body, undefined);
+        verifySignature(publicKey, url, init);
+        assert.match(
+          new Headers(init.headers).get("authorization") ?? "",
+          new RegExp(`keyId="${scope.tenancy}/${hostedUser}/`),
+        );
+        const compartment = url.searchParams.get("compartmentId");
+        const headers = {
+          date: new Date().toUTCString(),
+          "opc-request-id": `refresh/${refreshCalls.length}`,
+        };
+        if (url.pathname === "/20160918/compartments") {
+          refreshCalls.push("discovery");
+          assert.equal(
+            url.origin,
+            `https://identity.${scope.region}.oci.oraclecloud.com`,
+          );
+          assert.deepEqual(Object.fromEntries(url.searchParams), {
+            compartmentId: scope.tenancy,
+            compartmentIdInSubtree: "true",
+            accessLevel: "ANY",
+            limit: String(managedBucketPageLimit),
+          });
+          return Response.json(refresh.compartments, {
+            status: refresh.discoveryStatus,
+            headers,
+          });
+        }
+        assert.equal(url.origin, `https://${regionHost}`);
+        assert.equal(url.pathname, bucketRoot);
+        assert.ok(
+          compartment &&
+            (compartment === scope.tenancy ||
+              refresh.compartments.some(
+                (row) =>
+                  row.id === compartment && row.lifecycleState === "ACTIVE",
+              )),
+        );
+        refreshCalls.push(compartment);
+        assert.deepEqual(Object.fromEntries(url.searchParams), {
+          compartmentId: compartment,
+          limit: String(managedBucketPageLimit),
+        });
+        const items =
+          compartment === scope.tenancy
+            ? [
+                {
+                  name: "Fixture.RootCollision",
+                  compartmentId: compartment,
+                  namespace: refresh.badNamespace ? "foreign" : scope.namespace,
+                },
+              ]
+            : [];
+        return Response.json(items, {
+          headers: { ...headers, ...refresh.listingHeader },
+        });
+      }
       assert.equal(url.origin, `https://${regionHost}`);
       verifySignature(publicKey, url, init);
       const headers = {
@@ -309,6 +265,8 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
     send("owner", input, init);
   return {
     calls,
+    refreshCalls,
+    refresh,
     ownerCalls,
     failures,
     fetcher,
@@ -388,6 +346,8 @@ export async function managedHostingFixture() {
       "021_bucket_verification",
       "022_bucket_teardown",
       "023_managed_bucket_access",
+      "024_bucket_name_refresh",
+      "025_managed_bucket_name_refresh_access",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }
@@ -430,7 +390,6 @@ export async function managedHostingFixture() {
   /** Model privately bound HTTPS database URLs. No fixture path is accepted by the deployable entry. */
   const url = (role: string) =>
     `postgresql://${role}:synthetic@ep-fixture.eu-fixture.aws.neon.tech/neondb?sslmode=verify-full&channel_binding=require`;
-  const nameEvidence = await syntheticNameEvidence(credentials);
   const env = {
     BERTH_OCI_TENANCY: scope.tenancy,
     BERTH_OCI_NAMESPACE: scope.namespace,
@@ -440,7 +399,6 @@ export async function managedHostingFixture() {
     BERTH_OCI_USER: hostedUser,
     BERTH_OCI_KEY: credentials.pem,
     BERTH_OCI_FINGERPRINT: credentials.fingerprint,
-    BERTH_MANAGED_NAME_EVIDENCE: JSON.stringify(nameEvidence),
     BERTH_MANAGED_REQUEST_ACTIVITY: JSON.stringify({
       source: "retained-tenant-ledgers",
       coverage: "complete",
@@ -459,7 +417,6 @@ export async function managedHostingFixture() {
   };
   return {
     wire,
-    nameEvidence,
     restart(
       overrides: Partial<Record<keyof typeof env, string | undefined>> = {},
     ) {

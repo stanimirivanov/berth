@@ -1,5 +1,15 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  bucketNameRefreshPath,
+  decodeNameRefreshRequest,
+  decodeNameRefreshStart,
+  decodeNameRefreshStatus,
+  type NameRefreshMode,
+  type NameRefreshStart,
+  type NameRefreshStatus,
+  readNameRefreshId,
+} from "../../../contracts/bucket-name-refresh.ts";
+import {
   type BucketApproval,
   type BucketPlanReview,
   decodeBucketReview,
@@ -38,6 +48,10 @@ export function bucketReviewApi(
     review(instance: string): Promise<BucketTeardownPlan | null>;
     approve(id: string): Promise<BucketApproval | null>;
   },
+  refresh?: {
+    start(id: string, mode: NameRefreshMode): Promise<NameRefreshStart>;
+    status(id?: string): Promise<NameRefreshStatus>;
+  },
 ) {
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const expected = digest(`Bearer ${token}`);
@@ -56,6 +70,7 @@ export function bucketReviewApi(
     /** Reject a bad method, origin or owner bearer before reading any plan evidence. */
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
+      const refreshRoute = url.pathname === bucketNameRefreshPath && refresh;
       const action =
         teardown && url.pathname === bucketTeardownReviewPath
           ? {
@@ -86,15 +101,22 @@ export function bucketReviewApi(
                       },
                     }
                   : undefined;
-      if (url.pathname !== bucketReviewPath && !action)
+      if (url.pathname !== bucketReviewPath && !action && !refreshRoute)
         return reply({ error: "not-found" }, 404);
       const method = action ? "POST" : "GET";
-      if (request.method !== method)
-        return reply({ error: "method-not-allowed" }, 405, { allow: method });
+      const post = request.method === "POST";
+      if (
+        refreshRoute
+          ? !post && request.method !== "GET"
+          : request.method !== method
+      )
+        return reply({ error: "method-not-allowed" }, 405, {
+          allow: refreshRoute ? "GET, POST" : method,
+        });
       const origin = request.headers.get("origin");
       const site = request.headers.get("sec-fetch-site");
       if (
-        (action
+        (post
           ? origin !== url.origin
           : origin !== null && origin !== url.origin) ||
         (site !== null && site !== "same-origin" && site !== "none")
@@ -107,6 +129,48 @@ export function bucketReviewApi(
         !timingSafeEqual(digest(authorization), expected)
       )
         return reply({ error: "unauthorized" }, 401);
+      if (refreshRoute) {
+        try {
+          if (post) {
+            let input: ReturnType<typeof decodeNameRefreshRequest>;
+            try {
+              if (
+                url.search ||
+                request.headers.get("content-type") !== "application/json"
+              )
+                throw Error();
+              input = decodeNameRefreshRequest(
+                await boundedJson(
+                  request.body,
+                  requestBodySignal(request, 1000),
+                  256,
+                ),
+              );
+            } catch {
+              return reply(
+                { kind: "rejected", reason: "invalid-request" },
+                400,
+              );
+            }
+            return reply(
+              decodeNameRefreshStart(
+                await refreshRoute.start(input.requestId, input.mode),
+              ),
+            );
+          }
+          let id: string | undefined;
+          try {
+            id = readNameRefreshId(url);
+          } catch {
+            return reply({ error: "invalid-refresh-id" }, 400);
+          }
+          return reply(
+            decodeNameRefreshStatus(await refreshRoute.status(id), id),
+          );
+        } catch {
+          return unavailable();
+        }
+      }
       if (action) {
         let id: unknown;
         try {

@@ -24,7 +24,7 @@ import {
 } from "../fixtures/managed-bucket-host.ts";
 
 /** Emulate a signed native delivery and keep the browser credential out of the schedule path. */
-function delivery(id = randomUUID(), trigger = managedFixtureTrigger) {
+function delivery(id: string = randomUUID(), trigger = managedFixtureTrigger) {
   return new Request(`${managedFixtureOrigin}/scheduled`, {
     method: "POST",
     headers: { "x-neon-trigger-invocation-id": id },
@@ -51,6 +51,295 @@ function request(path: string, token = managedFixtureAction, body?: unknown) {
         body: JSON.stringify(body),
       });
 }
+
+const refreshPath = "/api/inventory/bucket-name-refresh";
+type ManagedFixture = Awaited<ReturnType<typeof managedHostingFixture>>;
+
+/** Start a deliberate owner attempt over the same API as the managed Pages surface. */
+async function startRefresh(fixture: ManagedFixture) {
+  const response = await fixture.restart().fetch(
+    request(refreshPath, managedFixtureAction, {
+      requestId: randomUUID(),
+      mode: "standard",
+    }),
+  );
+  assert.equal(response.status, 200);
+  const started = await response.json();
+  assert.equal(started.kind, "accepted");
+  return started.id as string;
+}
+
+/** Advance each saved step through a freshly composed attested scheduler. */
+async function completeRefresh(fixture: ManagedFixture) {
+  const id = await startRefresh(fixture);
+  for (const phase of [
+    "name-refresh-pending",
+    "name-refresh-pending",
+    "name-refresh-complete",
+  ]) {
+    assert.deepEqual(await (await fixture.restart().fetch(delivery())).json(), {
+      phase,
+    });
+  }
+  return id;
+}
+
+test("the signed managed schedule advances one bounded hierarchy step per delivery across restarts", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const id = await startRefresh(fixture);
+  const firstDelivery = randomUUID();
+  await fixture.restart().fetch(delivery(firstDelivery));
+  await fixture.restart().fetch(delivery(firstDelivery));
+  assert.deepEqual(fixture.wire.refreshCalls, ["discovery"]);
+  for (const expected of [
+    managedFixtureScope.tenancy,
+    managedFixtureScope.compartment,
+  ]) {
+    const next = randomUUID();
+    await Promise.all([
+      fixture.restart().fetch(delivery(next)),
+      fixture.restart().fetch(delivery(next)),
+    ]);
+    assert.equal(fixture.wire.refreshCalls.at(-1), expected);
+  }
+  assert.deepEqual(fixture.wire.refreshCalls, [
+    "discovery",
+    managedFixtureScope.tenancy,
+    managedFixtureScope.compartment,
+  ]);
+  const status = await (
+    await fixture.restart().fetch(request(`${refreshPath}?id=${id}`))
+  ).json();
+  assert.equal(status.attempt.phase, "complete");
+  assert.equal(status.attempt.dispatches, 3);
+  assert.equal(status.attempt.covered, 2);
+  assert.equal(status.attempt.required, 2);
+  assert.equal(status.attempt.observedAt, status.lastCompleteAt);
+  assert.ok(status.lastCompleteAt);
+  assert.equal(JSON.stringify(status).includes("Fixture.RootCollision"), false);
+  assert.equal(JSON.stringify(status).includes("refresh/"), false);
+  assert.deepEqual(fixture.wire.failures, []);
+});
+
+test("signed refreshes stop at the first coverage gap and retain the root in the eight-dispatch cap", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const { wire } = fixture;
+  const { tenancy } = managedFixtureScope;
+  const nested = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      id: `ocid1.compartment.oc1..childfixture${index}`,
+      compartmentId: index ? "ocid1.compartment.oc1..childfixture0" : tenancy,
+      lifecycleState: "ACTIVE",
+    }));
+  const schedule = () => fixture.restart().fetch(delivery());
+  const status = async (id: string) =>
+    (
+      await (
+        await fixture.restart().fetch(request(`${refreshPath}?id=${id}`))
+      ).json()
+    ).attempt;
+
+  wire.refresh.compartments = nested(7);
+  const overLimit = await startRefresh(fixture);
+  await schedule();
+  assert.equal((await status(overLimit)).gap, "listing-limit-exceeded");
+  assert.equal((await status(overLimit)).required, 8);
+  assert.deepEqual(wire.refreshCalls, ["discovery"]);
+
+  wire.refresh.compartments = [
+    ...nested(6),
+    {
+      id: "ocid1.compartment.oc1..deletedfixture",
+      compartmentId: tenancy,
+      lifecycleState: "DELETED",
+    },
+  ];
+  wire.refreshCalls.length = 0;
+  const atLimit = await startRefresh(fixture);
+  for (let step = 0; step < 8; step++) {
+    await schedule();
+    assert.equal(wire.refreshCalls.length, step + 1);
+  }
+  await schedule();
+  const complete = await status(atLimit);
+  assert.equal(complete.phase, "complete");
+  assert.equal(complete.required, 7);
+  assert.equal(complete.covered, 7);
+  assert.equal(complete.dispatches, 8);
+  assert.equal(wire.refreshCalls.length, 8);
+  assert.deepEqual(wire.refreshCalls.slice(0, 3), [
+    "discovery",
+    tenancy,
+    nested(1)[0]?.id,
+  ]);
+
+  const compartments = wire.refresh.compartments;
+  wire.refresh.compartments = [
+    {
+      id: "ocid1.compartment.oc1..childfixture0",
+      compartmentId: "ocid1.compartment.oc1..orphanscope",
+      lifecycleState: "ACTIVE",
+    },
+  ];
+  const orphaned = await startRefresh(fixture);
+  await schedule();
+  assert.equal((await status(orphaned)).gap, "invalid-reply");
+  assert.equal((await status(orphaned)).dispatches, 1);
+  wire.refresh.compartments = compartments;
+
+  wire.refresh.discoveryStatus = 403;
+  const denied = await startRefresh(fixture);
+  await schedule();
+  assert.equal((await status(denied)).gap, "provider-failed");
+  assert.equal((await status(denied)).dispatches, 1);
+  wire.refresh.discoveryStatus = 200;
+
+  for (const { listingHeader, badNamespace, gap } of [
+    {
+      listingHeader: { "opc-next-page": "next-private-token" },
+      badNamespace: false,
+      gap: "paginated",
+    },
+    {
+      listingHeader: { "opc-request-id": "contains spaces" },
+      badNamespace: false,
+      gap: "invalid-reply",
+    },
+    {
+      listingHeader: { date: "Sat, 01 Jan 2000 00:00:00 GMT" },
+      badNamespace: false,
+      gap: "invalid-reply",
+    },
+    { listingHeader: {}, badNamespace: true, gap: "invalid-reply" },
+  ]) {
+    wire.refresh.listingHeader = listingHeader as Record<string, string>;
+    wire.refresh.badNamespace = badNamespace;
+    const id = await startRefresh(fixture);
+    const calls: number = wire.refreshCalls.length;
+    await schedule();
+    await schedule();
+    await schedule();
+    assert.equal((await status(id)).gap, gap);
+    assert.equal((await status(id)).covered, 0);
+    assert.equal((await status(id)).dispatches, 2);
+    assert.equal(wire.refreshCalls.length, calls + 2);
+  }
+  assert.deepEqual(wire.failures, []);
+});
+
+test("saved plans and queued creation wait for settled retained name coverage", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const name = "Fixture.WaitingForCoverage";
+  const api = fixture.restart();
+  const review = () => api.fetch(request(`${bucketReviewPath}?name=${name}`));
+  const initial = await completeRefresh(fixture);
+  const plan = (await (await review()).json()).approval.id;
+  const approve = () =>
+    api.fetch(request(bucketApprovalPath, managedFixtureAction, { plan }));
+  const scheduled = (id?: string) => fixture.restart().fetch(delivery(id));
+  await startRefresh(fixture);
+  const pending = await (await review()).json();
+  assert.ok(pending.blockers.includes("name-unverified"));
+  assert.equal(pending.approval, undefined);
+  assert.equal((await approve()).status, 409);
+
+  fixture.wire.refresh.discoveryStatus = 403;
+  await scheduled();
+  assert.equal((await approve()).status, 409);
+  fixture.wire.refresh.discoveryStatus = 200;
+  await completeRefresh(fixture);
+  const approval = await approve();
+  assert.equal(approval.status, 200);
+  const operation = (await approval.json()).operation;
+  const stored = await fixture.admin.query(
+    "SELECT evidence FROM berth_bucket.plan WHERE id = $1",
+    [plan],
+  );
+  assert.equal(stored.rows[0]?.evidence.bucket.refreshId, initial);
+
+  const refresh = await startRefresh(fixture);
+  const discovery = randomUUID();
+  await scheduled(discovery);
+  assert.deepEqual(fixture.wire.calls, []);
+  await scheduled();
+  assert.deepEqual(fixture.wire.calls, []);
+  await scheduled();
+  assert.deepEqual(fixture.wire.calls, []);
+  assert.equal(
+    (await (await api.fetch(request(`${refreshPath}?id=${refresh}`))).json())
+      .attempt.phase,
+    "complete",
+  );
+  await scheduled(discovery);
+  assert.deepEqual(fixture.wire.calls, []);
+  assert.deepEqual(await (await scheduled()).json(), { phase: "created" });
+
+  const reconciliationRefresh = await startRefresh(fixture);
+  const reconciliation = randomUUID();
+  const previous = fixture.wire.refreshCalls.length;
+  assert.deepEqual(await (await scheduled(reconciliation)).json(), {
+    phase: "verified",
+  });
+  assert.deepEqual(await (await scheduled(reconciliation)).json(), {
+    phase: "idle",
+  });
+  assert.equal(fixture.wire.refreshCalls.length, previous);
+  const status = await (
+    await api.fetch(request(`${refreshPath}?id=${reconciliationRefresh}`))
+  ).json();
+  assert.equal(status.attempt.dispatches, 0);
+  const history = await (
+    await api.fetch(request(`/api/history/${operation}`, managedFixtureRead))
+  ).json();
+  assert.equal(history.outcome, "succeeded");
+});
+
+test("managed owner starts a durable name refresh and reads its saved status", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const api = fixture.restart();
+  const refresh = "/api/inventory/bucket-name-refresh";
+  const start = { requestId: "owner-deliberate-refresh", mode: "standard" };
+  assert.equal(
+    (await api.fetch(request(refresh, managedFixtureRead, start))).status,
+    401,
+  );
+  assert.equal(
+    (await api.fetch(request(refresh, managedFixtureRead))).status,
+    401,
+  );
+  assert.deepEqual(await (await api.fetch(request(refresh))).json(), {
+    attempt: null,
+    lastCompleteAt: null,
+  });
+  const result = await api.fetch(request(refresh, managedFixtureAction, start));
+  assert.equal(result.status, 200);
+  const started = await result.json();
+  assert.equal(started.kind, "accepted");
+  assert.match(started.id, /^[0-9a-f-]{36}$/);
+  const restarted = fixture.restart();
+  assert.deepEqual(
+    await (
+      await restarted.fetch(request(refresh, managedFixtureAction, start))
+    ).json(),
+    started,
+  );
+  const status = await (
+    await restarted.fetch(request(`${refresh}?id=${started.id}`))
+  ).json();
+  assert.equal(status.attempt.id, started.id);
+  assert.equal(status.attempt.phase, "pending");
+  assert.equal(status.attempt.dispatches, 0);
+  assert.equal(status.attempt.required, null);
+  assert.equal(status.attempt.covered, 0);
+  assert.equal(status.attempt.observedAt, null);
+  assert.equal(status.attempt.gap, null);
+  assert.equal(status.lastCompleteAt, null);
+  assert.deepEqual(fixture.wire.calls, []);
+});
 
 test("managed host authorizes against database evidence and completes exactly one signed lifecycle", async (t) => {
   const fixture = await managedHostingFixture();
@@ -103,71 +392,15 @@ test("managed host authorizes against database evidence and completes exactly on
     ).status,
     503,
   );
-  assert.equal(
-    (await api.fetch(reviewOf("Fixture.RootCollision"))).status,
-    200,
-  );
+  const initial = await (await api.fetch(reviewOf(name))).json();
+  assert.ok(initial.blockers.includes("name-unverified"));
+  assert.equal(initial.approval, undefined);
+  await completeRefresh(fixture);
   assert.deepEqual(
     await (await api.fetch(reviewOf("Fixture.RootCollision"))).json(),
     { kind: "collision", name: "Fixture.RootCollision" },
   );
 
-  for (const discovery of [
-    { ...fixture.nameEvidence.discovery, tenancy: undefined },
-    { ...fixture.nameEvidence.discovery, region: undefined },
-    {
-      ...fixture.nameEvidence.discovery,
-      tenancy: "ocid1.tenancy.oc1..foreignfixture",
-    },
-    { ...fixture.nameEvidence.discovery, region: "us-ashburn-1" },
-  ]) {
-    const response = await fixture
-      .restart({
-        BERTH_MANAGED_NAME_EVIDENCE: JSON.stringify({
-          ...fixture.nameEvidence,
-          discovery,
-        }),
-      })
-      .fetch(reviewOf(name));
-    assert.equal(response.status, 200);
-    const blocked = await response.json();
-    assert.ok(blocked.blockers.includes("name-unverified"));
-    assert.equal(blocked.approval, undefined);
-  }
-
-  for (const nameEvidence of [
-    undefined,
-    JSON.stringify({
-      ...fixture.nameEvidence,
-      pages: fixture.nameEvidence.pages.slice(1),
-    }),
-    JSON.stringify({
-      ...fixture.nameEvidence,
-      pages: fixture.nameEvidence.pages.map((page) => ({
-        ...page,
-        nextPage: "more",
-      })),
-    }),
-    JSON.stringify({
-      ...fixture.nameEvidence,
-      scope: { ...fixture.nameEvidence.scope, region: "us-ashburn-1" },
-    }),
-    JSON.stringify({
-      ...fixture.nameEvidence,
-      pages: fixture.nameEvidence.pages.map((page) => ({
-        ...page,
-        observedAt: new Date(Date.now() - 16 * 60_000).toISOString(),
-      })),
-    }),
-  ]) {
-    const response = await fixture
-      .restart({ BERTH_MANAGED_NAME_EVIDENCE: nameEvidence })
-      .fetch(reviewOf(name));
-    assert.equal(response.status, 200);
-    const blocked = await response.json();
-    assert.ok(blocked.blockers.includes("name-unverified"));
-    assert.equal(blocked.approval, undefined);
-  }
   const missingActivity = await fixture
     .restart({ BERTH_MANAGED_REQUEST_ACTIVITY: undefined })
     .fetch(reviewOf(name));
@@ -271,6 +504,8 @@ test("managed host authorizes against database evidence and completes exactly on
   ).json();
   assert.equal(inventory.items[0].presence, "verified-present");
   const instance = inventory.items[0].instance;
+  await startRefresh(fixture);
+  const previousRefreshCalls = fixture.wire.refreshCalls.length;
   const verification = await api.fetch(
     request(bucketVerificationPath, managedFixtureAction, { instance }),
   );
@@ -308,6 +543,7 @@ test("managed host authorizes against database evidence and completes exactly on
     await (await fixture.restart().fetch(delivery(deleteDelivery))).json(),
     { phase: "idle" },
   );
+  assert.equal(fixture.wire.refreshCalls.length, previousRefreshCalls);
   const removed = await (
     await api.fetch(request(`/api/history/${teardown}`, managedFixtureRead))
   ).json();
@@ -340,6 +576,7 @@ test("managed host authorizes against database evidence and completes exactly on
 test("signed response loss preserves hosted accounting and admits independent removal evidence", async (t) => {
   const fixture = await managedHostingFixture();
   t.after(() => fixture.close());
+  await completeRefresh(fixture);
   const api = fixture.restart();
   const history = async (operation: string) => {
     const response = await api.fetch(

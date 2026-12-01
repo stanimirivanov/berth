@@ -4,6 +4,7 @@ import {
   requestBodySignal,
   untilAborted,
 } from "../../http/bounded-json.ts";
+import type { NameRefreshDelivery } from "../bucket-name-refresh/contract.ts";
 import {
   type BucketObservation,
   type BucketProvider,
@@ -60,6 +61,7 @@ export function bucketProvisioningSchedule(
   provider: BucketProvider,
   qualifies: QualifyCreation,
   teardownProvider?: TeardownProvider,
+  refresh?: { deliver(delivery: string): Promise<NameRefreshDelivery> },
 ) {
   /** Release the commit lock before a stalled saved read can block owner cancellation. */
   const checkEvidence: QualifyCreation = async (
@@ -105,7 +107,15 @@ export function bucketProvisioningSchedule(
           );
           if (phase !== null) return Response.json({ phase });
         }
-        const claim = await store.claim(delivery);
+        let claim = refresh
+          ? await store.claim(delivery, "reconciliation")
+          : null;
+        if (!claim && refresh) {
+          const phase = await refresh.deliver(delivery);
+          if (phase !== "idle")
+            return Response.json({ phase: `name-refresh-${phase}` });
+        }
+        claim ??= await store.claim(delivery);
         if (claim === null) return Response.json({ phase: "idle" });
         const started = performance.now();
         const reserved = await store.reserve(claim, checkEvidence);
