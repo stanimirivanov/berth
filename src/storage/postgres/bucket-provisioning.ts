@@ -22,6 +22,11 @@ import type { HistoryDetail } from "../../application/history/contract.ts";
 
 import { untilAborted } from "../../http/bounded-json.ts";
 
+import {
+  nameRefreshActivity,
+  persistExpiredNameRefreshes,
+  postgresBucketNameRefresh,
+} from "./bucket-name-refresh.ts";
 import { type BucketDatabase, postgresBucketRetry } from "./bucket-retry.ts";
 import {
   activeBucketTeardown,
@@ -267,25 +272,28 @@ async function activity(
   now: number,
   exclude: string | null = null,
   retainOwnCleanup = false,
+  includeNameRefresh = false,
+  excludeRefresh: string | null = null,
 ): Promise<RequestActivity> {
   const { periodStart } = usagePeriod(now);
   const { rows: activeReserves } = await sql.query<{
     id: string;
     requests: number;
+    kind: "cleanup" | "other";
   }>(
     `WITH live AS (
       SELECT o.id, o.state, o.retry_verified_at, o.verification_resolved_at, p.execution_expires_at FROM berth_bucket.operation o
       JOIN berth_bucket.plan p ON p.id = o.plan
       WHERE o.tenancy = $1 AND o.removed_at IS NULL AND o.retry_closed_at IS NULL AND o.state IN ${retained}
     )
-    SELECT id::text || '-cleanup' AS id, $5::int AS requests FROM live
+    SELECT id::text || '-cleanup' AS id, $5::int AS requests, 'cleanup' AS kind FROM live
       WHERE $4::boolean OR id IS DISTINCT FROM $2::uuid
     UNION ALL
-    SELECT id::text, $6::int FROM live WHERE id IS DISTINCT FROM $2::uuid
+    SELECT id::text, $6::int, 'other' FROM live WHERE id IS DISTINCT FROM $2::uuid
       AND state <> 'succeeded' AND retry_verified_at IS NULL AND verification_resolved_at IS NULL
       AND execution_expires_at > $3
     UNION ALL
-    SELECT a.id::text, $7::int FROM berth_bucket.retry a JOIN live o ON o.id = a.operation
+    SELECT a.id::text, $7::int, 'other' FROM berth_bucket.retry a JOIN live o ON o.id = a.operation
       WHERE o.id IS DISTINCT FROM $2::uuid AND o.retry_verified_at IS NULL
       AND o.verification_resolved_at IS NULL AND a.approved_at IS NOT NULL
       AND a.phase IN ('queued','creating','created')
@@ -328,16 +336,22 @@ async function activity(
       ) charges WHERE charged_at IS NULL OR charged_at >= $2 OR reserve::text = ANY($3::text[]) LIMIT 100001`,
     [tenancy, periodStart, activeReserves.map(({ id }) => id)],
   );
+  const refresh = includeNameRefresh
+    ? await nameRefreshActivity(sql, tenancy, now, periodStart, excludeRefresh)
+    : { activeReserves: [], dispatches: [] };
   return {
     periodStart,
     observedAt: new Date(now).toISOString(),
-    activeReserves,
-    dispatches: rows.map((row) => ({
-      id: row.id,
-      ...(row.reserve ? { reserve: row.reserve } : {}),
-      dispatchedAt: row.dispatched_at.toISOString(),
-      chargedAt: row.charged_at?.toISOString() ?? null,
-    })),
+    activeReserves: [...activeReserves, ...refresh.activeReserves],
+    dispatches: [
+      ...rows.map((row) => ({
+        id: row.id,
+        ...(row.reserve ? { reserve: row.reserve } : {}),
+        dispatchedAt: row.dispatched_at.toISOString(),
+        chargedAt: row.charged_at?.toISOString() ?? null,
+      })),
+      ...refresh.dispatches,
+    ],
   };
 }
 
@@ -346,10 +360,30 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
-): ProvisioningStore {
+  includeNameRefresh = false,
+): ProvisioningStore & {
+  nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
+} {
   const { tenancy, namespace, region, compartment } = scope;
   if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 20_000)
     throw Error("Invalid lease");
+
+  /** Include local name refresh holds and listing activity when this ledger has migration 024. */
+  function managedActivity(
+    sql: BucketDatabase,
+    now: number,
+    exclude: string | null = null,
+    retainOwnCleanup = false,
+  ) {
+    return activity(
+      sql,
+      tenancy,
+      now,
+      exclude,
+      retainOwnCleanup,
+      includeNameRefresh,
+    );
+  }
 
   /** Serialize all admissions and request commitments for the same OCI tenancy. */
   function transaction<T>(
@@ -363,6 +397,8 @@ export function postgresBucketProvisioning(
           "SELECT pg_advisory_xact_lock(hashtextextended($1, 175778))",
           [tenancy],
         );
+        if (includeNameRefresh && connect === connections.write)
+          await persistExpiredNameRefreshes(sql, tenancy);
         const result = await work(sql);
         await sql.query("COMMIT");
         return result;
@@ -432,7 +468,7 @@ export function postgresBucketProvisioning(
       );
       const plan = rows[0];
       if (!plan) return { kind: "changed" };
-      const current = await activity(sql, tenancy, now, operation, afterExpiry);
+      const current = await managedActivity(sql, now, operation, afterExpiry);
       try {
         return await untilAborted(AbortSignal.timeout(2500), () =>
           qualifies(
@@ -500,6 +536,16 @@ export function postgresBucketProvisioning(
   );
 
   return {
+    nameRefresh: postgresBucketNameRefresh(
+      scope,
+      {
+        transaction,
+        readOnly,
+        activity: (sql, now, exclude) =>
+          activity(sql, tenancy, now, null, false, true, exclude),
+      },
+      leaseMs,
+    ),
     retry,
     teardown,
     verification: postgresBucketVerification(
@@ -507,7 +553,7 @@ export function postgresBucketProvisioning(
       transaction,
       async (sql, name, now, qualifies) => {
         await sql.query("SET LOCAL statement_timeout = '2000ms'");
-        const current = await activity(sql, tenancy, now);
+        const current = await managedActivity(sql, now);
         try {
           return await untilAborted(AbortSignal.timeout(2000), () =>
             qualifies(name, now, current),
@@ -538,7 +584,7 @@ export function postgresBucketProvisioning(
         if (now === undefined) throw Error("Missing database timestamp");
         return project({
           now,
-          activity: await activity(sql, tenancy, now),
+          activity: await managedActivity(sql, now),
           /** Preserve the link to an active operation or the most recent verified presence. */
           async existing(name) {
             const result = await sql.query<OperationRow>(
@@ -697,7 +743,7 @@ export function postgresBucketProvisioning(
           ? await qualifies(
               savedPlan(plan),
               plan.now.getTime(),
-              await activity(sql, tenancy, plan.now.getTime(), claim.operation),
+              await managedActivity(sql, plan.now.getTime(), claim.operation),
             )
           : null;
         // The scheduler subtracts monotonic elapsed time from before the reservation transaction.

@@ -34,6 +34,15 @@ A relevant operation or observation that retained evidence cannot account for
 in the inventory. A resource observation without an established instance
 identity leaves a coverage gap.
 
+**Bucket name availability evidence**
+A complete, dated OCI observation of bucket names in the configured tenancy,
+home region and namespace. A current observation can establish that no
+collision was observed for a proposed name.
+
+**Bucket name refresh**
+An explicit owner request to collect new **Bucket name availability evidence**.
+The latest accepted refresh governs current name qualification.
+
 ## Authorization and execution
 
 **Trial**
@@ -80,6 +89,11 @@ provider dispatch. An uncertain dispatch keeps its charge.
 **Cleanup reserve**
 The portion of an operation's request budget reserved for teardown and
 reconciliation. Other operation work cannot spend it.
+
+**Diagnostic refresh**
+A **Bucket name refresh** explicitly requested when monthly request headroom
+is Unknown and the verified Always Free-only tenancy has confirmed that no
+**Cleanup reserve** is active.
 
 ## Ownership and recovery
 

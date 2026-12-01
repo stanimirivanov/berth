@@ -6,6 +6,8 @@ import {
   bucketReviewFixtureReader,
   fixtureBucketScope,
 } from "../../scripts/bucket-review-fixtures.ts";
+import type { NameRefreshProvider } from "../../src/application/bucket-name-refresh/contract.ts";
+import { bucketNameRefresh } from "../../src/application/bucket-name-refresh/refresh.ts";
 import type {
   BucketClaim,
   BucketObservation,
@@ -205,6 +207,9 @@ export async function bucketProvisioningFixture(
     await installer.query(
       await readFile(`${migrations}/022_bucket_teardown.sql`, "utf8"),
     );
+    await installer.query(
+      await readFile(`${migrations}/024_bucket_name_refresh.sql`, "utf8"),
+    );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
@@ -251,6 +256,14 @@ export async function bucketProvisioningFixture(
         ON berth_bucket.verification TO berth_bucket_fixture_writer;
       GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO
         berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
+      GRANT SELECT ON berth_bucket.name_refresh, berth_bucket.name_refresh_start,
+        berth_bucket.name_refresh_request, berth_bucket.name_refresh_delivery, berth_bucket.name_refresh_diagnostic TO
+        berth_bucket_fixture_reader, berth_bucket_fixture_writer;
+      GRANT INSERT ON berth_bucket.name_refresh, berth_bucket.name_refresh_start,
+        berth_bucket.name_refresh_request, berth_bucket.name_refresh_delivery, berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
+      GRANT UPDATE (phase, observed_at, gap, compartments, covered, names) ON berth_bucket.name_refresh
+        TO berth_bucket_fixture_writer;
+      GRANT UPDATE (settled_at, charged_at, receipt) ON berth_bucket.name_refresh_request TO berth_bucket_fixture_writer;
       COMMIT;`);
   } catch (error) {
     await Promise.all([
@@ -313,6 +326,7 @@ export async function bucketProvisioningFixture(
       },
       storeScope,
       leaseMs,
+      true,
     );
     const workflow = bucketProvisioning(applicationScope, evidence, store);
     const reviewApi = bucketReviewFixtureApi(Date.now, {
@@ -422,6 +436,42 @@ export async function bucketProvisioningFixture(
   }
 
   return {
+    /** Recreate the local application's refresh workflow on fresh ledger connections. */
+    nameRefresh(
+      provider: NameRefreshProvider = {
+        async discover() {
+          throw Error("Unexpected synthetic discovery");
+        },
+        async list() {
+          throw Error("Unexpected synthetic listing");
+        },
+      },
+      refreshScope = scope,
+    ) {
+      const ledger = postgresBucketProvisioning(
+        {
+          write: connect(writer),
+          read: connect(reader),
+          settlement: connect(settlement),
+          removal: connect(removal),
+        },
+        refreshScope,
+        leaseMs,
+        true,
+      );
+      return bucketNameRefresh(
+        refreshScope,
+        async (now) => {
+          const source = await evidence.read("Fixture.Refresh", now);
+          return {
+            ...source,
+            target: { ...source.target, namespace: refreshScope.namespace },
+          };
+        },
+        ledger.nameRefresh,
+        provider,
+      );
+    },
     restart,
     retainApprovals,
     independentOwnerIntake,

@@ -1472,3 +1472,31 @@ test("retained trial readers and OCI transports may reuse only their reviewed HT
       owner,
     );
 });
+
+test("the name refresh workflow uses application ports and rejects provider, database and trial imports", () => {
+  const workflow = "src/application/bucket-name-refresh/refresh.ts";
+  const storage = "src/storage/postgres/bucket-name-refresh.ts";
+  const files = {
+    [workflow]: 'import type { NameRefreshProvider } from "./contract.ts";',
+    [storage]:
+      'import type { NameRefreshLedger } from "../../application/bucket-name-refresh/contract.ts";',
+    "src/application/bucket-name-refresh/contract.ts": "",
+    "src/providers/oci/client.ts": "",
+    "src/trial/executor.ts": "",
+  };
+  assert.deepEqual(analyze(files), []);
+  for (const specifier of [
+    "../../providers/oci/client.ts",
+    "../../storage/postgres/bucket-name-refresh.ts",
+    "../../trial/executor.ts",
+    "pg",
+  ]) {
+    assert.ok(
+      analyze({
+        ...files,
+        [workflow]: `${files[workflow]}\nimport ${JSON.stringify(specifier)};`,
+      }).some(({ file, rule }) => file === workflow && rule === "architecture"),
+      specifier,
+    );
+  }
+});

@@ -7,11 +7,9 @@ import {
   decodeStorageSnapshot,
   qualifiedOciAllowances,
 } from "../../../contracts/oci-storage.ts";
-import type {
-  RequestActivity,
-  ReviewEvidence,
-} from "../bucket-review/contract.ts";
+import type { RequestActivity } from "../bucket-review/contract.ts";
 import {
+  combineRequestActivity,
   reviewBucket,
   verificationRequestDeadline,
 } from "../bucket-review/review.ts";
@@ -25,36 +23,6 @@ import {
   type ScopedBucketReviewReader,
   sameBucketScope,
 } from "./contract.ts";
-
-/** Combine the saved external accounting view with all durable managed-operation activity. */
-function withLedger(
-  source: ReviewEvidence,
-  activity: RequestActivity,
-): ReviewEvidence {
-  const base = source.requests;
-  const observed = Date.parse(base?.observedAt ?? "");
-  return {
-    ...source,
-    ...(base ? { externalRequestObservedAt: base.observedAt } : {}),
-    requests:
-      base?.periodStart === activity.periodStart &&
-      base.dispatches.every(
-        ({ dispatchedAt, chargedAt }) =>
-          Date.parse(dispatchedAt) <= observed &&
-          (chargedAt === null || Date.parse(chargedAt) <= observed),
-      )
-        ? {
-            ...base,
-            observedAt: activity.observedAt,
-            dispatches: [...base.dispatches, ...activity.dispatches],
-            activeReserves: [
-              ...base.activeReserves,
-              ...activity.activeReserves,
-            ],
-          }
-        : null,
-  };
-}
 
 /** Add approval to the existing review projection only when the exact plan is eligible. */
 export function bucketProvisioning(
@@ -100,7 +68,7 @@ export function bucketProvisioning(
   ) {
     return reviewBucket(
       name,
-      { read: async () => withLedger(evidence, activity) },
+      { read: async () => combineRequestActivity(evidence, activity) },
       () => now,
       minimumRequests,
     );
@@ -179,7 +147,10 @@ export function bucketProvisioning(
       source.target.region !== scope.region
     )
       return null;
-    return verificationRequestDeadline(withLedger(source, activity), now);
+    return verificationRequestDeadline(
+      combineRequestActivity(source, activity),
+      now,
+    );
   };
 
   return {

@@ -2,8 +2,11 @@ import type { InventoryInstance } from "../../../contracts/inventory.ts";
 import type { StorageSnapshot } from "../../../contracts/oci-storage.ts";
 import type { StorageTarget } from "../oci-storage/contract.ts";
 
+/** Bucket name observations and external request activity are current for fifteen minutes. */
+export const bucketEvidenceAgeMs = 15 * 60_000;
+
 /** A same-target name observation from the configured namespace, with identity evidence for ownership. */
-export type NameObservation = { observedAt: string } & (
+export type NameObservation = { observedAt: string; refreshId?: string } & (
   | { kind: "available" | "collision" }
   | { kind: "owned"; instance: InventoryInstance }
 );
@@ -25,7 +28,11 @@ export interface RequestActivity {
   observedAt: string;
   dispatches: readonly BucketDispatch[];
   /** Capacities include both spent and unspent portions until the reserve is released. */
-  activeReserves: readonly { id: string; requests: number }[];
+  activeReserves: readonly {
+    id: string;
+    requests: number;
+    kind?: "cleanup" | "other";
+  }[];
 }
 
 /** One configured tenancy's retained observations. Use null for evidence that cannot qualify. */

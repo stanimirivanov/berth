@@ -19,13 +19,13 @@ import {
   usagePeriod,
 } from "../../../contracts/oci-storage.ts";
 import { eligibilityExpiry, isStorageTarget } from "../oci-storage/contract.ts";
-import type {
-  BucketReviewReader,
-  RequestActivity,
-  ReviewEvidence,
+import {
+  type BucketReviewReader,
+  bucketEvidenceAgeMs,
+  type RequestActivity,
+  type ReviewEvidence,
 } from "./contract.ts";
 
-const observationAge = 15 * 60_000;
 const entryId = /^[A-Za-z0-9_-]{1,128}$/;
 const ledgerBound = 100_000;
 
@@ -40,8 +40,8 @@ function timestamp(value: string): number {
 /** Give local name and accounting results a bounded review lifetime. */
 function deadline(observedAt: string, now: number): number {
   const observed = timestamp(observedAt);
-  return observed <= now && now < observed + observationAge
-    ? observed + observationAge
+  return observed <= now && now < observed + bucketEvidenceAgeMs
+    ? observed + bucketEvidenceAgeMs
     : 0;
 }
 
@@ -213,6 +213,66 @@ function requestHeadroom(
           (snapshot.ownerEvidence?.requests ||
             snapshot.monthly?.requests.reading?.accountingCutoff),
       );
+}
+
+/** Combine the saved external accounting view with all durable managed-operation activity. */
+export function combineRequestActivity(
+  source: ReviewEvidence,
+  activity: RequestActivity,
+): ReviewEvidence {
+  const base = source.requests;
+  const observed = Date.parse(base?.observedAt ?? "");
+  return {
+    ...source,
+    ...(base ? { externalRequestObservedAt: base.observedAt } : {}),
+    requests:
+      base?.periodStart === activity.periodStart &&
+      base.dispatches.every(
+        ({ dispatchedAt, chargedAt }) =>
+          Date.parse(dispatchedAt) <= observed &&
+          (chargedAt === null || Date.parse(chargedAt) <= observed),
+      )
+        ? {
+            ...base,
+            observedAt: activity.observedAt,
+            dispatches: [...base.dispatches, ...activity.dispatches],
+            activeReserves: [
+              ...base.activeReserves,
+              ...activity.activeReserves,
+            ],
+          }
+        : null,
+  };
+}
+
+/** Evaluate Always Free eligibility and request headroom from the same evidence. */
+export function requestAssessment(evidence: ReviewEvidence, now: number) {
+  const account = allowanceEvidence(evidence, now);
+  return {
+    accountVerified: account.accountVerified,
+    accountUntil: account.accountUntil,
+    requests: requestHeadroom(evidence, now, account),
+  };
+}
+
+/** Require complete, current request coverage and classified reserves independently of usage-meter availability. */
+export function cleanupReserveStatus(evidence: ReviewEvidence, now: number) {
+  const activity = evidence.requests;
+  if (!activity) return "unknown";
+  const coverage = adjustedRequests(
+    0,
+    usagePeriod(now).periodStart,
+    activity,
+    now,
+    Infinity,
+    evidence.externalRequestObservedAt,
+  );
+  if (coverage.status !== "current") return "unknown";
+  if (activity.activeReserves.some(({ kind }) => kind === "cleanup"))
+    return "active";
+  return activity.activeReserves.every(({ kind }) => kind === "other")
+    ? Date.parse(coverage.expiresAt)
+    : "unknown";
 }
 
 /** Allow a normal Verify request only beyond all existing holds. */
