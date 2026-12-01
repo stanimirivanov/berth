@@ -365,6 +365,7 @@ export async function managedHostingFixture() {
       "023_managed_bucket_access",
       "024_bucket_name_refresh",
       "025_managed_bucket_name_refresh_access",
+      "026_managed_name_refresh_eligibility",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }

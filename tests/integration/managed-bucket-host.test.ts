@@ -519,6 +519,7 @@ test("managed owner starts a durable name refresh and reads its saved status", a
   assert.deepEqual(await (await api.fetch(request(refresh))).json(), {
     attempt: null,
     lastCompleteAt: null,
+    diagnosticEligible: false,
   });
   const result = await api.fetch(request(refresh, managedFixtureAction, start));
   assert.equal(result.status, 200);

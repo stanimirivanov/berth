@@ -212,11 +212,15 @@ export function renderUsageTarget(html, fingerprint) {
   );
 }
 
-/** Finalize the published CSP and optional usage target for either browser build. */
+/** Finalize the published CSP and optional usage target for the selected browser build. */
 function finalizeBrowserBuild() {
   const ui = fileURLToPath(new URL("../ui/", import.meta.url));
   const target = process.argv[2] ?? "history";
-  if (!["history", "read-only", "d1-fixture-build"].includes(target)) {
+  if (
+    !["history", "managed-build", "read-only", "d1-fixture-build"].includes(
+      target,
+    )
+  ) {
     throw new Error("Unknown Angular browser build.");
   }
   const directory = resolve(ui, "dist", target, "browser");

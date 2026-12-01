@@ -186,6 +186,30 @@ export function postgresBucketNameRefresh(
     return result.rowCount !== 0;
   }
 
+  /** Apply the same current admission criteria to status and new requests. */
+  async function admissionEligibility(
+    sql: BucketDatabase,
+    qualifies: QualifyNameRefresh,
+    mode: NameRefreshMode,
+    now: number,
+  ) {
+    const eligibility = await checkEligibility(sql, qualifies, mode, now, 1);
+    if (eligibility.reason) return { reason: eligibility.reason } as const;
+    const { periodStart, periodEnd } = usagePeriod(now);
+    if (
+      mode === "diagnostic" &&
+      (await diagnosticSpent(sql, periodStart, null))
+    )
+      return { reason: "diagnostic-limit-reached" } as const;
+    const accepted = eligibility.checkedAt;
+    const cutoff = Math.min(
+      accepted + nameRefreshWindowMs,
+      Date.parse(periodEnd),
+    );
+    if (cutoff <= accepted) return { reason: "headroom-stale" } as const;
+    return { reason: null, accepted, cutoff, periodStart } as const;
+  }
+
   return {
     scope,
     /** Replay a start receipt before checking current headroom for a new attempt. */
@@ -208,42 +232,27 @@ export function postgresBucketNameRefresh(
         let id = latest?.phase === "pending" && !expired ? latest.id : null;
         let reason: NameRefreshRejection | null = null;
         if (!id) {
-          const eligibility = await checkEligibility(
+          const eligibility = await admissionEligibility(
             sql,
             qualifies,
             mode,
             now,
-            1,
           );
           reason = eligibility.reason;
-          const { periodStart, periodEnd } = usagePeriod(now);
-          if (
-            !reason &&
-            mode === "diagnostic" &&
-            (await diagnosticSpent(sql, periodStart, null))
-          )
-            reason = "diagnostic-limit-reached";
-          if (!reason) {
-            const accepted = eligibility.checkedAt;
-            const cutoff = Math.min(
-              accepted + nameRefreshWindowMs,
-              Date.parse(periodEnd),
+          if (!eligibility.reason) {
+            const { accepted, cutoff, periodStart } = eligibility;
+            const { rows } = await sql.query<{ id: string }>(
+              `INSERT INTO berth_bucket.name_refresh (tenancy, region, namespace, mode, accepted_at, expires_at, period_start)
+                VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+              [
+                ...scopeValues,
+                mode,
+                new Date(accepted),
+                new Date(cutoff),
+                periodStart,
+              ],
             );
-            if (cutoff <= accepted) reason = "headroom-stale";
-            else {
-              const { rows } = await sql.query<{ id: string }>(
-                `INSERT INTO berth_bucket.name_refresh (tenancy, region, namespace, mode, accepted_at, expires_at, period_start)
-                  VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-                [
-                  ...scopeValues,
-                  mode,
-                  new Date(accepted),
-                  new Date(cutoff),
-                  periodStart,
-                ],
-              );
-              id = rows[0]?.id ?? null;
-            }
+            id = rows[0]?.id ?? null;
           }
         }
         await sql.query(
@@ -257,10 +266,18 @@ export function postgresBucketNameRefresh(
       });
     },
     /** Report the saved attempt and last complete time without acquiring a write lock. */
-    status(id) {
+    status(qualifies, id) {
       return access.readOnly(async (sql): Promise<NameRefreshStatus> => {
         const now = await databaseTime(sql);
-        const row = await current(sql, id, false, now);
+        const latest = await current(sql, undefined, false, now);
+        const row =
+          id === undefined || id === latest?.id
+            ? latest
+            : await current(sql, id, false, now);
+        const diagnosticEligible =
+          (latest?.phase !== "pending" || latest.expiry_gap !== null) &&
+          (await admissionEligibility(sql, qualifies, "diagnostic", now))
+            .reason === null;
         const last = await sql.query<{ observed_at: Date }>(
           `SELECT observed_at FROM berth_bucket.name_refresh
             WHERE ${scoped} AND phase = 'complete' ORDER BY ordinal DESC LIMIT 1`,
@@ -285,6 +302,7 @@ export function postgresBucketNameRefresh(
               }
             : null,
           lastCompleteAt: last.rows[0]?.observed_at.toISOString() ?? null,
+          diagnosticEligible,
         };
       });
     },

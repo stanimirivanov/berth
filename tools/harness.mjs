@@ -348,6 +348,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/http/bounded-json.ts",
   ],
   "src/application/bucket-review/contract.ts": [
+    "contracts/bucket-review.ts",
     "contracts/inventory.ts",
     "contracts/oci-storage.ts",
     "src/application/oci-storage/contract.ts",

@@ -37,7 +37,7 @@ invocation and has no Pages route.
 
 ## Private bindings and roles
 
-Use versions 014 through 025 of the migrations relevant to this application, in
+Use versions 014 through 026 of the migrations relevant to this application, in
 order. The separate OCI allowance collector and owner evidence writer retain
 their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
@@ -50,12 +50,15 @@ must match the validated writer binding.
 
 For a managed upgrade, disable the trigger before applying migration
 `024_bucket_name_refresh.sql` and the managed access grants in
-`025_managed_bucket_name_refresh_access.sql`. Switch the managed Function and
+`025_managed_bucket_name_refresh_access.sql` and
+`026_managed_name_refresh_eligibility.sql`. Switch the managed Function and
 independent owner intake command to the matching candidate before re-enabling
 managed access. The old versions reject the expanded grant set. If rollback
 requires the older managed versions, revoke the refresh table grants introduced
-by migration 025 while preserving the refresh evidence and shared delivery
-receipts. The separately staged read-only release uses its own logins.
+by migrations 025 and 026 as applicable to the version being restored. Preserve
+the refresh evidence and shared delivery receipts. For a rollback to the #262
+candidate, revoke only the two column grants from migration 026. The separately
+staged read-only release uses its own logins.
 
 | Neon binding | Capability |
 | --- | --- |
@@ -77,7 +80,9 @@ Owner refreshes start when the managed Pages route receives
 owner intent. The response gives the durable attempt ID or the specific
 admission reason. `GET` on the same path returns the latest saved status, or the
 saved attempt matching `?id=...`. It exposes coverage counts, timestamps and
-a bounded gap code. Allowance and name evidence stay in the application
+a bounded gap code and whether a new diagnostic is currently eligible. The
+status read makes no provider request. Admission rechecks eligibility under the
+tenancy lock. Allowance and name evidence stay in the application
 ledgers. Current name qualification begins Unknown and uses the latest fresh,
 complete refresh. Saved plans retain their original per-name evidence.
 

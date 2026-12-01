@@ -2,6 +2,9 @@
   <mat-card appearance="outlined">
     <h2 id="bucket-review-title">Review a private OCI bucket</h2>
     <p>Plan review uses saved OCI evidence.</p>
+    @if (refreshEnabled) {
+      <berth-bucket-name-refresh-panel />
+    }
     <form (submit)="review($event)">
       <mat-form-field appearance="outline" subscriptSizing="dynamic">
         <mat-label>Bucket name</mat-label>
@@ -46,12 +49,17 @@
                 Review evidence expired. Review the plan again to check approval blockers.
               } @else if (result.blockers.length) {
                 Approval blockers found.
+              } @else if (result.approval && refreshPending() && !store.operation()) {
+                Approval is paused while the name refresh is pending.
               } @else {
                 No approval blockers in the reviewed evidence.
               }
             </p>
             <dl class="bucket-settings">
               <div><dt>Bucket name</dt><dd>{{ result.name }}</dd></div>
+              @if (result.nameObservedAt; as observedAt) {
+                <div><dt>Name evidence</dt><dd><strong>No collision observed</strong> <time [attr.datetime]="observedAt">{{ observedAt | date: "medium" }}</time></dd></div>
+              }
               <div><dt>Visibility</dt><dd>Private</dd></div>
               <div><dt>Storage tier</dt><dd>{{ result.tier }}</dd></div>
               @if (result.approval; as approval) {
@@ -129,8 +137,8 @@
                 @if (store.approvalError() === "unavailable") {
                   <p role="alert">Approval could not be confirmed. You can submit this plan again.</p>
                 }
-                <button mat-flat-button type="button" [disabled]="result.expired || store.approving()"
-                  (click)="store.approve()">Approve bucket plan</button>
+                <button mat-flat-button type="button" [disabled]="result.expired || store.approving() || refreshPending()"
+                  (click)="approve()">Approve bucket plan</button>
               }
             }
           </section>

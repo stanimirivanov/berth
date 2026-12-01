@@ -1,9 +1,10 @@
+import { bucketNameEvidenceAgeMs } from "../../../contracts/bucket-review.ts";
 import type { InventoryInstance } from "../../../contracts/inventory.ts";
 import type { StorageSnapshot } from "../../../contracts/oci-storage.ts";
 import type { StorageTarget } from "../oci-storage/contract.ts";
 
 /** Bucket name observations and external request activity are current for fifteen minutes. */
-export const bucketEvidenceAgeMs = 15 * 60_000;
+export const bucketEvidenceAgeMs = bucketNameEvidenceAgeMs;
 
 /** A same-target name observation from the configured namespace, with identity evidence for ownership. */
 export type NameObservation = { observedAt: string; refreshId?: string } & (

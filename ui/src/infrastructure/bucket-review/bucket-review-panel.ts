@@ -20,10 +20,14 @@ import {
   monthlyAllowance,
   storageAllowance,
 } from "../../../contracts/oci-storage";
+import { bucketNameRefreshPath } from "../../owner-access/bucket-name-refresh-path";
 import type { InventoryInstance } from "../inventory-model";
 import { warningMessage, warningThreshold } from "../oci-allowance-model";
+import { BucketNameRefreshPanel } from "./bucket-name-refresh-panel";
+import { BucketNameRefreshStore } from "./bucket-name-refresh-store";
 import { BucketReviewStore } from "./bucket-review-store";
 
+const refreshEnabled = bucketNameRefreshPath !== null;
 const evidenceStatus = { unknown: "Unknown", stale: "Stale" } as const;
 
 const blockerMessage: Record<BucketReviewBlocker, string> = {
@@ -44,6 +48,7 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
 @Component({
   selector: "berth-bucket-review-panel",
   imports: [
+    BucketNameRefreshPanel,
     DatePipe,
     DecimalPipe,
     MatButtonModule,
@@ -52,7 +57,7 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
     MatInputModule,
     RouterLink,
   ],
-  providers: [BucketReviewStore],
+  providers: [BucketReviewStore, BucketNameRefreshStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./bucket-review-panel.html",
   styleUrl: "./bucket-review-panel.css",
@@ -60,6 +65,10 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
 })
 export class BucketReviewPanel {
   protected readonly store = inject(BucketReviewStore);
+  protected readonly refreshPending = refreshEnabled
+    ? inject(BucketNameRefreshStore).pending
+    : () => false;
+  protected readonly refreshEnabled = refreshEnabled;
   protected readonly name = signal("");
   protected readonly invalidName = signal(false);
   protected readonly blockerMessage = blockerMessage;
@@ -109,6 +118,13 @@ export class BucketReviewPanel {
           result.kind === "inventory" ? result.instance : null,
         );
       }
+    }
+  }
+
+  /** Defer approval while the latest saved name refresh is still pending. */
+  protected approve() {
+    if (!this.refreshPending()) {
+      void this.store.approve();
     }
   }
 }

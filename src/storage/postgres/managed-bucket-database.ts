@@ -55,9 +55,10 @@ const grants: Record<ManagedBucketAccess, Grants> = {
     retry: readable,
     verification: readable,
     teardown: readable,
-    teardown_request: { select: "teardown step charged_at" },
+    teardown_request: { select: "teardown step charged_at id dispatched_at" },
     name_refresh: readable,
     name_refresh_request: readable,
+    name_refresh_diagnostic: { select: "tenancy period_start attempt" },
   },
   write: {
     plan: {

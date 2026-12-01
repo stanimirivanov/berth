@@ -16,6 +16,9 @@ export const bucketRequestLimits = { operation: 160, cleanup: 40 } as const;
 /** Maximum time from review for the local fixture approval to authorize execution. */
 export const bucketExecutionWindowMs = 15 * 60 * 1000;
 
+/** Complete provider name evidence is current for fifteen minutes. */
+export const bucketNameEvidenceAgeMs = 15 * 60_000;
+
 /** Differentiate an expired observation from the absence of usable evidence. */
 export type UnknownHeadroom = { status: "stale" | "unknown" };
 
@@ -62,6 +65,7 @@ export type BucketPlanReview =
       tier: "Standard";
       limits: typeof bucketRequestLimits;
       reviewedAt: string;
+      nameObservedAt?: string;
       validUntil: string | null;
       approval?: BucketApprovalOffer;
       accountVerified: boolean;
@@ -290,6 +294,7 @@ export function decodeBucketReview(
     tier,
     limits,
     reviewedAt,
+    nameObservedAt,
     validUntil,
     accountVerified,
     accountExpiresAt,
@@ -313,6 +318,7 @@ export function decodeBucketReview(
       "outbound",
       "blockers",
       ...(Object.hasOwn(data, "approval") ? ["approval"] : []),
+      ...(Object.hasOwn(data, "nameObservedAt") ? ["nameObservedAt"] : []),
     ) ||
     access !== "private" ||
     tier !== "Standard" ||
@@ -332,6 +338,14 @@ export function decodeBucketReview(
   )
     throw Error("Invalid bucket blockers");
   const reviewed = Date.parse(reviewedAt);
+  if (
+    nameObservedAt !== undefined &&
+    (!validTimestamp(nameObservedAt) ||
+      blockers.includes("name-unverified") ||
+      Date.parse(nameObservedAt) > reviewed ||
+      Date.parse(nameObservedAt) + bucketNameEvidenceAgeMs <= reviewed)
+  )
+    throw Error("Invalid bucket name observation");
   const accountDeadline =
     typeof accountExpiresAt === "string" ? Date.parse(accountExpiresAt) : null;
   if (
@@ -375,6 +389,9 @@ export function decodeBucketReview(
           Math.min(
             Date.parse(storage.expiresAt),
             Date.parse(requests.expiresAt),
+            nameObservedAt === undefined
+              ? Infinity
+              : Date.parse(nameObservedAt) + bucketNameEvidenceAgeMs,
           )))
   )
     throw Error("Invalid bucket review eligibility");
@@ -384,6 +401,7 @@ export function decodeBucketReview(
     throw Error("Invalid bucket approval window");
   return {
     ...(approval ? { approval } : {}),
+    ...(nameObservedAt !== undefined ? { nameObservedAt } : {}),
     kind,
     name,
     access,

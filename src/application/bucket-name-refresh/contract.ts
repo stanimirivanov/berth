@@ -113,7 +113,10 @@ export interface NameRefreshLedger {
     mode: NameRefreshMode,
     qualifies: QualifyNameRefresh,
   ): Promise<NameRefreshStart>;
-  status(id?: string): Promise<NameRefreshStatus>;
+  status(
+    qualifies: QualifyNameRefresh,
+    id?: string,
+  ): Promise<NameRefreshStatus>;
   reserve(
     delivery: string,
     qualifies: QualifyNameRefresh,

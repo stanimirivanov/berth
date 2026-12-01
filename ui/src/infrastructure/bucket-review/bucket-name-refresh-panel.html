@@ -1,0 +1,48 @@
+<section aria-labelledby="bucket-name-refresh-title">
+  <h3 id="bucket-name-refresh-title">Bucket name evidence</h3>
+  <div class="name-refresh-actions">
+    @if (store.retryIntent(); as intent) {
+      <button mat-stroked-button type="button" [disabled]="store.busy() !== null" (click)="store.retry()">{{ intent.mode === "diagnostic" ? "Retry diagnostic name refresh" : "Retry refresh request" }}</button>
+    } @else {
+      <button mat-stroked-button type="button" [disabled]="store.busy() !== null" (click)="store.start('standard')">Refresh name evidence</button>
+      @if (store.status()?.diagnosticEligible && !store.unavailable()) {
+        <button mat-stroked-button type="button" [disabled]="store.busy() !== null" (click)="store.start('diagnostic')">Run diagnostic name refresh</button>
+      }
+    }
+    @if (store.status()?.attempt?.phase === "pending" || store.unavailable()) {
+      <button mat-stroked-button type="button" [disabled]="store.busy() !== null" (click)="store.check()">Check refresh status</button>
+    }
+  </div>
+  <div role="status">
+    @if (store.busy() === "starting") {
+      <p>Requesting name refresh…</p>
+    } @else if (store.busy() === "checking") {
+      <p>Checking saved refresh status…</p>
+    }
+    @if (store.status(); as status) {
+      <p><strong>{{ phase() }}</strong></p>
+      @if (status.attempt; as attempt) {
+        @if (attempt.required === null) {
+          <p>{{ attempt.covered }} compartments covered. Total coverage is unknown.</p>
+        } @else {
+          <p>{{ attempt.covered }} of {{ attempt.required }} compartments covered.</p>
+        }
+        @if (attempt.gap; as gap) {
+          <p>{{ reasonMessage[gap] }}</p>
+        }
+      }
+      @if (status.lastCompleteAt; as observedAt) {
+        <p>Last complete observation <time [attr.datetime]="observedAt">{{ observedAt | date: "medium" }}</time></p>
+      }
+    }
+  </div>
+  @if (store.unavailable()) {
+    <p role="alert">Saved refresh status is unavailable.</p>
+  }
+  @if (store.retryIntent()) {
+    <p role="alert">Refresh start could not be confirmed. Retry to recover its receipt.</p>
+  }
+  @if (store.rejection(); as reason) {
+    <p role="alert">Refresh rejected. {{ reasonMessage[reason] }}</p>
+  }
+</section>

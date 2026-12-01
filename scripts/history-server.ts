@@ -5,8 +5,13 @@ import { historyApi } from "../src/application/history/api.ts";
 import { historyReader } from "../src/application/history/runtime.ts";
 import { bucketReviewFixtureApi } from "./bucket-review-fixtures.ts";
 
-const browserBuild =
-  process.env.BERTH_UI_D1_FIXTURE === "1"
+const managed = process.env.BERTH_UI_MANAGED === "1";
+const previewPort = managed ? 4202 : 4201;
+const previewHost = `127.0.0.1:${previewPort}`;
+const previewOrigin = `http://${previewHost}`;
+const browserBuild = managed
+  ? "managed/ui"
+  : process.env.BERTH_UI_D1_FIXTURE === "1"
     ? "d1-fixture/ui"
     : process.env.BERTH_UI_READ_ONLY === "1"
       ? "read-only"
@@ -15,7 +20,7 @@ const fixtures =
   browserBuild === "history" &&
   process.env.BERTH_BUCKET_REVIEW_FIXTURES === "1";
 const api =
-  browserBuild === "d1-fixture/ui"
+  managed || browserBuild === "d1-fixture/ui"
     ? null
     : fixtures
       ? bucketReviewFixtureApi()
@@ -63,12 +68,12 @@ createServer(async (incoming, outgoing) => {
     "Content-Security-Policy",
     "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
   );
-  if (incoming.headers.host !== "127.0.0.1:4201" || incoming.method !== "GET") {
+  if (incoming.headers.host !== previewHost || incoming.method !== "GET") {
     outgoing.writeHead(400).end();
     return;
   }
   try {
-    const url = new URL(incoming.url ?? "/", "http://127.0.0.1:4201");
+    const url = new URL(incoming.url ?? "/", previewOrigin);
     if (url.pathname.startsWith("/api/")) {
       if (api === null) {
         outgoing.writeHead(404).end();
@@ -110,6 +115,6 @@ createServer(async (incoming, outgoing) => {
   } catch {
     outgoing.writeHead(503).end("History preview unavailable");
   }
-}).listen(4201, "127.0.0.1", () => {
-  console.log("History preview: http://127.0.0.1:4201");
+}).listen(previewPort, "127.0.0.1", () => {
+  console.log(`History preview: ${previewOrigin}`);
 });

@@ -1,6 +1,8 @@
 import { computed, InjectionToken, signal } from "@angular/core";
+import type { NameRefreshRequest } from "../../contracts/bucket-name-refresh";
 import { isInventoryCursor } from "../../contracts/inventory";
 import { isOperationId } from "../operation-id";
+import { bucketNameRefreshPath } from "./bucket-name-refresh-path";
 import {
   bucketApprovalPath,
   bucketCancellationPath,
@@ -173,6 +175,32 @@ export function createOwnerSession(
       : Promise.resolve({ kind: "unavailable" });
   }
 
+  /** Read the latest refresh through the fixed managed route and verified owner session. */
+  function readNameRefresh<T>(
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return bucketNameRefreshPath === null || status() !== "verified"
+      ? Promise.resolve({ kind: "unavailable" })
+      : protectedRequest(bucketNameRefreshPath, undefined, decode, isCurrent);
+  }
+
+  /** Send a deliberate start through the fixed managed route and verified owner session. */
+  function startNameRefresh<T>(
+    intent: NameRefreshRequest,
+    decode: (body: unknown) => T,
+    isCurrent: () => boolean,
+  ): Promise<OwnerRead<T>> {
+    return bucketNameRefreshPath === null || status() !== "verified"
+      ? Promise.resolve({ kind: "unavailable" })
+      : protectedRequest(
+          bucketNameRefreshPath,
+          JSON.stringify(intent),
+          decode,
+          isCurrent,
+        );
+  }
+
   /** Submit one scoped evidence observation with the credential already used for this visit. */
   function submitAllowanceEvidence<T>(
     body: unknown,
@@ -332,6 +360,8 @@ export function createOwnerSession(
     disconnect,
     onClear,
     read,
+    readNameRefresh,
+    startNameRefresh,
     submitAllowanceEvidence,
     runD1Fixture,
     approveBucket,

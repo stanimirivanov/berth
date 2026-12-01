@@ -1,0 +1,9 @@
+berth-bucket-name-refresh-panel section {
+  margin-block: 1rem;
+}
+
+berth-bucket-name-refresh-panel .name-refresh-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

@@ -98,7 +98,10 @@ export function bucketNameRefresh(
         return Promise.resolve({ kind: "rejected", reason: "invalid-request" });
       return ledger.start(requestId, mode, qualifies);
     },
-    status: ledger.status,
+    /** Read saved status and diagnostic eligibility without making a provider request. */
+    status(id?: string) {
+      return ledger.status(qualifies, id);
+    },
     /** No provider call begins until the delivery and its dispatch are durable. */
     async deliver(delivery: string): Promise<NameRefreshDelivery> {
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(delivery)) return "idle";

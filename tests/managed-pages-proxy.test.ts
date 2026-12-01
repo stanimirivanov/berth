@@ -328,6 +328,7 @@ test("managed Pages authorizes and projects deliberate refresh start and saved s
     return Response.json({
       attempt: null,
       lastCompleteAt: null,
+      diagnosticEligible: false,
       names: ["Private"],
     });
   };
@@ -359,6 +360,7 @@ test("managed Pages authorizes and projects deliberate refresh start and saved s
   assert.deepEqual(await status.json(), {
     attempt: null,
     lastCompleteAt: null,
+    diagnosticEligible: false,
   });
   assert.equal(sends, 2);
 });

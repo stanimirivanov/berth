@@ -6,9 +6,10 @@ import {
   withMethods,
   withState,
 } from "@ngrx/signals";
-import type {
-  BucketPlanReview,
-  Headroom,
+import {
+  type BucketPlanReview,
+  bucketNameEvidenceAgeMs,
+  type Headroom,
 } from "../../../contracts/bucket-review";
 import { OWNER_SESSION } from "../../owner-access/owner-session";
 import {
@@ -48,6 +49,13 @@ function visibleHeadroom<Meter extends Headroom>(
     : meter;
 }
 
+/** Compute when a dated name observation stops qualifying for display. */
+function nameEvidenceDeadline(observedAt: string | undefined) {
+  return observedAt === undefined
+    ? undefined
+    : Date.parse(observedAt) + bucketNameEvidenceAgeMs;
+}
+
 /** Keep the latest review and advance displayed evidence at its own deadlines. */
 export const BucketReviewStore = signalStore(
   withState(initial),
@@ -58,8 +66,13 @@ export const BucketReviewStore = signalStore(
         return review;
       }
       const through = observedThrough();
+      const nameDeadline = nameEvidenceDeadline(review.nameObservedAt);
       return {
         ...review,
+        nameObservedAt:
+          nameDeadline !== undefined && nameDeadline > through
+            ? review.nameObservedAt
+            : undefined,
         expired:
           review.validUntil !== null &&
           Date.parse(review.validUntil) <= through,
@@ -97,15 +110,18 @@ export const BucketReviewStore = signalStore(
       current: () => boolean,
     ) {
       const reviewedAt = Date.parse(plan.reviewedAt);
-      const deadlines = [plan.validUntil, plan.accountExpiresAt];
+      const timestamps = [plan.validUntil, plan.accountExpiresAt].flatMap(
+        (deadline) => (deadline === null ? [] : [Date.parse(deadline)]),
+      );
+      const nameDeadline = nameEvidenceDeadline(plan.nameObservedAt);
+      if (nameDeadline !== undefined) {
+        timestamps.push(nameDeadline);
+      }
       for (const meter of [plan.storage, plan.requests, plan.outbound]) {
         if (meter.status === "current") {
-          deadlines.push(meter.expiresAt);
+          timestamps.push(Date.parse(meter.expiresAt));
         }
       }
-      const timestamps = deadlines.flatMap((deadline) =>
-        deadline === null ? [] : [Date.parse(deadline)],
-      );
       const tick = () => {
         if (!current()) {
           return;

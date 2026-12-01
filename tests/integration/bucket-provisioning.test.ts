@@ -3328,6 +3328,7 @@ test("bucket name refresh joins overlapping starts and durably replays a lost re
   assert.deepEqual(await refresh.status(), {
     attempt: null,
     lastCompleteAt: null,
+    diagnosticEligible: false,
   });
   const [first, second] = await Promise.all([
     refresh.start("owner-first", "standard"),
