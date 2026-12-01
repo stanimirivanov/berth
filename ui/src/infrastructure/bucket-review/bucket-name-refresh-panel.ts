@@ -41,7 +41,6 @@ const reasonMessage: Record<NameRefreshGap, string> = {
 @Component({
   selector: "berth-bucket-name-refresh-panel",
   imports: [DatePipe, MatButtonModule],
-  providers: [BucketNameRefreshStore],
   templateUrl: "./bucket-name-refresh-panel.html",
   styleUrl: "./bucket-name-refresh-panel.css",
   changeDetection: ChangeDetectionStrategy.OnPush,

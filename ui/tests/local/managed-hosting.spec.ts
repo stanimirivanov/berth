@@ -12,6 +12,8 @@ import {
   bucketNameRefreshPath,
   decodeNameRefreshRequest,
   decodeNameRefreshStart,
+  type NameRefreshRequest,
+  type NameRefreshStart,
 } from "../../contracts/bucket-name-refresh.js";
 import { usagePeriod } from "../../contracts/oci-storage.js";
 import { onRequest as pagesHandler } from "../../functions/api/[[managed]].ts";
@@ -213,6 +215,32 @@ test("the owner reopens the browser to review a name after signed OCI refresh de
         .filter({ hasText: "No collision observed" })
         .locator("time"),
     ).toHaveAttribute("datetime", observed ?? "");
+    const approve = plan.getByRole("button", { name: "Approve bucket plan" });
+    await expect(approve).toBeEnabled();
+    await saved
+      .getByRole("button", { name: "Refresh name evidence", exact: true })
+      .click();
+    await expect(saved.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(approve).toBeDisabled();
+    await expect(plan).toContainText(
+      "Approval is paused while the name refresh is pending.",
+    );
+    await expect(collision).toBeVisible();
+    await expect(
+      plan.getByRole("button", { name: "Review plan" }),
+    ).toBeEnabled();
+    for (const phase of [
+      "name-refresh-pending",
+      "name-refresh-pending",
+      "name-refresh-complete",
+    ]) {
+      await deliverSchedule(`${running.origin}/scheduled`, phase);
+    }
+    await saved.getByRole("button", { name: "Check refresh status" }).click();
+    await expect(saved.getByText("Complete", { exact: true })).toBeVisible();
+    await expect(approve).toBeEnabled();
+    await expect(collision).toBeVisible();
+    expect(fixture.wire.failures).toEqual([]);
     await expectNoAxeViolations(returned);
     await returned
       .getByRole("button", { name: "Disconnect", exact: true })
@@ -387,6 +415,107 @@ test("diagnostic refresh retries the original intent and reports incomplete cove
   }
 });
 
+test("retrying a lost refresh receipt keeps the latest queued attempt visible", async ({
+  browser,
+  baseURL,
+}) => {
+  if (!baseURL) {
+    throw Error("The managed browser preview is required");
+  }
+  const fixture = await managedHostingFixture();
+  let host: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
+  try {
+    const running = await hostBucketFixture(baseURL, () =>
+      composeHostedFixture(fixture),
+    );
+    host = running;
+    const schedule = `${running.origin}/scheduled`;
+    const context = await browser.newContext({ baseURL: running.origin });
+    const first = await context.newPage();
+    const second = await context.newPage();
+    for (const page of [first, second]) {
+      await page.goto("/");
+      await page.getByLabel("Owner access token").fill(browserToken);
+      await page.getByRole("button", { name: "Connect" }).click();
+      await expect(
+        page.getByRole("region", { name: "Bucket name evidence" }),
+      ).toContainText("No refresh recorded");
+    }
+
+    const receipts: { intent: NameRefreshRequest; result: NameRefreshStart }[] =
+      [];
+    await first.route(
+      (url) => url.pathname === bucketNameRefreshPath,
+      async (route) => {
+        if (route.request().method() !== "POST") {
+          await route.continue();
+          return;
+        }
+        const reply = await route.fetch();
+        expect(reply.status()).toBe(200);
+        receipts.push({
+          intent: decodeNameRefreshRequest(route.request().postDataJSON()),
+          result: decodeNameRefreshStart(await reply.json()),
+        });
+        if (receipts.length === 1) {
+          await route.abort("connectionreset");
+        } else {
+          await route.fulfill({ response: reply });
+        }
+      },
+    );
+
+    const refresh = first.getByRole("region", { name: "Bucket name evidence" });
+    await refresh
+      .getByRole("button", { name: "Refresh name evidence", exact: true })
+      .click();
+    await expect(refresh).toContainText(
+      "Refresh start could not be confirmed.",
+    );
+    await expect(refresh.getByText("Queued", { exact: true })).toBeVisible();
+    expect(receipts[0]?.result.kind).toBe("accepted");
+
+    await deliverSchedule(schedule, "name-refresh-pending");
+    await deliverSchedule(schedule, "name-refresh-pending");
+    await deliverSchedule(schedule, "name-refresh-complete");
+    const started = second.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === bucketNameRefreshPath &&
+        response.request().method() === "POST",
+    );
+    const otherRefresh = second.getByRole("region", {
+      name: "Bucket name evidence",
+    });
+    await otherRefresh
+      .getByRole("button", { name: "Refresh name evidence", exact: true })
+      .click();
+    const latest = decodeNameRefreshStart(await (await started).json());
+    expect(latest.kind).toBe("accepted");
+    expect(latest).not.toEqual(receipts[0]?.result);
+    await expect(
+      otherRefresh.getByText("Queued", { exact: true }),
+    ).toBeVisible();
+
+    await refresh
+      .getByRole("button", { name: "Retry refresh request" })
+      .click();
+    await expect(refresh).not.toContainText(
+      "Refresh start could not be confirmed.",
+    );
+    expect(receipts).toHaveLength(2);
+    expect(receipts[1]).toEqual(receipts[0]);
+    const check = refresh.getByRole("button", { name: "Check refresh status" });
+    await expect(check).toBeEnabled();
+    await expect(refresh.getByText("Queued", { exact: true })).toBeVisible();
+    await deliverSchedule(schedule, "name-refresh-pending");
+    await check.click();
+    await expect(refresh.getByText("Running", { exact: true })).toBeVisible();
+    expect(fixture.wire.failures).toEqual([]);
+  } finally {
+    await closeLocalHosting(browser, host, fixture);
+  }
+});
+
 test("managed Pages and Neon complete separately approved OCI work with the owner browser closed", async ({
   browser,
   baseURL,
@@ -402,8 +531,11 @@ test("managed Pages and Neon complete separately approved OCI work with the owne
     );
     host = running;
     const schedule = `${running.origin}/scheduled`;
-    const deliver = (phase: string, id?: string) =>
-      deliverSchedule(schedule, phase, id);
+    /** Check signed request validation after every delivery in this fixture. */
+    const deliver = async (phase: string, id?: string) => {
+      await deliverSchedule(schedule, phase, id);
+      expect(fixture.wire.failures).toEqual([]);
+    };
     const deniedTrigger = await fetch(schedule, {
       method: "POST",
       headers: { authorization: `Bearer ${browserToken}` },

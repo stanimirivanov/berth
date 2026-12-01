@@ -175,24 +175,14 @@ export function createOwnerSession(
       : Promise.resolve({ kind: "unavailable" });
   }
 
-  /** Read the latest refresh or the exact attempt returned for an owner intent. */
+  /** Read the latest refresh through the fixed managed route and verified owner session. */
   function readNameRefresh<T>(
-    id: string | undefined,
     decode: (body: unknown) => T,
     isCurrent: () => boolean,
   ): Promise<OwnerRead<T>> {
-    if (
-      bucketNameRefreshPath === null ||
-      status() !== "verified" ||
-      (id !== undefined && !isOperationId(id))
-    ) {
-      return Promise.resolve({ kind: "unavailable" });
-    }
-    const path =
-      id === undefined
-        ? bucketNameRefreshPath
-        : `${bucketNameRefreshPath}?id=${id}`;
-    return protectedRequest(path, undefined, decode, isCurrent);
+    return bucketNameRefreshPath === null || status() !== "verified"
+      ? Promise.resolve({ kind: "unavailable" })
+      : protectedRequest(bucketNameRefreshPath, undefined, decode, isCurrent);
   }
 
   /** Send a deliberate start through the fixed managed route and verified owner session. */

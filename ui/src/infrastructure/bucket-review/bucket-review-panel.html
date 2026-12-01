@@ -49,6 +49,8 @@
                 Review evidence expired. Review the plan again to check approval blockers.
               } @else if (result.blockers.length) {
                 Approval blockers found.
+              } @else if (result.approval && refreshPending() && !store.operation()) {
+                Approval is paused while the name refresh is pending.
               } @else {
                 No approval blockers in the reviewed evidence.
               }
@@ -135,8 +137,8 @@
                 @if (store.approvalError() === "unavailable") {
                   <p role="alert">Approval could not be confirmed. You can submit this plan again.</p>
                 }
-                <button mat-flat-button type="button" [disabled]="result.expired || store.approving()"
-                  (click)="store.approve()">Approve bucket plan</button>
+                <button mat-flat-button type="button" [disabled]="result.expired || store.approving() || refreshPending()"
+                  (click)="approve()">Approve bucket plan</button>
               }
             }
           </section>

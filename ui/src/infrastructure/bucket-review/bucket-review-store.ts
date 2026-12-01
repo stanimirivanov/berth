@@ -49,6 +49,13 @@ function visibleHeadroom<Meter extends Headroom>(
     : meter;
 }
 
+/** Compute when a dated name observation stops qualifying for display. */
+function nameEvidenceDeadline(observedAt: string | undefined) {
+  return observedAt === undefined
+    ? undefined
+    : Date.parse(observedAt) + bucketNameEvidenceAgeMs;
+}
+
 /** Keep the latest review and advance displayed evidence at its own deadlines. */
 export const BucketReviewStore = signalStore(
   withState(initial),
@@ -59,11 +66,11 @@ export const BucketReviewStore = signalStore(
         return review;
       }
       const through = observedThrough();
+      const nameDeadline = nameEvidenceDeadline(review.nameObservedAt);
       return {
         ...review,
         nameObservedAt:
-          review.nameObservedAt &&
-          Date.parse(review.nameObservedAt) + bucketNameEvidenceAgeMs > through
+          nameDeadline !== undefined && nameDeadline > through
             ? review.nameObservedAt
             : undefined,
         expired:
@@ -103,22 +110,18 @@ export const BucketReviewStore = signalStore(
       current: () => boolean,
     ) {
       const reviewedAt = Date.parse(plan.reviewedAt);
-      const deadlines = [plan.validUntil, plan.accountExpiresAt];
-      if (plan.nameObservedAt) {
-        deadlines.push(
-          new Date(
-            Date.parse(plan.nameObservedAt) + bucketNameEvidenceAgeMs,
-          ).toISOString(),
-        );
+      const timestamps = [plan.validUntil, plan.accountExpiresAt].flatMap(
+        (deadline) => (deadline === null ? [] : [Date.parse(deadline)]),
+      );
+      const nameDeadline = nameEvidenceDeadline(plan.nameObservedAt);
+      if (nameDeadline !== undefined) {
+        timestamps.push(nameDeadline);
       }
       for (const meter of [plan.storage, plan.requests, plan.outbound]) {
         if (meter.status === "current") {
-          deadlines.push(meter.expiresAt);
+          timestamps.push(Date.parse(meter.expiresAt));
         }
       }
-      const timestamps = deadlines.flatMap((deadline) =>
-        deadline === null ? [] : [Date.parse(deadline)],
-      );
       const tick = () => {
         if (!current()) {
           return;
