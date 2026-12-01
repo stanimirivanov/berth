@@ -84,6 +84,9 @@ interface RetryConnections {
   readOnly<T>(work: (db: BucketDatabase) => Promise<T>): Promise<T>;
   expire(db: BucketDatabase): Promise<void>;
   nameRefreshPending(db: BucketDatabase): Promise<boolean>;
+  dispatchTransaction<T>(
+    work: (db: BucketDatabase) => Promise<T>,
+  ): Promise<T | null>;
   qualify(
     db: BucketDatabase,
     operation: string,
@@ -325,7 +328,7 @@ export function postgresBucketRetry(
     },
     /** Reserve one read for a signed session, with at most two attempts per scope and dispatch. */
     begin(operation, session) {
-      return access.transaction(async (sql) => {
+      return access.dispatchTransaction(async (sql) => {
         await access.expire(sql);
         await expireRetry(sql);
         const row = await current(sql, operation);
@@ -661,7 +664,7 @@ export function postgresBucketRetry(
       claim: BucketClaim,
       qualifies: QualifyCreation,
     ): Promise<BucketReservation | null> {
-      return access.transaction(async (sql) => {
+      return access.dispatchTransaction(async (sql) => {
         const row = await current(sql, claim.operation);
         if (
           !row ||

@@ -129,7 +129,7 @@ function compose(
     },
     scope,
     undefined,
-    { nameRefresh: true },
+    { nameRefresh: true, requestActivity: true },
   );
   const allowances = managedBucketConnection(
     "allowance",

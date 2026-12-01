@@ -188,7 +188,12 @@ export function bucketProvisioning(
           expiresAt: review.validUntil,
           executionExpiresAt,
           evidence,
-          reviewedActivity: view.activity,
+          reviewedActivity: {
+            periodStart: view.activity.periodStart,
+            observedAt: view.activity.observedAt,
+            dispatches: view.activity.dispatches,
+            activeReserves: view.activity.activeReserves,
+          },
         });
         return {
           ...review,

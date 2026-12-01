@@ -8,7 +8,6 @@ import {
 } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Client } from "pg";
-import { usagePeriod } from "../../contracts/oci-storage.ts";
 import {
   bucketReviewFixtureReader,
   fixtureBucketScope,
@@ -41,6 +40,17 @@ export const managedFixtureTrigger = "managed-schedule-fixture";
 export const managedFixtureScope = fixtureBucketScope;
 const scope = managedFixtureScope;
 const password = "berth-test-only";
+const importerRole = "berth_request_importer";
+const cutoverChecks = {
+  hostedTriggersStopped: true,
+  queuedDeliveriesDrained: true,
+  executorRoutesStopped: true,
+  retryChecksStopped: true,
+  continuationsStopped: true,
+  ownerRunsStopped: true,
+  inventoryComplete: true,
+  reservesVerified: true,
+};
 const regionHost = `objectstorage.${scope.region}.oraclecloud.com`;
 const hostedUser = "ocid1.user.oc1..managedfixture";
 
@@ -294,7 +304,7 @@ function managedWire(hostedKey: KeyObject, ownerKey: KeyObject) {
 }
 
 /** Install the same access matrix and allowance migrations on disposable local PostgreSQL. */
-export async function managedHostingFixture() {
+export async function managedHostingFixture(includeLegacy = false) {
   const port = Number(process.env.BERTH_TEST_POSTGRES_PORT);
   assert.ok(
     Number.isInteger(port) && port > 0 && port < 65536,
@@ -320,14 +330,26 @@ export async function managedHostingFixture() {
     ? new URL("../../../migrations/", import.meta.url)
     : migrations;
   let createdOwner = false;
+  let createdLegacyRuntime = false;
 
   /** Remove only the dedicated fixture schemas and roles created on the disposable database. */
   async function clean() {
     await admin.query("RESET ROLE");
-    await admin.query("DROP SCHEMA berth_bucket, berth_oci_allowances CASCADE");
     await admin.query(
-      `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles].join(", ")}`,
+      "DROP SCHEMA berth_request_activity, berth_bucket, berth_oci_allowances CASCADE",
     );
+    await admin.query(
+      `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles, importerRole].join(", ")}`,
+    );
+    if (includeLegacy) {
+      await admin.query(
+        "DROP SCHEMA berth_retry, berth_inventory, berth_usage, berth_executor, berth_ledger CASCADE",
+      );
+      await admin.query(
+        "DROP ROLE berth_retry_action, berth_inventory_reader, berth_inventory_recorder",
+      );
+      if (createdLegacyRuntime) await admin.query("DROP ROLE berth_runtime");
+    }
     if (createdOwner) {
       await admin.query("REVOKE CREATE ON DATABASE neondb FROM neondb_owner");
       await admin.query("DROP ROLE neondb_owner");
@@ -342,11 +364,41 @@ export async function managedHostingFixture() {
     createdOwner = existing.rowCount === 0;
     if (createdOwner)
       await admin.query(
-        "CREATE ROLE neondb_owner NOLOGIN; GRANT CREATE ON DATABASE neondb TO neondb_owner",
+        "CREATE ROLE neondb_owner NOLOGIN CREATEROLE; GRANT CREATE ON DATABASE neondb TO neondb_owner",
       );
     for (const role of collectorRoles)
       await admin.query(`CREATE ROLE ${role} LOGIN NOINHERIT`);
+    if (includeLegacy) {
+      createdLegacyRuntime =
+        (
+          await admin.query(
+            "SELECT FROM pg_roles WHERE rolname = 'berth_runtime'",
+          )
+        ).rowCount === 0;
+      if (createdLegacyRuntime)
+        await admin.query("CREATE ROLE berth_runtime NOLOGIN");
+    }
     await admin.query("SET ROLE neondb_owner");
+    if (includeLegacy) {
+      for (const name of [
+        "001_trial",
+        "002_executor",
+        "003_usage",
+        "004_admission",
+        "005_functions_exception",
+        "006_free_functions_policy",
+        "007_bounded_allowance_exception",
+        "008_operation_history",
+        "009_managed_inventory",
+        "010_inventory_evidence",
+        "011_retry_reconciliation",
+        "012_retry_continuation",
+      ]) {
+        await admin.query(
+          await readFile(new URL(`${name}.sql`, origin), "utf8"),
+        );
+      }
+    }
     for (const name of [
       "014_oci_storage",
       "015_oci_storage_provenance",
@@ -366,10 +418,11 @@ export async function managedHostingFixture() {
       "024_bucket_name_refresh",
       "025_managed_bucket_name_refresh_access",
       "026_managed_name_refresh_eligibility",
+      "027_managed_request_activity",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }
-    for (const role of Object.values(managedBucketRoles))
+    for (const role of [...Object.values(managedBucketRoles), importerRole])
       await admin.query(`ALTER ROLE ${role} LOGIN PASSWORD '${password}'`);
   } catch (error) {
     await admin.end();
@@ -379,14 +432,32 @@ export async function managedHostingFixture() {
   const credentials = fixtureCredentials();
   const owner = fixtureCredentials();
   const wire = managedWire(credentials.publicKey, owner.publicKey);
-  /** Constrain intercepted database connections to the explicit disposable fixture. */
-  const database = (config: HostedPostgresConfig) =>
-    new Client({
+  const pendingWork = new Set<Promise<void>>();
+  let drained = false;
+
+  /** A Pages abort may release its caller before the underlying managed work settles. */
+  function trackWork<T>(work: Promise<T>): Promise<T> {
+    const finished = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    pendingWork.add(finished);
+    void finished.then(() => pendingWork.delete(finished));
+    return work;
+  }
+
+  /** Constrain intercepted drivers to the loopback fixture and track their actual lifetime. */
+  const database = (config: HostedPostgresConfig) => {
+    if (drained) throw Error("Managed fixture is closed");
+    const client = new Client({
       ...config,
       ...local,
       ssl: false,
       enableChannelBinding: false,
     });
+    void trackWork(new Promise<void>((resolve) => client.once("end", resolve)));
+    return client;
+  };
   const openedAt = Date.now() - 100;
   const observedAt = new Date(openedAt).toISOString();
   const saved = await bucketReviewFixtureReader.read(
@@ -417,13 +488,6 @@ export async function managedHostingFixture() {
     BERTH_OCI_USER: hostedUser,
     BERTH_OCI_KEY: credentials.pem,
     BERTH_OCI_FINGERPRINT: credentials.fingerprint,
-    BERTH_MANAGED_REQUEST_ACTIVITY: JSON.stringify({
-      source: "retained-tenant-ledgers",
-      coverage: "complete",
-      tenancy: scope.tenancy,
-      ...saved.requests,
-      periodStart: usagePeriod(openedAt).periodStart,
-    }),
     BERTH_MANAGED_READ_TOKEN: managedFixtureRead,
     BERTH_MANAGED_ACTION_TOKEN: managedFixtureAction,
     BERTH_MANAGED_RETRY_OWNER_CREDENTIAL: fixtureRetryOwner,
@@ -433,6 +497,63 @@ export async function managedHostingFixture() {
     BERTH_MANAGED_SETTLEMENT_DATABASE_URL: url(managedBucketRoles.settlement),
     BERTH_MANAGED_ALLOWANCE_DATABASE_URL: url(managedBucketRoles.allowance),
   };
+
+  /** Register an owner-attested synthetic source alias in the disposable database. */
+  async function registerActivity(source: string, kind = "retained") {
+    await admin.query("SELECT berth_request_activity.register($1, $2, $3)", [
+      scope.tenancy,
+      source,
+      kind,
+    ]);
+  }
+
+  /** Publish normalized fixture evidence with the actual restricted importer login. */
+  async function publishActivity(
+    source: string,
+    revision: number,
+    options: {
+      observedAt?: string;
+      dispatches?: unknown[];
+      reserves?: unknown[];
+    } = {},
+  ) {
+    const importer = new Client({ ...local, user: importerRole });
+    await importer.connect();
+    try {
+      const { rows } = await importer.query<{ result: string }>(
+        "SELECT berth_request_activity.publish($1, $2, $3, $4, $5, $6) AS result",
+        [
+          scope.tenancy,
+          source,
+          revision,
+          options.observedAt ?? new Date().toISOString(),
+          JSON.stringify(options.dispatches ?? []),
+          JSON.stringify(options.reserves ?? []),
+        ],
+      );
+      return rows[0]?.result;
+    } finally {
+      await importer.end();
+    }
+  }
+
+  /** Supply dates and all writer checks through the owner-only cutover entry point. */
+  async function attestActivity(checks = cutoverChecks, checkedAt?: string) {
+    await admin.query(
+      "SELECT berth_request_activity.attest($1, COALESCE($3::timestamptz, clock_timestamp()), $2)",
+      [scope.tenancy, checks, checkedAt],
+    );
+  }
+
+  try {
+    await registerActivity("fixture-journal");
+    await publishActivity("fixture-journal", 1);
+    await attestActivity();
+  } catch (error) {
+    await clean();
+    await admin.end();
+    throw error;
+  }
 
   /** Settle fixture-only terminal proof against the real retained Retry ledger. */
   async function retainTerminalCreateProof(operation: string) {
@@ -453,7 +574,7 @@ export async function managedHostingFixture() {
       },
       scope,
       undefined,
-      { nameRefresh: true },
+      { nameRefresh: true, requestActivity: true },
     );
     const evidence = managedBucketEvidence(
       scope,
@@ -480,13 +601,17 @@ export async function managedHostingFixture() {
   return {
     wire,
     retainTerminalCreateProof,
+    registerActivity,
+    publishActivity,
+    attestActivity,
     restart(
       overrides: Partial<Record<keyof typeof env, string | undefined>> = {},
     ) {
-      return managedBucketHost(
+      const host = managedBucketHost(
         { ...env, ...overrides },
         { database, oci: wire.fetcher },
       );
+      return { fetch: (request: Request) => trackWork(host.fetch(request)) };
     },
     independentOwnerProvider() {
       const signer = storageEvidenceSigner(
@@ -517,6 +642,8 @@ export async function managedHostingFixture() {
     admin,
     async close() {
       try {
+        while (pendingWork.size > 0) await Promise.all(pendingWork);
+        drained = true;
         await clean();
       } finally {
         await admin.end();

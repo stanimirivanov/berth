@@ -122,7 +122,13 @@ function adjustedRequests(
     return { status: "unknown" };
   let unreported = 0;
   let uncertain = 0;
-  for (const { id, reserve, chargedAt, dispatchedAt } of activity.dispatches) {
+  for (const {
+    id,
+    reserve,
+    chargedAt,
+    dispatchedAt,
+    notDispatched,
+  } of activity.dispatches) {
     const dispatched = timestamp(dispatchedAt);
     const charged = chargedAt === null ? null : timestamp(chargedAt);
     if (
@@ -134,7 +140,8 @@ function adjustedRequests(
         (!Number.isFinite(charged) ||
           charged < dispatched ||
           charged > observed)) ||
-      (reserve !== undefined && !entryId.test(reserve))
+      (reserve !== undefined && !entryId.test(reserve)) ||
+      (notDispatched && charged !== null)
     )
       return { status: "unknown" };
     seen.add(id);
@@ -143,6 +150,7 @@ function adjustedRequests(
       if (reserved === 0) return { status: "unknown" };
       remaining.set(reserve, reserved - 1);
     }
+    if (notDispatched) continue;
     // A missing accounting identity may overlap the provider total; retain the charge conservatively.
     if (charged === null) uncertain++;
     else if (charged > through && charged >= periodStart) unreported++;
@@ -215,16 +223,26 @@ function requestHeadroom(
       );
 }
 
-/** Combine the saved external accounting view with all durable managed-operation activity. */
+/** Combine current retained external evidence, or local fixture evidence, with durable managed activity. */
 export function combineRequestActivity(
   source: ReviewEvidence,
   activity: RequestActivity,
 ): ReviewEvidence {
-  const base = source.requests;
+  const projected = activity.external;
+  const base =
+    projected === undefined
+      ? source.requests
+      : projected && {
+          periodStart: activity.periodStart,
+          observedAt: activity.observedAt,
+          dispatches: projected.dispatches,
+          activeReserves: projected.activeReserves,
+        };
+  const coverage = projected?.coverageObservedAt ?? base?.observedAt;
   const observed = Date.parse(base?.observedAt ?? "");
   return {
     ...source,
-    ...(base ? { externalRequestObservedAt: base.observedAt } : {}),
+    ...(coverage === undefined ? {} : { externalRequestObservedAt: coverage }),
     requests:
       base?.periodStart === activity.periodStart &&
       base.dispatches.every(
@@ -267,12 +285,19 @@ export function cleanupReserveStatus(evidence: ReviewEvidence, now: number) {
     Infinity,
     evidence.externalRequestObservedAt,
   );
-  if (coverage.status !== "current") return "unknown";
+  if (
+    coverage.status !== "current" ||
+    activity.activeReserves.some(
+      ({ kind }) => kind !== "cleanup" && kind !== "other",
+    )
+  )
+    return "unknown";
   if (activity.activeReserves.some(({ kind }) => kind === "cleanup"))
     return "active";
-  return activity.activeReserves.every(({ kind }) => kind === "other")
-    ? Date.parse(coverage.expiresAt)
-    : "unknown";
+  return Math.min(
+    Date.parse(coverage.expiresAt),
+    Date.parse(usagePeriod(now).periodEnd),
+  );
 }
 
 /** Allow a normal Verify request only beyond all existing holds. */

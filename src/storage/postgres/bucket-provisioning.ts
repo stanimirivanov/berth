@@ -1,6 +1,9 @@
 import { bucketRequestLimits } from "../../../contracts/bucket-review.ts";
 import { bucketTeardownLimit } from "../../../contracts/bucket-teardown.ts";
-import type { BucketTeardownState } from "../../../contracts/history-fields.ts";
+import {
+  type BucketTeardownState,
+  validTimestamp,
+} from "../../../contracts/history-fields.ts";
 import type {
   InventoryInstance,
   VerificationUncertainty,
@@ -17,7 +20,11 @@ import {
   type VerifiedBucketRemoval,
 } from "../../application/bucket-provisioning/contract.ts";
 import { decodeOwnerTeardownEvidence } from "../../application/bucket-provisioning/owner-teardown-evidence.ts";
-import type { RequestActivity } from "../../application/bucket-review/contract.ts";
+import type {
+  BucketDispatch,
+  ProjectedRequestActivity,
+  RequestActivity,
+} from "../../application/bucket-review/contract.ts";
 import type { HistoryDetail } from "../../application/history/contract.ts";
 
 import { untilAborted } from "../../http/bounded-json.ts";
@@ -355,6 +362,54 @@ async function activity(
   };
 }
 
+/** Retained request activity must contain object records with the projected fields. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Read possible dispatches and explicit non-dispatch dispositions from JSONB. */
+function isProjectedDispatch(value: unknown): value is BucketDispatch {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    (value.reserve === undefined || typeof value.reserve === "string") &&
+    validTimestamp(value.dispatchedAt) &&
+    (value.chargedAt === null || validTimestamp(value.chargedAt)) &&
+    (value.notDispatched === undefined ||
+      (value.notDispatched === true && value.chargedAt === null))
+  );
+}
+
+/** Keep unclassified reserves as evidence for the application cleanup check. */
+function isProjectedReserve(
+  value: unknown,
+): value is ProjectedRequestActivity["activeReserves"][number] {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.requests === "number" &&
+    Number.isSafeInteger(value.requests) &&
+    (value.kind === undefined ||
+      value.kind === "cleanup" ||
+      value.kind === "other")
+  );
+}
+
+/** Decode the retained database projection before evaluating request eligibility. */
+function decodeProjectedActivity(
+  value: unknown,
+): ProjectedRequestActivity | null {
+  if (!isRecord(value)) return null;
+  const { coverageObservedAt, dispatches, activeReserves } = value;
+  return validTimestamp(coverageObservedAt) &&
+    Array.isArray(dispatches) &&
+    dispatches.every(isProjectedDispatch) &&
+    Array.isArray(activeReserves) &&
+    activeReserves.every(isProjectedReserve)
+    ? { coverageObservedAt, dispatches, activeReserves }
+    : null;
+}
+
 /** Use the managed bucket ledger with the default migration 023 access. */
 export function postgresBucketProvisioning(
   connections: BucketConnections,
@@ -367,7 +422,7 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs: number | undefined,
-  options: { nameRefresh: true },
+  options: { nameRefresh: true; requestActivity?: true },
 ): ProvisioningStore & {
   nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
 };
@@ -377,7 +432,7 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
-  options?: { nameRefresh: true },
+  options?: { nameRefresh: true; requestActivity?: true },
 ): ProvisioningStore & {
   nameRefresh?: ReturnType<typeof postgresBucketNameRefresh>;
 } {
@@ -386,21 +441,41 @@ export function postgresBucketProvisioning(
   if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 20_000)
     throw Error("Invalid lease");
 
-  /** Include local name refresh holds and listing activity when this ledger has migration 024. */
-  function managedActivity(
+  /** Read both request ledgers in the current transaction, with independent coverage watermarks. */
+  async function managedActivity(
     sql: BucketDatabase,
     now: number,
     exclude: string | null = null,
     retainOwnCleanup = false,
-  ) {
-    return activity(
+    excludeRefresh: string | null = null,
+  ): Promise<RequestActivity> {
+    const local = await activity(
       sql,
       tenancy,
       now,
       exclude,
       retainOwnCleanup,
       includeNameRefresh,
+      excludeRefresh,
     );
+    if (!options?.requestActivity) return local;
+    const { rows } = await sql.query<{
+      retained: unknown;
+    }>("SELECT berth_request_activity.projection($1, $2) AS retained", [
+      tenancy,
+      new Date(now),
+    ]);
+    return { ...local, external: decodeProjectedActivity(rows[0]?.retained) };
+  }
+
+  /** Pause new managed reservations while the owner holds admission for independent cleanup. */
+  async function admissionOpen(sql: BucketDatabase): Promise<boolean> {
+    if (!options?.requestActivity) return true;
+    const { rows } = await sql.query<{ open: boolean }>(
+      "SELECT berth_request_activity.admission_open($1) AS open",
+      [tenancy],
+    );
+    return rows[0]?.open === true;
   }
 
   /** Serialize all admissions and request commitments for the same OCI tenancy. */
@@ -425,6 +500,17 @@ export function postgresBucketProvisioning(
         await sql.query("ROLLBACK");
         throw error;
       }
+    });
+  }
+
+  /** Gate new provider authority under the same lock as owner holds and request commitments. */
+  function dispatchTransaction<T>(
+    work: (sql: BucketDatabase) => Promise<T>,
+    run: BucketConnection = transaction,
+  ): Promise<T | null> {
+    return run(async (sql) => {
+      if (!(await admissionOpen(sql))) return null;
+      return work(sql);
     });
   }
 
@@ -489,6 +575,7 @@ export function postgresBucketProvisioning(
     readOnly,
     expire,
     nameRefreshPending,
+    dispatchTransaction,
     /** Read the current saved plan and shared meter activity within the tenancy lock. */
     async qualify(sql, operation, now, qualifies, afterExpiry) {
       await sql.query("SET LOCAL statement_timeout = '2500ms'");
@@ -552,18 +639,23 @@ export function postgresBucketProvisioning(
     return result.rowCount === 1;
   }
 
+  /** Close expired operations before a teardown review, approval, claim or reservation. */
+  const teardownTransaction: BucketConnection = (work) =>
+    transaction(async (sql) => {
+      await expire(sql);
+      await retry.expire(sql);
+      await expireBucketTeardown(sql, tenancy);
+      return work(sql);
+    });
+
   const teardown = postgresBucketTeardown(
     scope,
-    async (work) =>
-      transaction(async (sql) => {
-        await expire(sql);
-        await retry.expire(sql);
-        await expireBucketTeardown(sql, tenancy);
-        return work(sql);
-      }),
+    teardownTransaction,
+    (work) => dispatchTransaction(work, teardownTransaction),
     (work) => transaction(work, connections.settlement),
     recordRemoval,
     leaseMs,
+    admissionOpen,
   );
 
   return {
@@ -574,7 +666,7 @@ export function postgresBucketProvisioning(
           transaction,
           readOnly,
           activity: (sql, now, exclude) =>
-            activity(sql, tenancy, now, null, false, true, exclude),
+            managedActivity(sql, now, null, false, exclude),
         },
         leaseMs,
       ),
@@ -728,7 +820,7 @@ export function postgresBucketProvisioning(
     },
     /** Deduplicate the gateway delivery and allocate authority only for an eligible queued phase. */
     claim(delivery, priority) {
-      return transaction(async (sql) => {
+      return dispatchTransaction(async (sql) => {
         await expire(sql);
         const duplicate = await sql.query(
           "SELECT FROM berth_bucket.delivery WHERE tenancy = $1 AND id = $2",
@@ -773,7 +865,7 @@ export function postgresBucketProvisioning(
     /** Commit one normal request while the claim and required provisioning evidence are current. */
     reserve(claim, qualifies) {
       if (claim.retry) return retry.reserve(claim, qualifies);
-      return transaction(async (sql) => {
+      return dispatchTransaction(async (sql) => {
         const pending = await sql.query<SavedPlanRow & { now: Date }>(
           `SELECT ${savedPlanProjection}, clock_timestamp() AS now
             FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan

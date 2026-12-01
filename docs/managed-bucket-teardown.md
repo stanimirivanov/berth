@@ -27,6 +27,10 @@ and requires independent evidence to clear it.
 
 ## Independent owner cleanup
 
+Place a [managed admission hold](trial/managed-request-activity.md#hold-for-independent-cleanup)
+and drain any already committed hosted requests before reopening the separate
+OCI cleanup path.
+
 Use the separately authorized OCI owner access for the saved instance. Check
 the saved provider bucket ID, ownership marker, namespace, region, compartment,
 and revision before acting. Verify complete listings of objects, retained

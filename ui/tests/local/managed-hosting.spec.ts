@@ -15,7 +15,6 @@ import {
   type NameRefreshRequest,
   type NameRefreshStart,
 } from "../../contracts/bucket-name-refresh.js";
-import { usagePeriod } from "../../contracts/oci-storage.js";
 import { onRequest as pagesHandler } from "../../functions/api/[[managed]].ts";
 import { expectNoAxeViolations } from "../axe";
 import { hostBucketFixture } from "./bucket-hosting";
@@ -46,11 +45,8 @@ function atPagesOrigin(request: Request) {
 /** Use the actual Pages handler and intercept its one fixed upstream before any network call. */
 function composeHostedFixture(
   fixture: Awaited<ReturnType<typeof managedHostingFixture>>,
-  overrides?: Parameters<
-    Awaited<ReturnType<typeof managedHostingFixture>>["restart"]
-  >[0],
 ) {
-  const neon = fixture.restart(overrides);
+  const neon = fixture.restart();
   return {
     api: {
       fetch(request: Request) {
@@ -267,19 +263,8 @@ test("diagnostic refresh retries the original intent and reports incomplete cove
   const fixture = await managedHostingFixture();
   let host: Awaited<ReturnType<typeof hostBucketFixture>> | undefined;
   try {
-    const observed = Date.now();
     const running = await hostBucketFixture(baseURL, () =>
-      composeHostedFixture(fixture, {
-        BERTH_MANAGED_REQUEST_ACTIVITY: JSON.stringify({
-          source: "retained-tenant-ledgers",
-          coverage: "complete",
-          tenancy: managedFixtureScope.tenancy,
-          observedAt: new Date(observed).toISOString(),
-          periodStart: usagePeriod(observed).periodStart,
-          dispatches: [],
-          activeReserves: [],
-        }),
-      }),
+      composeHostedFixture(fixture),
     );
     host = running;
     const schedule = `${running.origin}/scheduled`;

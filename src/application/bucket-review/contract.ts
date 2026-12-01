@@ -17,23 +17,35 @@ export interface BucketDispatch {
   id: string;
   /** The active or historical reserve that already funded the dispatch, if present. */
   reserve?: string;
-  /** Null means accounting is unresolved even if the original dispatch preceded the meter cutoff. */
+  /** Null records an unresolved charge or a saved non-dispatch disposition. */
   chargedAt: string | null;
-  /** The earliest dispatch time, in canonical UTC format. */
+  /** Proof of a debit that consumed reserve capacity without a possible provider call. */
+  notDispatched?: true;
+  /** The earliest possible dispatch time, in canonical UTC format. */
   dispatchedAt: string;
 }
 
-/** A complete tenant-wide ledger view within the one indicated UTC billing month. */
-export interface RequestActivity {
-  periodStart: string;
-  observedAt: string;
+/** Request facts and full capacities, including spent and unspent portions of each active reserve. */
+interface RequestFacts {
   dispatches: readonly BucketDispatch[];
-  /** Capacities include both spent and unspent portions until the reserve is released. */
   activeReserves: readonly {
     id: string;
     requests: number;
     kind?: "cleanup" | "other";
   }[];
+}
+
+/** A complete tenant-wide ledger view within the indicated UTC billing month. */
+export interface RequestActivity extends RequestFacts {
+  periodStart: string;
+  observedAt: string;
+  /** Current external coverage replaces the evidence saved in an older plan. */
+  external?: ProjectedRequestActivity | null;
+}
+
+/** External facts share the transaction's as-of time and can have older source watermarks. */
+export interface ProjectedRequestActivity extends RequestFacts {
+  coverageObservedAt: string;
 }
 
 /** One configured tenancy's retained observations. Use null for evidence that cannot qualify. */
