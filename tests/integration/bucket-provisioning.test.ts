@@ -9,6 +9,7 @@ import {
 } from "../../scripts/bucket-review-fixtures.ts";
 import type { BucketVerificationObservation } from "../../src/application/bucket-provisioning/contract.ts";
 import type { OwnerTeardownEvidence } from "../../src/application/bucket-provisioning/owner-teardown-evidence.ts";
+import { postgresBucketProvisioning } from "../../src/storage/postgres/bucket-provisioning.ts";
 import {
   bucketProviderFixture,
   bucketProvisioningFixture,
@@ -432,10 +433,18 @@ test("only exact retained removal evidence releases the name for a different man
   ).json();
   assert.equal(stillManaged.kind, "inventory");
   assert.equal(stillManaged.instance.operation, receipt.operation);
+  const refresh = fixture.nameRefresh();
+  assert.equal(
+    (await refresh.start("before-verified-removal", "standard")).kind,
+    "accepted",
+  );
+  fixture.advanceClock(600_001);
   assert.equal(
     await recordRemoval({ ...removal, observedAt: new Date().toISOString() }),
     true,
   );
+  fixture.advanceClock(-600_001);
+  assert.equal((await refresh.status()).attempt?.gap, "expired");
   const inventory = await (
     await api.fetch(ownerRequest("/api/inventory"))
   ).json();
@@ -2452,9 +2461,22 @@ async function approveTeardown(
 
 test("a restarted schedule removes only the checked revision and retains exact dated History after verified absence", async (t) => {
   const fake = bucketProviderFixture();
-  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  const fixture = await bucketProvisioningFixture(undefined, {
+    ...fake.provider,
+    async teardown(step, ...args) {
+      const observation = await fake.provider.teardown(step, ...args);
+      if (step === "absence") fixture.advanceClock(15_000);
+      return observation;
+    },
+  });
   t.after(() => fixture.close());
   const { row, operation } = await approveTeardown(fixture.restart());
+  const refresh = fixture.nameRefresh();
+  assert.equal(
+    (await refresh.start("before-teardown-settlement", "standard")).kind,
+    "accepted",
+  );
+  fixture.advanceClock(590_000);
   const { api, schedule } = fixture.restart();
   const delivery = bucketScheduleRequest();
   const duplicate = delivery.clone();
@@ -2470,6 +2492,9 @@ test("a restarted schedule removes only the checked revision and retains exact d
     ).sort(),
     ["idle", "removed"],
   );
+  fixture.advanceClock(-605_000);
+  assert.equal((await refresh.status()).attempt?.gap, "expired");
+  fixture.advanceClock(605_000);
   assert.deepEqual(
     fake.calls.map(({ action }) => action),
     [
@@ -3237,4 +3262,806 @@ test("independent owner access can conditionally remove the same instance when h
   const inventory = decodeInventoryPage(await response.json(), null, 50);
   assert.equal(inventory.next, null);
   assert.ok(inventory.items.every((item) => item.instance !== row.instance));
+});
+
+test("the default provisioning adapter exposes no name refresh capability", () => {
+  const unavailable = async (): Promise<never> => {
+    throw Error("Constructing the adapter should never connect");
+  };
+  const store = postgresBucketProvisioning(
+    {
+      read: unavailable,
+      write: unavailable,
+      settlement: unavailable,
+      removal: unavailable,
+    },
+    fixtureBucketScope,
+  );
+  assert.equal("nameRefresh" in store, false);
+});
+
+test("bucket name refresh cannot write provider evidence to a different ledger scope", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  const otherScope = { ...fixtureBucketScope, namespace: "another-fixture" };
+  assert.throws(
+    () => fixture.nameRefresh(undefined, fixtureBucketScope, otherScope),
+    /bucket name refresh scope/i,
+  );
+  assert.equal((await fixture.nameRefresh().status()).attempt, null);
+});
+
+test("bucket name refresh joins overlapping starts and durably replays a lost receipt", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  const refresh = fixture.nameRefresh();
+  assert.deepEqual(await refresh.status(), {
+    attempt: null,
+    lastCompleteAt: null,
+  });
+  const [first, second] = await Promise.all([
+    refresh.start("owner-first", "standard"),
+    fixture.nameRefresh().start("owner-second", "standard"),
+  ]);
+  assert.equal(first.kind, "accepted");
+  assert.deepEqual(second, first);
+  assert.deepEqual(
+    await fixture.nameRefresh().start("owner-first", "standard"),
+    first,
+  );
+  assert.deepEqual(
+    await fixture.nameRefresh().start("owner-second", "standard"),
+    first,
+  );
+  const { attempt } = await refresh.status();
+  assert.equal(attempt?.id, first.id);
+  assert.equal(attempt?.phase, "pending");
+  assert.equal(attempt?.dispatches, 0);
+});
+
+test("one delivery reserves one name refresh read and complete coverage survives replay and restart", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  const scope = fixtureBucketScope;
+  const started = Promise.withResolvers<void>();
+  const replied = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const active = "ocid1.compartment.oc1..activefixture";
+  const provider = {
+    async discover() {
+      calls.push("discover");
+      started.resolve();
+      await replied.promise;
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        receipt: {
+          requestId: "discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        compartments: [
+          { id: active, lifecycle: "ACTIVE" },
+          { id: "ocid1.compartment.oc1..deletedfixture", lifecycle: "DELETED" },
+        ],
+      };
+    },
+    async list(_scope: typeof scope, compartment: string) {
+      calls.push(compartment);
+      return {
+        scope,
+        compartment,
+        coverage: "complete",
+        nextPage: null,
+        receipt: {
+          requestId: `listing-${compartment}`,
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        names: compartment === active ? ["Fixture.Collision"] : [],
+      };
+    },
+  };
+  const refresh = fixture.nameRefresh(provider);
+  const start = await refresh.start("complete-request", "standard");
+  assert.equal(start.kind, "accepted");
+  const inFlight = refresh.deliver("discovery-delivery");
+  await started.promise;
+  assert.equal((await refresh.status()).attempt?.dispatches, 1);
+  assert.equal(
+    await fixture.nameRefresh(provider).deliver("discovery-delivery"),
+    "idle",
+  );
+  assert.equal(
+    await fixture.nameRefresh(provider).deliver("overlap-delivery"),
+    "idle",
+  );
+  replied.resolve();
+  assert.equal(await inFlight, "pending");
+  assert.equal(await refresh.deliver("overlap-delivery"), "idle");
+  assert.equal(await refresh.deliver("root-listing"), "pending");
+  assert.equal(await refresh.deliver("active-listing"), "complete");
+  assert.deepEqual(calls, ["discover", scope.tenancy, active]);
+  const restarted = fixture.nameRefresh(provider);
+  assert.deepEqual(
+    await restarted.start("complete-request", "standard"),
+    start,
+  );
+  assert.equal(await restarted.deliver("active-listing"), "idle");
+  const { attempt, lastCompleteAt } = await restarted.status();
+  assert.equal(attempt?.phase, "complete");
+  assert.equal(attempt?.dispatches, 3);
+  assert.equal(attempt?.covered, 2);
+  assert.equal(attempt?.required, 2);
+  assert.equal(attempt?.observedAt, lastCompleteAt);
+  assert.equal(
+    (await restarted.observe("Fixture.Collision"))?.kind,
+    "collision",
+  );
+  assert.equal((await restarted.observe("Fixture.Other"))?.kind, "available");
+});
+
+test("concurrent name refreshes can reserve the exact listing count only once in a shared tenancy", async (t) => {
+  const fixture = await bucketProvisioningFixture({
+    async read(name, now) {
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      const reading = evidence.allowances?.monthly?.requests.reading;
+      assert.ok(reading && evidence.requests);
+      reading.used = 49_998;
+      return {
+        ...evidence,
+        requests: { ...evidence.requests, dispatches: [], activeReserves: [] },
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  let discoveries = 0;
+  const discovered = Promise.withResolvers<void>();
+  const provider = {
+    async discover(scope: typeof fixtureBucketScope) {
+      discoveries++;
+      if (discoveries === 2) discovered.resolve();
+      await discovered.promise;
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        receipt: {
+          requestId: "budget-discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        compartments: [
+          { id: "ocid1.compartment.oc1..activefixture", lifecycle: "ACTIVE" },
+        ],
+      };
+    },
+    async list(scope: typeof fixtureBucketScope, compartment: string) {
+      return {
+        scope,
+        compartment,
+        coverage: "complete",
+        nextPage: null,
+        receipt: {
+          requestId: "budget-listing",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        names: [],
+      };
+    },
+  };
+  const attempts = [
+    fixture.nameRefresh(provider),
+    fixture.nameRefresh(provider, {
+      ...fixtureBucketScope,
+      namespace: "secondFixture",
+    }),
+  ];
+  for (const [index, refresh] of attempts.entries())
+    assert.equal(
+      (await refresh.start(`budget-start-${index}`, "standard")).kind,
+      "accepted",
+    );
+  assert.deepEqual(
+    (
+      await Promise.all(
+        attempts.map((refresh, index) =>
+          refresh.deliver(`budget-discover-${index}`),
+        ),
+      )
+    ).sort(),
+    ["incomplete", "pending"],
+  );
+  const states = await Promise.all(attempts.map((refresh) => refresh.status()));
+  const rejected = states.find(
+    ({ attempt }) => attempt?.phase === "incomplete",
+  );
+  assert.ok(rejected?.attempt);
+  assert.equal(rejected.attempt.gap, "insufficient-headroom");
+  assert.equal(rejected.attempt.dispatches, 1);
+  assert.equal(rejected.attempt.required, 2);
+  assert.deepEqual(
+    (await fixture.nameRefreshReceipts(rejected.attempt.id)).map(
+      ({ requestId }) => requestId,
+    ),
+    ["budget-discovery"],
+  );
+  const successful =
+    attempts[states.findIndex(({ attempt }) => attempt?.phase === "pending")];
+  assert.ok(successful);
+  assert.equal(await successful.deliver("budget-root"), "pending");
+  assert.equal(await successful.deliver("budget-compartment"), "complete");
+  const noCapacity = await successful.start("no-budget-left", "standard");
+  assert.deepEqual(noCapacity, {
+    kind: "rejected",
+    reason: "insufficient-headroom",
+  });
+  assert.equal((await successful.status()).attempt?.phase, "complete");
+});
+
+test("an Unknown-headroom diagnostic protects cleanup and spends its monthly slot at the first durable dispatch", async (t) => {
+  let external: "unclassified" | "none" | "missing" = "unclassified";
+  const fixture = await bucketProvisioningFixture({
+    async read(name, now) {
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      if (name !== "Fixture.Refresh") return evidence;
+      assert.ok(evidence.allowances?.monthly && evidence.requests);
+      evidence.allowances.monthly.requests = {
+        gap: "usage-coverage-unverified",
+        reading: null,
+      };
+      return {
+        ...evidence,
+        requests:
+          external === "missing"
+            ? null
+            : {
+                ...evidence.requests,
+                dispatches: [],
+                activeReserves:
+                  external === "unclassified"
+                    ? [{ id: "external", requests: 1 }]
+                    : [],
+              },
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  let discoveries = 0;
+  const refresh = fixture.nameRefresh({
+    async discover(scope) {
+      discoveries++;
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        compartments: [],
+        receipt: {
+          requestId: "diagnostic-discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+      };
+    },
+    async list() {
+      throw Error("Cleanup must prevent this listing");
+    },
+  });
+  assert.deepEqual(await refresh.start("unknown-standard", "standard"), {
+    kind: "rejected",
+    reason: "headroom-unknown",
+  });
+  assert.deepEqual(await refresh.start("unknown-cleanup", "diagnostic"), {
+    kind: "rejected",
+    reason: "cleanup-unverified",
+  });
+  external = "missing";
+  assert.deepEqual(await refresh.start("missing-cleanup", "diagnostic"), {
+    kind: "rejected",
+    reason: "cleanup-unverified",
+  });
+  external = "none";
+  assert.equal(
+    (await refresh.start("discarded-diagnostic", "diagnostic")).kind,
+    "accepted",
+  );
+  fixture.advanceClock(600_001);
+  assert.equal((await refresh.status()).attempt?.gap, "expired");
+  const { api } = fixture.restart();
+  const plan = await offer(api);
+  const approved = await api.fetch(
+    ownerRequest(approvalPath, { plan: plan.approval.id }),
+  );
+  assert.equal(approved.status, 200);
+  const { operation } = await approved.json();
+  assert.deepEqual(await refresh.start("local-cleanup", "diagnostic"), {
+    kind: "rejected",
+    reason: "cleanup-reserve-active",
+  });
+  assert.equal(
+    (await api.fetch(ownerRequest(cancelPath, { operation }))).status,
+    200,
+  );
+  assert.equal(
+    (await refresh.start("available-diagnostic", "diagnostic")).kind,
+    "accepted",
+  );
+  assert.equal(await refresh.deliver("diagnostic-discovery"), "pending");
+  assert.equal(discoveries, 1);
+  external = "unclassified";
+  assert.equal(await refresh.deliver("diagnostic-listing"), "incomplete");
+  assert.equal((await refresh.status()).attempt?.gap, "cleanup-unverified");
+  assert.equal((await refresh.status()).attempt?.dispatches, 1);
+  external = "none";
+  assert.deepEqual(await refresh.start("spent-diagnostic", "diagnostic"), {
+    kind: "rejected",
+    reason: "diagnostic-limit-reached",
+  });
+});
+
+test("the delivery that persists its own refresh expiry returns incomplete", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  const refresh = fixture.nameRefresh({
+    async discover(scope) {
+      const observedAt = new Date(fixture.now()).toISOString();
+      fixture.advanceClock(600_001);
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        compartments: [],
+        receipt: { requestId: "late-discovery", observedAt },
+      };
+    },
+    async list() {
+      assert.fail("An expired discovery cannot lead to a listing");
+    },
+  });
+  assert.equal(
+    (await refresh.start("expires-before-delivery", "standard")).kind,
+    "accepted",
+  );
+  fixture.advanceClock(600_001);
+  assert.equal(await refresh.deliver("expiry-without-dispatch"), "incomplete");
+  assert.equal((await refresh.status()).attempt?.dispatches, 0);
+  assert.equal(await refresh.deliver("expiry-without-dispatch"), "idle");
+
+  assert.equal(
+    (await refresh.start("expires-during-discovery", "standard")).kind,
+    "accepted",
+  );
+  assert.equal(await refresh.deliver("expiry-after-dispatch"), "incomplete");
+  const { attempt } = await refresh.status();
+  assert.equal(attempt?.gap, "expired");
+  assert.equal(attempt?.dispatches, 1);
+  assert.equal(attempt?.required, null);
+});
+
+test("the database clock projects and persists refresh expiry while retaining only the committed listing charges", async (t) => {
+  const fixture = await bucketProvisioningFixture({
+    async read(name, now) {
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      const reading = evidence.allowances?.monthly?.requests.reading;
+      assert.ok(reading && evidence.requests);
+      reading.used = 49_797;
+      reading.accountingCutoff = new Date(
+        Date.UTC(2030, 5, 15, 11, 59),
+      ).toISOString();
+      reading.reportedThrough = reading.accountingCutoff;
+      return {
+        ...evidence,
+        requests: { ...evidence.requests, dispatches: [], activeReserves: [] },
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  fixture.advanceClock(Date.UTC(2030, 5, 15, 12) - fixture.now());
+  const started = Promise.withResolvers<void>();
+  const replied = Promise.withResolvers<void>();
+  const refresh = fixture.nameRefresh({
+    async discover(scope) {
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        receipt: {
+          requestId: "expiry-discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        compartments: [
+          { id: "ocid1.compartment.oc1..expiryfirst", lifecycle: "ACTIVE" },
+          { id: "ocid1.compartment.oc1..expirysecond", lifecycle: "ACTIVE" },
+        ],
+      };
+    },
+    async list(scope, compartment) {
+      if (compartment !== scope.tenancy) {
+        started.resolve();
+        await replied.promise;
+      }
+      return {
+        scope,
+        compartment,
+        coverage: "complete",
+        nextPage: null,
+        names: ["Fixture.Late"],
+        receipt: {
+          requestId: "expiry-listing",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+      };
+    },
+  });
+  const start = await refresh.start("expiry-start", "standard");
+  assert.equal(start.kind, "accepted");
+  assert.equal(await refresh.deliver("expiry-discovery"), "pending");
+  const { api } = fixture.restart();
+  assert.equal((await offer(api)).requests.remaining, 200);
+  assert.equal(await refresh.deliver("expiry-root"), "pending");
+  const blocked = refresh.deliver("expiry-first-compartment");
+  await started.promise;
+  fixture.advanceClock(600_001);
+  const projected = await refresh.status();
+  assert.equal(projected.attempt?.gap, "expired");
+  assert.equal(projected.attempt?.dispatches, 3);
+  assert.equal(projected.attempt?.covered, 1);
+  assert.equal(projected.lastCompleteAt, null);
+  fixture.advanceClock(-600_001);
+  assert.equal((await refresh.status()).attempt?.phase, "pending");
+  fixture.advanceClock(600_001);
+  const after = await offer(api);
+  assert.equal(after.requests.remaining, 201);
+  assert.equal(after.requests.uncertain, 1);
+  assert.equal(after.requests.reserved, 0);
+  fixture.advanceClock(-600_001);
+  assert.equal((await refresh.status()).attempt?.gap, "expired");
+  fixture.advanceClock(600_001);
+  replied.resolve();
+  assert.equal(await blocked, "idle");
+  assert.equal(await refresh.observe("Fixture.Late"), null);
+  assert.deepEqual(await refresh.status(), projected);
+  assert.deepEqual(await refresh.start("expiry-start", "standard"), start);
+});
+
+test("the UTC rollover expires pending refreshes and opens the new month's diagnostic slot", async (t) => {
+  const fixture = await bucketProvisioningFixture({
+    async read(name, now) {
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      assert.ok(evidence.allowances?.monthly && evidence.requests);
+      evidence.allowances.monthly.requests = {
+        gap: "usage-coverage-unverified",
+        reading: null,
+      };
+      return {
+        ...evidence,
+        requests: { ...evidence.requests, dispatches: [], activeReserves: [] },
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  const rollover = Date.UTC(2031, 0, 1);
+  fixture.advanceClock(rollover - 60_000 - fixture.now());
+  const refresh = fixture.nameRefresh({
+    async discover(scope) {
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        compartments: [],
+        receipt: {
+          requestId: "rollover-discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+      };
+    },
+    async list(scope, compartment) {
+      return {
+        scope,
+        compartment,
+        coverage: "complete",
+        nextPage: null,
+        names: [],
+        receipt: {
+          requestId: "rollover-listing",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+      };
+    },
+  });
+  const first = await refresh.start("before-rollover", "diagnostic");
+  assert.equal(first.kind, "accepted");
+  assert.equal(await refresh.deliver("old-month-delivery"), "pending");
+  assert.equal(
+    (await refresh.status()).attempt?.expiresAt,
+    new Date(rollover).toISOString(),
+  );
+  fixture.advanceClock(60_001);
+  assert.equal((await refresh.status(first.id)).attempt?.gap, "period-ended");
+  assert.deepEqual(await refresh.start("before-rollover", "diagnostic"), first);
+  const second = await refresh.start("after-rollover", "diagnostic");
+  assert.equal(second.kind, "accepted");
+  assert.notDeepEqual(first, second);
+  assert.equal(await refresh.deliver("old-month-delivery"), "idle");
+  assert.equal(await refresh.deliver("new-month-discovery"), "pending");
+  assert.equal(await refresh.deliver("new-month-listing"), "complete");
+  assert.equal((await refresh.status(first.id)).attempt?.dispatches, 1);
+  assert.equal((await refresh.status(second.id)).attempt?.dispatches, 2);
+});
+
+test("incomplete or paginated reads supersede qualification and retain the last complete observation", async (t) => {
+  const fixture = await bucketProvisioningFixture();
+  t.after(() => fixture.close());
+  type ResponseFault = {
+    discovery?: Record<string, unknown>;
+    listing?: Record<string, unknown>;
+  };
+  let fault: ResponseFault = {};
+  const refresh = fixture.nameRefresh({
+    async discover(scope) {
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        compartments: [],
+        receipt: {
+          requestId: "coverage-discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        ...fault.discovery,
+      };
+    },
+    async list(scope, compartment) {
+      return {
+        scope,
+        compartment,
+        coverage: "complete",
+        nextPage: null,
+        names: [],
+        receipt: {
+          requestId: "coverage-listing",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+        ...fault.listing,
+      };
+    },
+  });
+  const full = await refresh.start("complete-coverage-start", "standard");
+  assert.equal(full.kind, "accepted");
+  assert.equal(await refresh.deliver("complete-coverage-discover"), "pending");
+  fixture.advanceClock(60_000);
+  assert.equal(await refresh.deliver("complete-coverage-listing"), "complete");
+  const complete = await refresh.observe("Fixture.Unused");
+  assert.equal(complete?.kind, "available");
+  assert.equal(complete?.refreshId, full.id);
+  const lastCompleteAt = complete.observedAt;
+
+  const cases: { fault: ResponseFault; gap: string; dispatches: number }[] = [
+    {
+      fault: { discovery: { nextPage: "more" } },
+      gap: "paginated",
+      dispatches: 1,
+    },
+    {
+      fault: {
+        discovery: {
+          compartments: [
+            { id: "ocid1.compartment.oc1..transition", lifecycle: "DELETING" },
+          ],
+        },
+      },
+      gap: "compartment-lifecycle-unverified",
+      dispatches: 1,
+    },
+    {
+      fault: {
+        discovery: {
+          compartments: [
+            { id: "ocid1.compartment.oc1..transition", lifecycle: "FUTURE" },
+          ],
+        },
+      },
+      gap: "compartment-lifecycle-unverified",
+      dispatches: 1,
+    },
+    {
+      fault: {
+        discovery: {
+          compartments: Array.from({ length: 7 }, (_, index) => ({
+            id: `ocid1.compartment.oc1..limitfixture${index}`,
+            lifecycle: "ACTIVE",
+          })),
+        },
+      },
+      gap: "listing-limit-exceeded",
+      dispatches: 1,
+    },
+    {
+      fault: { listing: { coverage: "partial" } },
+      gap: "partial-coverage",
+      dispatches: 2,
+    },
+    {
+      fault: { listing: { nextPage: "more" } },
+      gap: "paginated",
+      dispatches: 2,
+    },
+    {
+      fault: { listing: { compartment: fixtureBucketScope.compartment } },
+      gap: "wrong-scope",
+      dispatches: 2,
+    },
+    {
+      fault: { listing: { names: ["bad space"] } },
+      gap: "invalid-reply",
+      dispatches: 2,
+    },
+  ];
+  for (const [index, item] of cases.entries()) {
+    fault = item.fault;
+    assert.equal(
+      (await refresh.start(`invalid-coverage-${index}`, "standard")).kind,
+      "accepted",
+    );
+    assert.equal(await refresh.observe("Fixture.Unused"), null);
+    const discovery = await refresh.deliver(`invalid-discovery-${index}`);
+    if (item.dispatches === 1) assert.equal(discovery, "incomplete");
+    else {
+      assert.equal(discovery, "pending");
+      assert.equal(
+        await refresh.deliver(`invalid-listing-${index}`),
+        "incomplete",
+      );
+    }
+    const status = await refresh.status();
+    assert.equal(status.attempt?.gap, item.gap);
+    assert.equal(status.attempt?.dispatches, item.dispatches);
+    if (item.gap === "listing-limit-exceeded") {
+      assert.ok(status.attempt);
+      assert.equal(status.attempt.required, 8);
+      assert.deepEqual(
+        (await fixture.nameRefreshReceipts(status.attempt.id)).map(
+          ({ requestId }) => requestId,
+        ),
+        ["coverage-discovery"],
+      );
+    }
+    assert.equal(status.lastCompleteAt, lastCompleteAt);
+    assert.equal(await refresh.observe("Fixture.Unused"), null);
+  }
+
+  fault = {};
+  assert.equal(
+    (await refresh.start("new-complete-coverage", "standard")).kind,
+    "accepted",
+  );
+  const beforeDiscovery = fixture.now();
+  assert.equal(await refresh.deliver("new-complete-discovery"), "pending");
+  fixture.advanceClock(60_000);
+  assert.equal(await refresh.deliver("new-complete-listing"), "complete");
+  const observed = await refresh.observe("Fixture.Unused");
+  assert.ok(
+    observed && Date.parse(observed.observedAt) - beforeDiscovery < 60_000,
+  );
+  fixture.advanceClock(
+    Date.parse(observed.observedAt) + 900_001 - fixture.now(),
+  );
+  assert.equal(await refresh.observe("Fixture.Unused"), null);
+  assert.equal((await refresh.status()).attempt?.phase, "complete");
+});
+
+test("a timed-out provider reply cannot advance coverage or keep unused listing holds", async (t) => {
+  const fixture = await bucketProvisioningFixture(undefined, undefined, 250);
+  t.after(() => fixture.close());
+  const refresh = fixture.nameRefresh({
+    async discover(scope) {
+      return {
+        scope,
+        coverage: "complete",
+        nextPage: null,
+        compartments: [],
+        receipt: {
+          requestId: "timeout-discovery",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+      };
+    },
+    async list(scope, compartment) {
+      await delay(350);
+      return {
+        scope,
+        compartment,
+        coverage: "complete",
+        nextPage: null,
+        names: ["Fixture.TooLate"],
+        receipt: {
+          requestId: "timedout-listing",
+          observedAt: new Date(fixture.now()).toISOString(),
+        },
+      };
+    },
+  });
+  assert.equal(
+    (await refresh.start("provider-timeout-start", "standard")).kind,
+    "accepted",
+  );
+  assert.equal(await refresh.deliver("provider-timeout-discovery"), "pending");
+  await refresh.deliver("provider-timeout-listing");
+  const status = await refresh.status();
+  assert.equal(status.attempt?.phase, "incomplete");
+  assert.equal(status.attempt?.gap, "provider-timeout");
+  assert.equal(status.attempt?.covered, 0);
+  assert.equal(status.attempt?.dispatches, 2);
+  assert.equal(await refresh.observe("Fixture.TooLate"), null);
+});
+
+test("dispatch blocked across the cutoff spends neither a provider request nor the diagnostic slot", async (t) => {
+  const fixture = await bucketProvisioningFixture({
+    async read(name, now) {
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      assert.ok(evidence.allowances?.monthly && evidence.requests);
+      evidence.allowances.monthly.requests = {
+        gap: "usage-coverage-unverified",
+        reading: null,
+      };
+      return {
+        ...evidence,
+        requests: { ...evidence.requests, dispatches: [], activeReserves: [] },
+      };
+    },
+  });
+  t.after(() => fixture.close());
+  fixture.advanceClock(Date.UTC(2031, 0, 10) - fixture.now());
+  let discoveries = 0;
+  const refresh = fixture.nameRefresh({
+    async discover() {
+      discoveries++;
+      throw Error("Unexpected diagnostic discovery");
+    },
+    async list() {
+      assert.fail("An expired discovery cannot lead to a listing");
+    },
+  });
+  assert.equal(
+    (await refresh.start("blocked-diagnostic", "diagnostic")).kind,
+    "accepted",
+  );
+  fixture.advanceClock(590_000);
+  const blocker = await fixture.blockNameRefreshDispatch();
+  const delivery = refresh.deliver("blocked-past-cutoff");
+  try {
+    await blocker.waitUntilBlocked();
+    fixture.advanceClock(11_000);
+  } finally {
+    await blocker.release();
+  }
+  assert.equal(await delivery, "incomplete");
+  assert.equal(discoveries, 0);
+  assert.equal((await refresh.status()).attempt?.dispatches, 0);
+  assert.equal((await refresh.status()).attempt?.gap, "expired");
+  assert.equal(
+    (await refresh.start("replacement-diagnostic", "diagnostic")).kind,
+    "accepted",
+  );
+});
+
+test("refresh does not commit a dispatch when headroom expires during renewed evidence intake", async (t) => {
+  let advanceDuringRead: (() => void) | undefined;
+  const fixture = await bucketProvisioningFixture({
+    async read(name, now) {
+      const evidence = await bucketReviewFixtureReader.read(name, now);
+      const reading = evidence.allowances?.monthly?.requests.reading;
+      assert.ok(reading);
+      reading.expiresAt = new Date(now + 1000).toISOString();
+      advanceDuringRead?.();
+      return evidence;
+    },
+  });
+  t.after(() => fixture.close());
+  const refresh = fixture.nameRefresh();
+  assert.equal(
+    (await refresh.start("recheck-start", "standard")).kind,
+    "accepted",
+  );
+  advanceDuringRead = () => fixture.advanceClock(1001);
+  assert.equal(await refresh.deliver("recheck-discovery"), "incomplete");
+  assert.equal((await refresh.status()).attempt?.gap, "headroom-stale");
+  assert.equal((await refresh.status()).attempt?.dispatches, 0);
 });

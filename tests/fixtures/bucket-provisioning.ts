@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import {
   bucketReviewFixtureApi,
   bucketReviewFixtureReader,
   fixtureBucketScope,
 } from "../../scripts/bucket-review-fixtures.ts";
+import type {
+  NameRefreshProvider,
+  NameRefreshReceipt,
+} from "../../src/application/bucket-name-refresh/contract.ts";
+import { bucketNameRefresh } from "../../src/application/bucket-name-refresh/refresh.ts";
 import type {
   BucketClaim,
   BucketObservation,
@@ -205,6 +211,9 @@ export async function bucketProvisioningFixture(
     await installer.query(
       await readFile(`${migrations}/022_bucket_teardown.sql`, "utf8"),
     );
+    await installer.query(
+      await readFile(`${migrations}/024_bucket_name_refresh.sql`, "utf8"),
+    );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
@@ -251,6 +260,21 @@ export async function bucketProvisioningFixture(
         ON berth_bucket.verification TO berth_bucket_fixture_writer;
       GRANT UPDATE (removed_at, removal) ON berth_bucket.operation TO
         berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
+      GRANT SELECT ON berth_bucket.name_refresh, berth_bucket.name_refresh_request
+        TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
+      GRANT SELECT ON berth_bucket.name_refresh_start, berth_bucket.name_refresh_delivery,
+        berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
+      GRANT INSERT ON berth_bucket.name_refresh, berth_bucket.name_refresh_start,
+        berth_bucket.name_refresh_request, berth_bucket.name_refresh_delivery, berth_bucket.name_refresh_diagnostic TO berth_bucket_fixture_writer;
+      GRANT UPDATE (phase, observed_at, gap, required, compartments, covered, names) ON berth_bucket.name_refresh
+        TO berth_bucket_fixture_writer;
+      GRANT UPDATE (settled_at, charged_at, receipt) ON berth_bucket.name_refresh_request TO berth_bucket_fixture_writer;
+      GRANT SELECT (id, tenancy, phase, period_start, expires_at) ON berth_bucket.name_refresh
+        TO berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
+      GRANT SELECT (attempt, settled_at, deadline) ON berth_bucket.name_refresh_request
+        TO berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
+      GRANT UPDATE (phase, gap, names) ON berth_bucket.name_refresh
+        TO berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
       COMMIT;`);
   } catch (error) {
     await Promise.all([
@@ -313,6 +337,7 @@ export async function bucketProvisioningFixture(
       },
       storeScope,
       leaseMs,
+      { nameRefresh: true },
     );
     const workflow = bucketProvisioning(applicationScope, evidence, store);
     const reviewApi = bucketReviewFixtureApi(Date.now, {
@@ -422,6 +447,43 @@ export async function bucketProvisioningFixture(
   }
 
   return {
+    /** Recreate the local application's refresh workflow on fresh ledger connections. */
+    nameRefresh(
+      provider: NameRefreshProvider = {
+        async discover() {
+          throw Error("Unexpected synthetic discovery");
+        },
+        async list() {
+          throw Error("Unexpected synthetic listing");
+        },
+      },
+      refreshScope = scope,
+      applicationScope = refreshScope,
+    ) {
+      const ledger = postgresBucketProvisioning(
+        {
+          write: connect(writer),
+          read: connect(reader),
+          settlement: connect(settlement),
+          removal: connect(removal),
+        },
+        refreshScope,
+        leaseMs,
+        { nameRefresh: true },
+      );
+      return bucketNameRefresh(
+        applicationScope,
+        async (now) => {
+          const source = await evidence.read("Fixture.Refresh", now);
+          return {
+            ...source,
+            target: { ...source.target, namespace: refreshScope.namespace },
+          };
+        },
+        ledger.nameRefresh,
+        provider,
+      );
+    },
     restart,
     retainApprovals,
     independentOwnerIntake,
@@ -429,6 +491,40 @@ export async function bucketProvisioningFixture(
     /** Advance only the disposable ledger clock and the evidence time supplied from it. */
     advanceClock(milliseconds: number) {
       clockOffset += milliseconds;
+    },
+    /** Hold the dispatch table until a real reservation is waiting to insert. */
+    async blockNameRefreshDispatch() {
+      const client = await installer.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query(
+          "LOCK TABLE berth_bucket.name_refresh_request IN SHARE MODE",
+        );
+      } catch (error) {
+        client.release(true);
+        throw error;
+      }
+      return {
+        async waitUntilBlocked() {
+          const cutoff = performance.now() + 2000;
+          while (performance.now() < cutoff) {
+            const waiting = await client.query(
+              `SELECT FROM pg_locks WHERE relation = 'berth_bucket.name_refresh_request'::regclass
+                AND mode = 'RowExclusiveLock' AND NOT granted`,
+            );
+            if (waiting.rowCount) return;
+            await delay(5);
+          }
+          throw Error("Synthetic dispatch never waited for the database lock");
+        },
+        async release() {
+          try {
+            await client.query("ROLLBACK");
+          } finally {
+            client.release();
+          }
+        },
+      };
     },
     /** Inspect retained provider receipts through the disposable database administrator. */
     async teardownReceipts(operation: string) {
@@ -438,6 +534,15 @@ export async function bucketProvisioningFixture(
         [operation],
       );
       return rows;
+    },
+    /** Inspect retained refresh receipt metadata through the disposable administrator. */
+    async nameRefreshReceipts(attempt: string) {
+      const { rows } = await installer.query<{ receipt: NameRefreshReceipt }>(
+        `SELECT receipt FROM berth_bucket.name_refresh_request
+          WHERE attempt = $1 AND receipt IS NOT NULL ORDER BY step`,
+        [attempt],
+      );
+      return rows.map(({ receipt }) => receipt);
     },
     /** Exercise the independent login directly against attempted scheduled writes. */
     tryIndependentWrite(text: string) {
