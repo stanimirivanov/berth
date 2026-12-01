@@ -223,7 +223,7 @@ function requestHeadroom(
       );
 }
 
-/** Combine the saved external accounting view with all durable managed-operation activity. */
+/** Combine current retained external evidence, or local fixture evidence, with durable managed activity. */
 export function combineRequestActivity(
   source: ReviewEvidence,
   activity: RequestActivity,
@@ -285,15 +285,19 @@ export function cleanupReserveStatus(evidence: ReviewEvidence, now: number) {
     Infinity,
     evidence.externalRequestObservedAt,
   );
-  if (coverage.status !== "current") return "unknown";
+  if (
+    coverage.status !== "current" ||
+    activity.activeReserves.some(
+      ({ kind }) => kind !== "cleanup" && kind !== "other",
+    )
+  )
+    return "unknown";
   if (activity.activeReserves.some(({ kind }) => kind === "cleanup"))
     return "active";
-  return activity.activeReserves.every(({ kind }) => kind === "other")
-    ? Math.min(
-        Date.parse(coverage.expiresAt),
-        Date.parse(usagePeriod(now).periodEnd),
-      )
-    : "unknown";
+  return Math.min(
+    Date.parse(coverage.expiresAt),
+    Date.parse(usagePeriod(now).periodEnd),
+  );
 }
 
 /** Allow a normal Verify request only beyond all existing holds. */

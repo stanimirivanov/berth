@@ -130,6 +130,12 @@ BEGIN
 END
 $$;
 
+CREATE TYPE berth_request_activity.dispatch_input AS (
+  id text, reserve text, "dispatchedAt" timestamptz, "chargedAt" timestamptz, "notDispatched" boolean
+);
+CREATE TYPE berth_request_activity.reserve_input AS (id text, requests integer, kind text);
+REVOKE ALL ON TYPE berth_request_activity.dispatch_input, berth_request_activity.reserve_input FROM PUBLIC;
+
 -- The importer can replace a complete normalized snapshot, under the owner inventory and hold lock.
 CREATE FUNCTION berth_request_activity.publish(
   p_tenancy text, p_source text, p_revision bigint, p_observed_at timestamptz,
@@ -172,23 +178,21 @@ BEGIN
 
   -- Normalize times and identify conflicts before replacing the prior snapshot.
   SELECT EXISTS (
-    SELECT FROM jsonb_to_recordset(p_dispatches) d(
-      id text, reserve text, "dispatchedAt" timestamptz, "chargedAt" timestamptz, "notDispatched" boolean)
+    SELECT FROM jsonb_populate_recordset(NULL::berth_request_activity.dispatch_input, p_dispatches) d
     GROUP BY id HAVING count(DISTINCT (reserve, "dispatchedAt", "chargedAt", COALESCE("notDispatched", false))) > 1
   ) OR EXISTS (
-    SELECT FROM jsonb_to_recordset(p_reserves) r(id text, requests integer, kind text)
+    SELECT FROM jsonb_populate_recordset(NULL::berth_request_activity.reserve_input, p_reserves) r
     GROUP BY id HAVING count(DISTINCT (requests, kind)) > 1
   ) INTO clashes;
   IF EXISTS (
-    SELECT FROM jsonb_to_recordset(p_dispatches) d(
-      id text, reserve text, "dispatchedAt" timestamptz, "chargedAt" timestamptz, "notDispatched" boolean)
+    SELECT FROM jsonb_populate_recordset(NULL::berth_request_activity.dispatch_input, p_dispatches) d
     WHERE id IS NULL OR id !~ '^[A-Za-z0-9_-]{1,128}$'
       OR reserve !~ '^[A-Za-z0-9_-]{1,128}$'
       OR "dispatchedAt" IS NULL OR NOT isfinite("dispatchedAt") OR "dispatchedAt" > p_observed_at
       OR NOT isfinite("chargedAt") OR "chargedAt" NOT BETWEEN "dispatchedAt" AND p_observed_at
       OR "notDispatched" IS TRUE AND "chargedAt" IS NOT NULL
   ) OR EXISTS (
-    SELECT FROM jsonb_to_recordset(p_reserves) r(id text, requests integer, kind text)
+    SELECT FROM jsonb_populate_recordset(NULL::berth_request_activity.reserve_input, p_reserves) r
     WHERE id IS NULL OR id !~ '^[A-Za-z0-9_-]{1,128}$'
       OR requests IS NULL OR requests NOT BETWEEN 1 AND 50000 OR kind NOT IN ('cleanup', 'other')
   ) THEN RAISE EXCEPTION 'Invalid normalized request facts'; END IF;
@@ -196,7 +200,7 @@ BEGIN
   -- Carry prior uncertainty, current-month charges and debits against a still-held reserve.
   IF EXISTS (
     WITH active AS MATERIALIZED (
-      SELECT id FROM jsonb_to_recordset(p_reserves) r(id text)
+      SELECT id FROM jsonb_populate_recordset(NULL::berth_request_activity.reserve_input, p_reserves) r
       UNION
       SELECT id FROM berth_request_activity.reserve WHERE tenancy = p_tenancy AND source <> p_source
       UNION
@@ -206,16 +210,18 @@ BEGIN
       AND (d.charged_at IS NULL AND NOT d.not_dispatched
         OR d.charged_at >= date_trunc('month', p_observed_at, 'UTC')
         OR d.reserve IN (SELECT id FROM active))
-      AND NOT EXISTS (SELECT FROM jsonb_to_recordset(p_dispatches) replacement(id text) WHERE replacement.id = d.id)
+      AND NOT EXISTS (
+        SELECT FROM jsonb_populate_recordset(NULL::berth_request_activity.dispatch_input, p_dispatches) replacement
+        WHERE replacement.id = d.id
+      )
   ) THEN RAISE EXCEPTION 'Revision omitted retained request activity'; END IF;
 
   SELECT correction_revision = p_revision AND correction_fingerprint = fingerprint INTO correction
     FROM berth_request_activity.source WHERE (tenancy, id) = (p_tenancy, p_source);
   IF correction IS NOT TRUE AND NOT clashes AND (
     EXISTS (
-      SELECT FROM berth_request_activity.dispatch d JOIN jsonb_to_recordset(p_dispatches) replacement(
-        id text, reserve text, "dispatchedAt" timestamptz, "chargedAt" timestamptz, "notDispatched" boolean)
-        USING (id)
+      SELECT FROM berth_request_activity.dispatch d
+      JOIN jsonb_populate_recordset(NULL::berth_request_activity.dispatch_input, p_dispatches) replacement USING (id)
       WHERE (d.tenancy, d.source) = (p_tenancy, p_source)
         AND (d.reserve, d.dispatched_at, d.charged_at, d.not_dispatched) IS DISTINCT FROM
           (replacement.reserve, replacement."dispatchedAt", replacement."chargedAt",
@@ -223,7 +229,7 @@ BEGIN
     ) OR EXISTS (
       SELECT FROM berth_request_activity.reserve r
       WHERE (r.tenancy, r.source) = (p_tenancy, p_source) AND NOT EXISTS (
-        SELECT FROM jsonb_to_recordset(p_reserves) replacement(id text, requests integer, kind text)
+        SELECT FROM jsonb_populate_recordset(NULL::berth_request_activity.reserve_input, p_reserves) replacement
         WHERE replacement.id = r.id AND (replacement.requests, replacement.kind)
           IS NOT DISTINCT FROM (r.requests, r.kind))
     )
@@ -240,11 +246,10 @@ BEGIN
   DELETE FROM berth_request_activity.reserve WHERE (tenancy, source) = (p_tenancy, p_source);
   INSERT INTO berth_request_activity.dispatch
     SELECT DISTINCT p_tenancy, p_source, id, reserve, "dispatchedAt", "chargedAt", COALESCE("notDispatched", false)
-    FROM jsonb_to_recordset(p_dispatches) d(
-      id text, reserve text, "dispatchedAt" timestamptz, "chargedAt" timestamptz, "notDispatched" boolean);
+    FROM jsonb_populate_recordset(NULL::berth_request_activity.dispatch_input, p_dispatches) d;
   INSERT INTO berth_request_activity.reserve
     SELECT DISTINCT p_tenancy, p_source, id, requests, kind
-    FROM jsonb_to_recordset(p_reserves) r(id text, requests integer, kind text);
+    FROM jsonb_populate_recordset(NULL::berth_request_activity.reserve_input, p_reserves) r;
   RETURN 'published';
 END
 $$;
@@ -413,36 +418,36 @@ BEGIN
 
   WITH legacy AS MATERIALIZED (
     SELECT * FROM berth_request_activity.legacy(p_tenancy, p_now)
-  ), raw_reserves AS (
+  ), reserves AS MATERIALIZED (
     SELECT id, requests, kind FROM berth_request_activity.reserve WHERE tenancy = p_tenancy
-    UNION ALL
+    UNION
     SELECT id, requests, kind FROM legacy WHERE requests IS NOT NULL
     LIMIT 100001
-  ), reserves AS (
-    SELECT DISTINCT * FROM raw_reserves
-  ), raw_dispatches AS (
+  ), raw_dispatches AS NOT MATERIALIZED (
     SELECT id, reserve, dispatched_at, charged_at, not_dispatched
     FROM berth_request_activity.dispatch WHERE tenancy = p_tenancy
     UNION ALL
     SELECT l.id, l.reserve, l.dispatched_at, c.charged_at, l.not_dispatched OR COALESCE(c.not_dispatched, false)
     FROM legacy l LEFT JOIN berth_request_activity.local_resolution c ON (c.tenancy, c.id) = (p_tenancy, l.id)
     WHERE l.requests IS NULL
-    LIMIT 100001
-  ), dispatches AS (
+  ), dispatches AS MATERIALIZED (
     SELECT DISTINCT d.* FROM raw_dispatches d
     LEFT JOIN (SELECT DISTINCT id FROM reserves) r ON r.id = d.reserve
     WHERE d.charged_at >= period_start OR (d.charged_at IS NULL AND NOT d.not_dispatched) OR r.id IS NOT NULL
+    LIMIT 100001
   ), debits AS (
     SELECT reserve, count(*) AS used FROM dispatches WHERE reserve IS NOT NULL GROUP BY reserve
   )
   SELECT CASE WHEN
       (SELECT count(*) FROM legacy) > 100000 OR EXISTS (SELECT FROM legacy WHERE id IS NULL)
-      OR EXISTS (SELECT FROM raw_dispatches WHERE charged_at > p_now OR charged_at IS NOT NULL AND not_dispatched)
-      OR (SELECT count(*) FROM raw_reserves) > 100000 OR (SELECT count(*) FROM raw_dispatches) > 100000
+      OR EXISTS (SELECT FROM dispatches WHERE charged_at > p_now OR charged_at IS NOT NULL AND not_dispatched)
+      OR (SELECT count(*) FROM reserves) > 100000 OR (SELECT count(*) FROM dispatches) > 100000
       OR EXISTS (SELECT FROM reserves GROUP BY id HAVING count(*) > 1)
       OR EXISTS (
-        SELECT FROM (SELECT DISTINCT * FROM raw_dispatches) d JOIN (SELECT DISTINCT id FROM dispatches) relevant USING (id)
-        GROUP BY d.id HAVING count(*) > 1
+        -- A relevant dispatch identity must agree even with copies that would otherwise age out.
+        SELECT FROM dispatches d JOIN raw_dispatches copy USING (id)
+        WHERE (d.reserve, d.dispatched_at, d.charged_at, d.not_dispatched) IS DISTINCT FROM
+          (copy.reserve, copy.dispatched_at, copy.charged_at, copy.not_dispatched)
       )
       OR EXISTS (SELECT FROM reserves r JOIN debits d ON d.reserve = r.id WHERE r.requests < d.used)
     THEN NULL ELSE jsonb_build_object(
@@ -472,6 +477,13 @@ BEGIN
        "ownerRunsStopped":true,"inventoryComplete":true,"reservesVerified":true}'::jsonb
      OR berth_request_activity.facts(p_tenancy, date_trunc('milliseconds', now_at)) IS NULL
   THEN RAISE EXCEPTION 'Cutover evidence incomplete'; END IF;
+  IF EXISTS (
+    SELECT FROM berth_request_activity.revision WHERE tenancy = p_tenancy AND published_at > p_checked_at
+  ) OR EXISTS (
+    SELECT FROM berth_request_activity.source WHERE tenancy = p_tenancy AND closed_at > p_checked_at
+  ) OR EXISTS (
+    SELECT FROM berth_request_activity.local_resolution WHERE tenancy = p_tenancy AND observed_at > p_checked_at
+  ) THEN RAISE EXCEPTION 'Attestation predates current request activity evidence'; END IF;
   UPDATE berth_request_activity.authority SET held = false, attested_at = p_checked_at, checks = p_checks
     WHERE tenancy = p_tenancy AND p_checked_at >= held_at;
   IF NOT FOUND THEN RAISE EXCEPTION 'Attestation predates the admission hold'; END IF;

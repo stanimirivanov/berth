@@ -432,14 +432,32 @@ export async function managedHostingFixture(includeLegacy = false) {
   const credentials = fixtureCredentials();
   const owner = fixtureCredentials();
   const wire = managedWire(credentials.publicKey, owner.publicKey);
-  /** Constrain intercepted database connections to the explicit disposable fixture. */
-  const database = (config: HostedPostgresConfig) =>
-    new Client({
+  const pendingWork = new Set<Promise<void>>();
+  let drained = false;
+
+  /** A Pages abort may release its caller before the underlying managed work settles. */
+  function trackWork<T>(work: Promise<T>): Promise<T> {
+    const finished = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    pendingWork.add(finished);
+    void finished.then(() => pendingWork.delete(finished));
+    return work;
+  }
+
+  /** Constrain intercepted drivers to the loopback fixture and track their actual lifetime. */
+  const database = (config: HostedPostgresConfig) => {
+    if (drained) throw Error("Managed fixture is closed");
+    const client = new Client({
       ...config,
       ...local,
       ssl: false,
       enableChannelBinding: false,
     });
+    void trackWork(new Promise<void>((resolve) => client.once("end", resolve)));
+    return client;
+  };
   const openedAt = Date.now() - 100;
   const observedAt = new Date(openedAt).toISOString();
   const saved = await bucketReviewFixtureReader.read(
@@ -520,10 +538,10 @@ export async function managedHostingFixture(includeLegacy = false) {
   }
 
   /** Supply dates and all writer checks through the owner-only cutover entry point. */
-  async function attestActivity(checks = cutoverChecks) {
+  async function attestActivity(checks = cutoverChecks, checkedAt?: string) {
     await admin.query(
-      "SELECT berth_request_activity.attest($1, clock_timestamp(), $2)",
-      [scope.tenancy, checks],
+      "SELECT berth_request_activity.attest($1, COALESCE($3::timestamptz, clock_timestamp()), $2)",
+      [scope.tenancy, checks, checkedAt],
     );
   }
 
@@ -589,10 +607,11 @@ export async function managedHostingFixture(includeLegacy = false) {
     restart(
       overrides: Partial<Record<keyof typeof env, string | undefined>> = {},
     ) {
-      return managedBucketHost(
+      const host = managedBucketHost(
         { ...env, ...overrides },
         { database, oci: wire.fetcher },
       );
+      return { fetch: (request: Request) => trackWork(host.fetch(request)) };
     },
     independentOwnerProvider() {
       const signer = storageEvidenceSigner(
@@ -623,6 +642,8 @@ export async function managedHostingFixture(includeLegacy = false) {
     admin,
     async close() {
       try {
+        while (pendingWork.size > 0) await Promise.all(pendingWork);
+        drained = true;
         await clean();
       } finally {
         await admin.end();

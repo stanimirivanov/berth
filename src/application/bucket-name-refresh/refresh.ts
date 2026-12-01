@@ -79,7 +79,10 @@ export function bucketNameRefresh(
     }
     if (requests.status === "stale") return "headroom-stale";
     if (mode === "standard") return "headroom-unknown";
-    if (activity.activeReserves.some(({ kind }) => kind === "cleanup"))
+    if (
+      activity.external === undefined &&
+      activity.activeReserves.some(({ kind }) => kind === "cleanup")
+    )
       return "cleanup-reserve-active";
     const cleanup = cleanupReserveStatus(current, now);
     if (cleanup === "active") return "cleanup-reserve-active";

@@ -17,7 +17,7 @@ export interface BucketDispatch {
   id: string;
   /** The active or historical reserve that already funded the dispatch, if present. */
   reserve?: string;
-  /** Null means accounting is unresolved even if the original dispatch preceded the meter cutoff. */
+  /** Null records an unresolved charge or a saved non-dispatch disposition. */
   chargedAt: string | null;
   /** Proof of a debit that consumed reserve capacity without a possible provider call. */
   notDispatched?: true;

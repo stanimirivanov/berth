@@ -43,6 +43,9 @@ export const activeBucketTeardown = `SELECT 1 FROM berth_bucket.teardown t
 export function postgresBucketTeardown(
   scope: BucketScope,
   transaction: <T>(work: (sql: BucketDatabase) => Promise<T>) => Promise<T>,
+  dispatchTransaction: <T>(
+    work: (sql: BucketDatabase) => Promise<T>,
+  ) => Promise<T | null>,
   removalTransaction: <T>(
     work: (sql: BucketDatabase) => Promise<T>,
   ) => Promise<T>,
@@ -148,8 +151,7 @@ export function postgresBucketTeardown(
     },
     /** Claim one approved teardown and consume the delivery before beginning inspection. */
     claim(delivery) {
-      return transaction(async (sql) => {
-        if (!(await admissionOpen(sql))) return null;
+      return dispatchTransaction(async (sql) => {
         const { rows } = await sql.query<{
           id: string;
           name: string;
@@ -191,8 +193,7 @@ export function postgresBucketTeardown(
     /** A durable ordered reservation precedes each single provider call, including DELETE. */
     reserve(claim, step) {
       const order = teardownSteps.indexOf(step);
-      return transaction(async (sql) => {
-        if (!(await admissionOpen(sql))) return null;
+      return dispatchTransaction(async (sql) => {
         const result = await sql.query<{ remaining: number }>(
           `WITH allowed AS (
              UPDATE berth_bucket.teardown t SET

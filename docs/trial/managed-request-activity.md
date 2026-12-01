@@ -62,7 +62,8 @@ separate live release decision.
    `executorRoutesStopped`, `retryChecksStopped`, `continuationsStopped`,
    `ownerRunsStopped`, `inventoryComplete`, and `reservesVerified`, each
    explicitly `true`. PostgreSQL requires that the check is within 15 minutes,
-   follows the last hold, and accompanies complete evidence in the current UTC
+   follows the last hold and the latest evidence publications, closures and
+   local resolutions, and accompanies complete evidence in the current UTC
    month. Only proceed with the managed candidate and its request-activity
    grants once the applicable release gates are satisfied.
 
