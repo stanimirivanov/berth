@@ -1833,7 +1833,37 @@ test("exact terminal proof resumes before the original cutoff without a fresh ap
     creationCutoff: original.expiresAt,
     expiresAt: original.expiresAt,
   });
+  let refreshStarted = false;
+  const raced = fixture.restart({
+    async beforeReservation(claim) {
+      assert.ok(claim.retry);
+      assert.equal(
+        (await fixture.nameRefresh().start("owner-retry-pause", "standard"))
+          .kind,
+        "accepted",
+      );
+      refreshStarted = true;
+    },
+  });
+  assert.equal(
+    (await (await raced.schedule.fetch(bucketScheduleRequest())).json()).phase,
+    "idle",
+  );
+  assert.equal(refreshStarted, true);
   const restarted = fixture.restart();
+  assert.equal(
+    (await (await restarted.schedule.fetch(bucketScheduleRequest())).json())
+      .phase,
+    "idle",
+  );
+  assert.deepEqual(
+    await (
+      await restarted.api.fetch(retryRequest(`${path}/continuation`, session))
+    ).json(),
+    phase,
+  );
+  fixture.advanceClock(10 * 60_000 + 1);
+
   assert.equal(
     (await (await restarted.schedule.fetch(bucketScheduleRequest())).json())
       .phase,
@@ -3441,7 +3471,7 @@ test("concurrent name refreshes can reserve the exact listing count only once in
         coverage: "complete",
         nextPage: null,
         receipt: {
-          requestId: "budget-listing",
+          requestId: `budget-listing/${compartment}`,
           observedAt: new Date(fixture.now()).toISOString(),
         },
         names: [],

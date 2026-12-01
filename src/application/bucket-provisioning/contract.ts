@@ -44,6 +44,8 @@ export interface ScopedBucketReviewEvidence extends ReviewEvidence {
 /** Read saved name and allowance evidence without issuing provider requests. */
 export interface ScopedBucketReviewReader {
   read(name: string, now: number): Promise<ScopedBucketReviewEvidence>;
+  /** Read the allowances used to verify an already identified instance. */
+  readVerification?(name: string, now: number): Promise<ReviewEvidence>;
 }
 
 /** Exact target of a single managed instance. The instance is also the ownership marker. */
@@ -236,7 +238,10 @@ export interface ProvisioningStore {
   ): Promise<T>;
   /** Withdraw the selected queued approval only while no create may have been sent. */
   cancel(operation: string): Promise<boolean>;
-  claim(delivery: string): Promise<BucketClaim | null>;
+  claim(
+    delivery: string,
+    priority?: "reconciliation",
+  ): Promise<BucketClaim | null>;
   reserve(
     claim: BucketClaim,
     qualifies: QualifyCreation,

@@ -37,7 +37,7 @@ invocation and has no Pages route.
 
 ## Private bindings and roles
 
-Use versions 014 through 023 of the migrations relevant to this application, in
+Use versions 014 through 025 of the migrations relevant to this application, in
 order. The separate OCI allowance collector and owner evidence writer retain
 their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
@@ -48,10 +48,19 @@ relation grants on connection. Keep grant options off the managed schema,
 relation, column and snapshot privileges. If Neon supplies `DATABASE_URL` or `DATABASE_URL_UNPOOLED`, either
 must match the validated writer binding.
 
+For a managed upgrade, disable the trigger before applying migration
+`024_bucket_name_refresh.sql` and the managed access grants in
+`025_managed_bucket_name_refresh_access.sql`. Switch the managed Function and
+independent owner intake command to the matching candidate before re-enabling
+managed access. The old versions reject the expanded grant set. If rollback
+requires the older managed versions, revoke the refresh table grants introduced
+by migration 025 while preserving the refresh evidence and shared delivery
+receipts. The separately staged read-only release uses its own logins.
+
 | Neon binding | Capability |
 | --- | --- |
-| `BERTH_MANAGED_READ_DATABASE_URL` | `berth_bucket_reader` projects read-only History and Inventory. |
-| `BERTH_MANAGED_WRITE_DATABASE_URL` | `berth_bucket_writer` records reviews, approvals, cancellations, observations, claims and request reservations. |
+| `BERTH_MANAGED_READ_DATABASE_URL` | `berth_bucket_reader` projects read-only History, Inventory and owner refresh status. |
+| `BERTH_MANAGED_WRITE_DATABASE_URL` | `berth_bucket_writer` records reviews, approvals, cancellations, observations, refreshes, claims and request reservations. |
 | `BERTH_MANAGED_SETTLEMENT_DATABASE_URL` | `berth_bucket_settlement` finalizes hosted teardown and its receipts. |
 | `BERTH_MANAGED_ALLOWANCE_DATABASE_URL` | `berth_bucket_allowance_reader` executes the retained snapshot reader. |
 | `BERTH_MANAGED_READ_TOKEN`, `BERTH_MANAGED_ACTION_TOKEN` | Distinct service tokens for read and action requests. |
@@ -60,18 +69,24 @@ must match the validated writer binding.
 | `BERTH_OCI_TENANCY`, `BERTH_OCI_NAMESPACE`, `BERTH_OCI_REGION`, `BERTH_OCI_COMPARTMENT` | Exact tenancy, namespace, home region and managed compartment. |
 | `BERTH_OCI_USER`, `BERTH_OCI_KEY`, `BERTH_OCI_FINGERPRINT` | Scoped service signer with matching RSA key and fingerprint. |
 | `BERTH_OCI_FREE_PLAN_EVIDENCE` | Dated account evidence with `tenancy`, `region`, `plan` (`always-free-only`) and `observedAt`. |
-| `BERTH_MANAGED_NAME_EVIDENCE`, `BERTH_MANAGED_REQUEST_ACTIVITY` | Dated, complete name and request-accounting evidence for this scope. |
+| `BERTH_MANAGED_REQUEST_ACTIVITY` | Dated external request-accounting evidence for the configured tenancy. |
 
-The name binding records the saved `scope`, the authenticated `discovery` receipt
-for the full compartment list including the tenancy root, and `pages` with one
-terminal authenticated ListBuckets receipt per compartment. Discovery carries its
-own tenancy and home region plus `compartments`. Each page carries tenancy,
-region, namespace, compartment and
-`names`. A receipt carries `source` (`oci-list-compartments` or
-`oci-list-buckets`), `requestId`, `observedAt`, `status` (200), `coverage`
-(`complete`) and `nextPage` (null). Use canonical UTC timestamps. Provide all
-compartments and their complete listings for the namespace. Any gaps, stale
-observations, continuation tokens or scope mismatches block name qualification.
+Owner refreshes start when the managed Pages route receives
+`POST /api/inventory/bucket-name-refresh` with `requestId` and `mode` (either
+`standard` or `diagnostic`). Reuse the same request ID when retrying the same
+owner intent. The response gives the durable attempt ID or the specific
+admission reason. `GET` on the same path returns the latest saved status, or the
+saved attempt matching `?id=...`. It exposes coverage counts, timestamps and
+a bounded gap code. Allowance and name evidence stay in the application
+ledgers. Current name qualification begins Unknown and uses the latest fresh,
+complete refresh. Saved plans retain their original per-name evidence.
+
+Each attested delivery gives eligible teardown and read reconciliation priority,
+then advances a pending refresh by at most one signed request. Discovery
+starts at the tenancy root and accepts one terminal hierarchy page. The root
+and all active compartments require one terminal bucket listing each in the
+configured home-region namespace, with eight total dispatches at most.
+A denied, paginated, invalid or timed-out reply leaves coverage incomplete.
 
 The request activity binding uses the `retained-tenant-ledgers` source, tenancy,
 `coverage` (`complete`), `observedAt`, UTC `periodStart`, and `dispatches` and
@@ -114,15 +129,18 @@ before retrying if acknowledgement is uncertain.
 
 ## Release gates and fallback
 
-Keep the trigger disabled until an authorized exercise establishes the actual
-gateway attestation, confirms all scoped database and OCI access, and supplies
-fresh qualified account, name, storage and request evidence. The local candidate
-takes saved name and retained activity bindings. The local tests build name
-evidence from signed, intercepted reads of a complete synthetic tenancy. Live
-collection and refresh of complete authenticated compartment discovery, namespace
-listings and request activity for the exact tenancy and home region are #210
-prerequisites, along with current hosting headroom and independent owner access. Review the gateway's
-treatment of the schedule attestation header before allowing real dispatch.
+Keep the trigger disabled until a separately authorized exercise establishes
+the actual gateway attestation, confirms the exact database and OCI access,
+and verifies fresh eligible account, storage and request evidence. Before
+routine hosted use, verify that the configured managed signer can discover
+the whole compartment tree from the home-region tenancy root and list the
+configured namespace in the root and every active compartment. Qualify those
+reads with the durable refresh, including terminal-page and receipt validation.
+The disposable signed fixture verifies the wire contract. The signer grants
+and current hosting headroom require separate live evidence under #210.
+Independently verify owner cleanup access and maintain a durable external
+request-activity source before routine use. Review the gateway's treatment of
+the schedule attestation header before allowing real dispatch.
 Qualify one provision and a separately approved teardown with the owner computer
 offline throughout each hosted operation. Keep the 160 normal and 40 protected
 request bounds and the seven-request teardown cap.

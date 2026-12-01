@@ -1,5 +1,12 @@
 import { boundedJson, fetchUntilAborted } from "../../src/http/bounded-json.js";
 import {
+  bucketNameRefreshPath,
+  decodeNameRefreshRequest,
+  decodeNameRefreshStart,
+  decodeNameRefreshStatus,
+  readNameRefreshId,
+} from "../contracts/bucket-name-refresh.js";
+import {
   decodeBucketApproval,
   decodeBucketCancellation,
   decodeBucketReview,
@@ -117,15 +124,19 @@ async function bucketAction(
   upstream: typeof fetch,
 ) {
   const action = actionRoutes.get(url.pathname);
-  const method = action ? "POST" : "GET";
-  if (request.method !== method) {
-    return reply({ error: "method-not-allowed" }, 405, { allow: method });
+  const refresh = url.pathname === bucketNameRefreshPath;
+  const post = request.method === "POST";
+  const method = refresh ? request.method : action ? "POST" : "GET";
+  if (request.method !== method || (refresh && !post && method !== "GET")) {
+    return reply({ error: "method-not-allowed" }, 405, {
+      allow: refresh ? "GET, POST" : method,
+    });
   }
   const originHeader = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
   if (
     url.origin !== site.origin ||
-    (action
+    (post
       ? originHeader !== site.origin
       : originHeader !== null && originHeader !== site.origin) ||
     (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none")
@@ -140,7 +151,8 @@ async function bucketAction(
     return reply({ error: "unauthorized" }, 401);
   }
   let id: string | undefined;
-  if (action) {
+  let payload: string | undefined;
+  if (post) {
     try {
       if (
         url.search ||
@@ -150,26 +162,43 @@ async function bucketAction(
       const body = await boundedJson(
         request.body,
         AbortSignal.any([request.signal, AbortSignal.timeout(1000)]),
-        128,
+        refresh ? 256 : 128,
       );
-      if (
-        !body ||
-        typeof body !== "object" ||
-        Array.isArray(body) ||
-        Object.keys(body).length !== 1
-      )
-        throw Error();
-      const value = (body as Record<string, unknown>)[action.field];
-      if (
-        typeof value !== "string" ||
-        !(action.field === "instance"
-          ? isInventoryCursor(value)
-          : isOperationId(value))
-      )
-        throw Error();
-      id = value;
+      if (refresh) {
+        payload = JSON.stringify(decodeNameRefreshRequest(body));
+      } else {
+        if (
+          !action ||
+          !body ||
+          typeof body !== "object" ||
+          Array.isArray(body) ||
+          Object.keys(body).length !== 1
+        )
+          throw Error();
+        const value = (body as Record<string, unknown>)[action.field];
+        if (
+          typeof value !== "string" ||
+          !(action.field === "instance"
+            ? isInventoryCursor(value)
+            : isOperationId(value))
+        )
+          throw Error();
+        id = value;
+        payload = JSON.stringify({ [action.field]: value });
+      }
     } catch {
-      return reply({ kind: "rejected" }, 400);
+      return reply(
+        refresh
+          ? { kind: "rejected", reason: "invalid-request" }
+          : { kind: "rejected" },
+        400,
+      );
+    }
+  } else if (refresh) {
+    try {
+      id = readNameRefreshId(url);
+    } catch {
+      return reply({ error: "invalid-refresh-id" }, 400);
     }
   } else {
     id = readBucketReviewName(url) ?? undefined;
@@ -184,17 +213,19 @@ async function bucketAction(
       headers: {
         accept: "application/json",
         authorization: `Bearer ${keys.action}`,
-        ...(action
+        ...(post
           ? { origin: target.origin, "content-type": "application/json" }
           : {}),
       },
-      ...(action ? { body: JSON.stringify({ [action.field]: id }) } : {}),
+      ...(payload === undefined ? {} : { body: payload }),
       cache: "no-store",
       redirect: "manual",
       signal,
     }),
   );
   try {
+    if (refresh && post && response.status === 400)
+      return reply({ kind: "rejected", reason: "invalid-request" }, 400);
     if (action && [400, 409].includes(response.status)) {
       return reply({ kind: "rejected" }, response.status);
     }
@@ -206,7 +237,19 @@ async function bucketAction(
       ) {
         throw Error("Invalid managed response type");
       }
-      const value = await boundedJson(response.body, signal, 128 * 1024);
+      const value = await boundedJson(
+        response.body,
+        signal,
+        refresh ? 4096 : 128 * 1024,
+      );
+      if (refresh)
+        return reply(
+          post
+            ? decodeNameRefreshStart(value)
+            : decodeNameRefreshStatus(value, id),
+          200,
+        );
+      if (id === undefined) throw Error("Missing bucket action identity");
       const result = action
         ? action.decode(value, id)
         : decodeBucketReview(value, id);
@@ -243,7 +286,11 @@ export async function managedProxy(
     }
     const url = new URL(request.url);
     const path = url.pathname;
-    if (path === bucketReviewPath || actionRoutes.has(path)) {
+    if (
+      path === bucketReviewPath ||
+      path === bucketNameRefreshPath ||
+      actionRoutes.has(path)
+    ) {
       return await bucketAction(request, url, site, target, keys, upstream);
     }
     const read = {

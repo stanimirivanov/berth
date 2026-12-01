@@ -296,14 +296,14 @@ export function postgresBucketNameRefresh(
         const expired =
           row &&
           (expiredInTransaction.has(row.id) || (await expire(sql, row, now)));
+        if (!row || (row.phase !== "pending" && !expired)) return "idle";
         const admitted = await sql.query(
-          `INSERT INTO berth_bucket.name_refresh_delivery (tenancy, id)
+          `INSERT INTO berth_bucket.delivery (tenancy, id)
             VALUES ($1, $2) ON CONFLICT DO NOTHING`,
           [scope.tenancy, delivery],
         );
-        if (admitted.rowCount !== 1 || !row) return "idle";
+        if (admitted.rowCount !== 1) return "idle";
         if (expired) return "incomplete";
-        if (row.phase !== "pending") return "idle";
         if (row.pending_deadline !== null) return "idle";
         const compartment = row.compartments?.[row.covered] ?? null;
         const required = row.compartments
@@ -405,6 +405,12 @@ export function postgresBucketNameRefresh(
         const observed = Date.parse(result.receipt.observedAt);
         if (observed < sent || observed > now)
           return incomplete(sql, row.id, "invalid-reply");
+        const replay = await sql.query(
+          `SELECT FROM berth_bucket.name_refresh_request
+            WHERE attempt = $1 AND receipt->>'requestId' = $2`,
+          [dispatch.attempt, result.receipt.requestId],
+        );
+        if (replay.rowCount) return incomplete(sql, row.id, "invalid-reply");
         const observation = new Date(
           Math.min(observed, row.observed_at?.getTime() ?? observed),
         );

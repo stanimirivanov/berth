@@ -92,6 +92,8 @@ const runtimePackages = {
   "src/providers/oci/trial-object.ts": ["node:crypto", "node:stream"],
   "src/providers/oci/bucket.ts": ["alchemy", "effect"],
   "src/providers/oci/client.ts": ["oci-common", "oci-objectstorage"],
+  "src/providers/oci/response-receipt.ts": [],
+  "src/providers/oci/bucket-name-refresh.ts": ["oci-common"],
   "src/providers/oci/managed-teardown.ts": [],
   "src/providers/oci/managed-bucket.ts": [],
   "src/providers/oci/managed-request.ts": [],
@@ -153,8 +155,10 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   ],
   "src/managed-bucket/index.ts": ["src/managed-bucket/host.ts"],
   "src/managed-bucket/host.ts": [
+    "contracts/bucket-name-refresh.ts",
     "contracts/bucket-review-path.ts",
     "contracts/bucket-teardown.ts",
+    "src/application/bucket-name-refresh/refresh.ts",
     "src/application/bucket-provisioning/provisioning.ts",
     "src/application/bucket-provisioning/retry.ts",
     "src/application/bucket-provisioning/scheduled.ts",
@@ -166,6 +170,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/retry/api.ts",
     "src/managed-bucket/bindings.ts",
     "src/managed-bucket/evidence.ts",
+    "src/providers/oci/bucket-name-refresh.ts",
     "src/providers/oci/client.ts",
     "src/providers/oci/managed-bucket.ts",
     "src/providers/oci/managed-teardown.ts",
@@ -178,12 +183,10 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/oci-storage/contract.ts",
   ],
   "src/managed-bucket/evidence.ts": [
-    "contracts/bucket-review-path.ts",
     "contracts/oci-storage.ts",
+    "src/application/bucket-name-refresh/contract.ts",
     "src/application/bucket-provisioning/contract.ts",
-    "src/application/bucket-provisioning/owner-teardown-evidence.ts",
     "src/application/bucket-review/contract.ts",
-    "src/providers/oci/client.ts",
   ],
   "src/managed-bucket/owner-intake.ts": [
     "src/application/retained-trial-ledger/hosted-postgres.ts",
@@ -195,6 +198,13 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/retained-trial-ledger/hosted-postgres.ts",
     "src/storage/postgres/bucket-retry.ts",
   ],
+  "src/providers/oci/bucket-name-refresh.ts": [
+    "src/application/bucket-name-refresh/contract.ts",
+    "src/http/bounded-json.ts",
+    "src/providers/oci/client.ts",
+    "src/providers/oci/response-receipt.ts",
+  ],
+  "src/providers/oci/client.ts": ["src/providers/oci/response-receipt.ts"],
   "src/providers/oci/managed-bucket.ts": [
     "contracts/bucket-teardown.ts",
     "src/application/bucket-provisioning/contract.ts",
@@ -209,6 +219,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/providers/oci/client.ts",
   ],
   "src/application/bucket-name-refresh/contract.ts": [
+    "contracts/bucket-name-refresh.ts",
     "src/application/bucket-review/contract.ts",
     "src/application/oci-storage/contract.ts",
   ],
@@ -250,6 +261,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/oci-storage/contract.ts",
   ],
   "src/application/bucket-provisioning/scheduled.ts": [
+    "src/application/bucket-name-refresh/contract.ts",
     "src/application/bucket-provisioning/contract.ts",
     "src/application/bucket-provisioning/teardown.ts",
     "src/http/bounded-json.ts",
@@ -327,6 +339,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/retry/contract.ts",
   ],
   "src/application/bucket-review/api.ts": [
+    "contracts/bucket-name-refresh.ts",
     "contracts/bucket-review-path.ts",
     "contracts/bucket-review.ts",
     "contracts/bucket-teardown.ts",
@@ -360,6 +373,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   ],
   "src/providers/oci/storage-evidence.ts": [
     "src/providers/oci/monthly-usage-report.ts",
+    "src/providers/oci/response-receipt.ts",
     "src/application/oci-storage/contract.ts",
     "src/http/bounded-json.ts",
   ],
@@ -458,6 +472,7 @@ export function privatePath(name) {
 }
 
 const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
+  "contracts/bucket-name-refresh.ts": ["contracts/history-fields.js"],
   "contracts/bucket-review-path.ts": [],
   "contracts/bucket-review.ts": [
     "contracts/bucket-review-path.js",
@@ -475,6 +490,7 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
   ],
 });
 const wireReexports = /** @type {Record<string, string>} */ ({
+  "ui/contracts/bucket-name-refresh.ts": "contracts/bucket-name-refresh.js",
   "ui/contracts/bucket-review-path.ts": "contracts/bucket-review-path.js",
   "ui/contracts/bucket-review.ts": "contracts/bucket-review.js",
   "ui/contracts/bucket-teardown.ts": "contracts/bucket-teardown.js",
@@ -483,7 +499,7 @@ const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-name-refresh|bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions|tests\/fixture-pages))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;

@@ -57,7 +57,7 @@ as the fourth argument to `postgresBucketProvisioning`. Grant local roles
 access to `berth_bucket` and the refresh tables as follows.
 
 - The read connection selects from `name_refresh` and `name_refresh_request`.
-- The write connection selects from and inserts into the five refresh tables.
+- The write connection selects from and inserts into the four active refresh tables.
   It updates attempt progress on `name_refresh` and settlement metadata on
   `name_refresh_request`.
 - Settlement and independent removal select `id`, `tenancy`, `phase`,
@@ -66,5 +66,9 @@ access to `berth_bucket` and the refresh tables as follows.
   `phase`, `gap` and `names` on `name_refresh` to persist expiry under the lock.
 
 The [disposable fixture](../../tests/fixtures/bucket-provisioning.ts) shows
-the local grants. Hosted composition uses the default provisioning adapter
-and its migration 023 credentials.
+the local grants. Managed hosting uses migration 025 with the scope already
+configured for OCI bucket provisioning. It shares the managed delivery receipt
+across refresh, reconciliation, creation and teardown. Migration 025 folds
+earlier refresh delivery receipts into that shared table. See the [managed
+hosting procedure](../trial/managed-bucket-hosting.md) for role setup, release
+gates and rollback.

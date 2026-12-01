@@ -115,7 +115,7 @@ export function bucketProvisioning(
           review.access,
           review.tier,
           review.limits.cleanup,
-          current.bucket?.observedAt,
+          current.bucket?.refreshId ?? current.bucket?.observedAt,
           review.accountExpiresAt,
           meters.storage,
           meters.requests,
@@ -141,7 +141,9 @@ export function bucketProvisioning(
     now,
     activity,
   ) => {
-    const source = await evidenceReader.read(name, now);
+    const source = evidenceReader.readVerification
+      ? await evidenceReader.readVerification(name, now)
+      : await evidenceReader.read(name, now);
     if (
       source.target.tenancy !== scope.tenancy ||
       source.target.region !== scope.region

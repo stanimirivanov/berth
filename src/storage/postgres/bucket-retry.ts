@@ -83,6 +83,7 @@ interface RetryConnections {
   transaction<T>(work: (db: BucketDatabase) => Promise<T>): Promise<T>;
   readOnly<T>(work: (db: BucketDatabase) => Promise<T>): Promise<T>;
   expire(db: BucketDatabase): Promise<void>;
+  nameRefreshPending(db: BucketDatabase): Promise<boolean>;
   qualify(
     db: BucketDatabase,
     operation: string,
@@ -638,6 +639,7 @@ export function postgresBucketRetry(
     async claim(
       sql: BucketDatabase,
       leaseMs: number,
+      mayCreate: boolean,
     ): Promise<BucketClaim | null> {
       await expireRetry(sql);
       const { rows } = await sql.query<BucketClaim>(
@@ -647,10 +649,10 @@ export function postgresBucketRetry(
             AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
             AND o.state = 'uncertain' AND o.retry_verified_at IS NULL AND o.verification_resolved_at IS NULL
             AND o.retry_closed_at IS NULL AND o.removed_at IS NULL
-            AND a.phase IN ('queued','created') AND a.expires_at > clock_timestamp()
+            AND (a.phase = 'created' OR ($6 AND a.phase = 'queued')) AND a.expires_at > clock_timestamp()
             AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
           RETURNING o.id AS operation, o.lease, a.id AS retry`,
-        [...target, leaseMs],
+        [...target, leaseMs, mayCreate],
       );
       return rows[0] ?? null;
     },
@@ -667,6 +669,13 @@ export function postgresBucketRetry(
           (row.phase !== "queued" && row.phase !== "created")
         )
           return null;
+        if (row.phase === "queued" && (await access.nameRefreshPending(sql))) {
+          await sql.query(
+            "UPDATE berth_bucket.operation SET lease = NULL, lease_until = NULL WHERE id = $1 AND lease = $2",
+            [claim.operation, claim.lease],
+          );
+          return null;
+        }
         const qualification =
           row.phase === "queued"
             ? await currentQualification(sql, row, qualifies)

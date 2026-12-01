@@ -1,4 +1,20 @@
 import type {
+  NameRefreshGap,
+  NameRefreshMode,
+  NameRefreshRejection,
+  NameRefreshStart,
+  NameRefreshStatus,
+} from "../../../contracts/bucket-name-refresh.ts";
+
+export type {
+  NameRefreshGap,
+  NameRefreshMode,
+  NameRefreshRejection,
+  NameRefreshStart,
+  NameRefreshStatus,
+} from "../../../contracts/bucket-name-refresh.ts";
+
+import type {
   NameObservation,
   RequestActivity,
   ReviewEvidence,
@@ -14,58 +30,6 @@ export interface NameRefreshScope extends StorageTarget {
 export const nameRefreshWindowMs = 10 * 60_000;
 /** The tenancy root counts toward the maximum number of bucket listings. */
 export const nameRefreshListingLimit = 7;
-
-/** Diagnostic refresh is a distinct, deliberate owner request. */
-export type NameRefreshMode = "standard" | "diagnostic";
-
-/** An admission failure reports the applicable local gate. */
-export type NameRefreshRejection =
-  | "invalid-request"
-  | "account-unverified"
-  | "headroom-unknown"
-  | "headroom-stale"
-  | "insufficient-headroom"
-  | "diagnostic-headroom-known"
-  | "cleanup-unverified"
-  | "cleanup-reserve-active"
-  | "diagnostic-limit-reached"
-  | "evidence-unavailable";
-
-/** Explain incomplete coverage with bounded codes instead of provider error text. */
-export type NameRefreshGap =
-  | NameRefreshRejection
-  | "expired"
-  | "period-ended"
-  | "provider-timeout"
-  | "provider-failed"
-  | "invalid-reply"
-  | "wrong-scope"
-  | "paginated"
-  | "partial-coverage"
-  | "compartment-lifecycle-unverified"
-  | "listing-limit-exceeded";
-
-/** Identical owner request IDs replay the original durable decision. */
-export type NameRefreshStart =
-  | { kind: "accepted"; id: string }
-  | { kind: "rejected"; reason: NameRefreshRejection };
-
-/** Saved status is independent of OCI and contains no namespace-wide name list. */
-export interface NameRefreshStatus {
-  attempt: {
-    id: string;
-    mode: NameRefreshMode;
-    phase: "pending" | "complete" | "incomplete";
-    acceptedAt: string;
-    expiresAt: string;
-    dispatches: number;
-    required: number | null;
-    covered: number;
-    observedAt: string | null;
-    gap: NameRefreshGap | null;
-  } | null;
-  lastCompleteAt: string | null;
-}
 
 /** External evidence is read locally for the exact target at the tenancy ledger clock. */
 export type ReadNameRefreshEvidence = (

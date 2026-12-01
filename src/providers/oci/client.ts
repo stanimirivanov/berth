@@ -10,10 +10,12 @@ import {
   type responses,
 } from "oci-objectstorage";
 import {
+  boundedJson,
   discardBody,
   fetchUntilAborted,
   untilAborted,
 } from "../../http/bounded-json.ts";
+import { nameRefreshPageHeaders } from "./response-receipt.ts";
 
 /** Saved public intent; credentials and owner/admin identities never enter resource state. */
 export interface BucketIntent {
@@ -623,10 +625,17 @@ function interruptibleBody(
   });
 }
 
+/** Observe response provenance and raw JSON before the SDK normalizes either. */
+type NameRefreshPage = ReturnType<typeof nameRefreshPageHeaders> & {
+  items: unknown;
+};
+const nameRefreshRequestMs = 20_000;
+
 /**
  * Production single-send transport with cancellation covering response-body reads.
  * Only a preconstructed restricted signer is accepted, never owner credentials or
- * ambient config. Each call has at most five seconds and shares the execution abort.
+ * ambient config. The fixed refresh listing uses its durable execution cutoff with
+ * a 20-second ceiling. Other calls retain the five-second maximum.
  * Writes fail closed unless the caller supplies the ledger-derived creation deadline;
  * signing cannot extend that deadline. DELETE retains the cleanup window.
  */
@@ -638,6 +647,11 @@ export function boundedObjectSdk(
   creation: { creationDeadline: number; now?: () => number } = {
     creationDeadline: 0,
   },
+  refreshPage?: {
+    url: string;
+    started: number;
+    received?: NameRefreshPage;
+  },
 ) {
   if (!Number.isInteger(requestMs) || requestMs < 1 || requestMs > 5000)
     throw new BucketFailure("invalid-intent");
@@ -646,6 +660,7 @@ export function boundedObjectSdk(
     requestId: string | null;
     status: number;
   } | null = null;
+  let refreshed = false;
   const sdk = safeBucketSdk({
     /** Refuse redirects/other services and abort both headers and streamed body on deadline. */
     async send(request, forceExcludeBody) {
@@ -662,15 +677,25 @@ export function boundedObjectSdk(
           !url.pathname.startsWith("/n/")
         )
           throw Error("Target rejected");
+        if (refreshPage) {
+          if (
+            refreshed ||
+            request.method !== "GET" ||
+            url.href !== refreshPage.url
+          )
+            throw Error("Name refresh target rejected");
+          refreshed = true;
+        }
         const clock = creation.now ?? Date.now;
         const write = request.method === "POST" || request.method === "PUT";
         const remaining = creation.creationDeadline - clock();
         if (write && (!Number.isFinite(remaining) || remaining <= 0))
           throw Error("Creation deadline");
+        const timeout = refreshPage ? nameRefreshRequestMs : requestMs;
         const signal = AbortSignal.any([
           execution,
           AbortSignal.timeout(
-            write ? Math.min(requestMs, Math.ceil(remaining)) : requestMs,
+            write ? Math.min(timeout, Math.ceil(remaining)) : timeout,
           ),
         ]);
         signal.throwIfAborted();
@@ -709,9 +734,38 @@ export function boundedObjectSdk(
             headers: request.headers,
             signal,
             redirect: "error",
+            ...(refreshPage ? { cache: "no-store" } : {}),
             ...(body === undefined ? {} : { body }),
           });
         });
+        if (refreshPage && response.status === 200) {
+          const page: NameRefreshPage = {
+            ...nameRefreshPageHeaders(
+              response.headers,
+              refreshPage.started,
+              Date.now(),
+            ),
+            items: null,
+          };
+          refreshPage.received = page;
+          if (!page.receipt) {
+            discardBody(response.body);
+            return new Response("[]", { headers: response.headers });
+          }
+          // The SDK requests JSON through this method. Validate strict UTF-8,
+          // chunks and deadline and retain the original rows before it maps them.
+          return Object.assign(response, {
+            /** Keep unmodified rows for scope evidence while the SDK receives bounded JSON. */
+            async json() {
+              page.items = await boundedJson(
+                response.body,
+                signal,
+                managedBucketPageBytes,
+              );
+              return page.items;
+            },
+          });
+        }
         const managedBucketPage =
           request.method === "GET" &&
           /^[/]n[/][^/]+[/]b$/.test(url.pathname) &&
@@ -737,4 +791,42 @@ export function boundedObjectSdk(
     /** Recover private metadata from this SDK's most recent receipt-bearing HTTP response. */
     teardownReceipt: () => lastReceipt,
   });
+}
+
+/** Read the one exact ListBuckets page reserved by the durable name refresh. */
+export async function listNameRefreshBuckets(
+  target: { region: string; namespace: string; compartment: string },
+  signer: RequestSigner,
+  signal: AbortSignal,
+  fetcher: typeof fetch,
+) {
+  const endpoint = `https://objectstorage.${target.region}.oraclecloud.com`;
+  const url = new URL(`/n/${encodeURIComponent(target.namespace)}/b`, endpoint);
+  url.searchParams.set("compartmentId", target.compartment);
+  url.searchParams.set("limit", String(managedBucketPageLimit));
+  const page: { url: string; started: number; received?: NameRefreshPage } = {
+    url: url.href,
+    started: Date.now(),
+  };
+  const sdk = boundedObjectSdk(signer, signal, fetcher, 5000, undefined, page);
+  sdk.endpoint = endpoint;
+  try {
+    try {
+      await sdk.listBuckets({
+        namespaceName: target.namespace,
+        compartmentId: target.compartment,
+        limit: managedBucketPageLimit,
+        retryConfiguration: NoRetryConfigurationDetails,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      // A malformed success can still establish a pagination or invalid-reply gap.
+      if (!page.received) throw error;
+      page.received.items = null;
+    }
+    if (!page.received) throw new BucketFailure("unavailable");
+    return page.received;
+  } finally {
+    sdk.close();
+  }
 }

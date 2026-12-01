@@ -7,6 +7,7 @@ import {
   managedFixtureTrigger,
   managedHostingFixture,
 } from "../../../tests/fixtures/managed-bucket-host.ts";
+import { bucketNameRefreshPath } from "../../contracts/bucket-name-refresh.js";
 import { onRequest as pagesHandler } from "../../functions/api/[[managed]].ts";
 import { expectNoAxeViolations } from "../axe";
 import { hostBucketFixture } from "./bucket-hosting";
@@ -111,6 +112,22 @@ test("managed Pages and Neon complete separately approved OCI work with the owne
       signal: AbortSignal.timeout(5000),
     });
     expect(deniedTrigger.status).toBe(401);
+
+    const setup = await fetch(running.origin + bucketNameRefreshPath, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${browserToken}`,
+        "content-type": "application/json",
+        origin: running.origin,
+      },
+      body: JSON.stringify({ requestId: randomUUID(), mode: "standard" }),
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(setup.status).toBe(200);
+    expect(await setup.json()).toMatchObject({ kind: "accepted" });
+    await deliver("name-refresh-pending");
+    await deliver("name-refresh-pending");
+    await deliver("name-refresh-complete");
 
     const first = await browser.newContext({ baseURL: running.origin });
     const approval = await first.newPage();

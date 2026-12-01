@@ -25,7 +25,11 @@ type Table =
   | "retry"
   | "verification"
   | "teardown"
-  | "teardown_request";
+  | "teardown_request"
+  | "name_refresh"
+  | "name_refresh_request"
+  | "name_refresh_start"
+  | "name_refresh_diagnostic";
 /** Column privileges are enumerated where broader table privileges would expose or change unrelated evidence. */
 type Grants = Partial<
   Record<Table, { select?: string; insert?: string; update?: string }>
@@ -37,6 +41,11 @@ const settleRequest = {
   ...readable,
   update: "charged_at result provider_receipt",
 };
+const expiringRefresh = {
+  select: "id tenancy phase period_start expires_at",
+  update: "phase gap names",
+};
+const expiringRequest = { select: "attempt settled_at deadline" };
 const grants: Record<ManagedBucketAccess, Grants> = {
   read: {
     plan: readable,
@@ -47,6 +56,8 @@ const grants: Record<ManagedBucketAccess, Grants> = {
     verification: readable,
     teardown: readable,
     teardown_request: { select: "teardown step charged_at" },
+    name_refresh: readable,
+    name_refresh_request: readable,
   },
   write: {
     plan: {
@@ -87,6 +98,25 @@ const grants: Record<ManagedBucketAccess, Grants> = {
       ...settleRequest,
       insert: "teardown step dispatched_at",
     },
+    name_refresh: {
+      ...readable,
+      insert:
+        "tenancy region namespace mode accepted_at expires_at period_start",
+      update: "phase observed_at gap required compartments covered names",
+    },
+    name_refresh_request: {
+      ...readable,
+      insert: "attempt step compartment dispatched_at deadline",
+      update: "settled_at charged_at receipt",
+    },
+    name_refresh_start: {
+      ...readable,
+      insert: "tenancy region namespace request_id attempt reason",
+    },
+    name_refresh_diagnostic: {
+      ...readable,
+      insert: "tenancy period_start attempt",
+    },
   },
   settlement: {
     plan: readable,
@@ -97,6 +127,8 @@ const grants: Record<ManagedBucketAccess, Grants> = {
       update: "state changed_at lease lease_until revision",
     },
     teardown_request: settleRequest,
+    name_refresh: expiringRefresh,
+    name_refresh_request: expiringRequest,
   },
   removal: {
     plan: readable,
@@ -106,6 +138,8 @@ const grants: Record<ManagedBucketAccess, Grants> = {
       select: "id provisioning provider_id approved_at state owner_removed_at",
       update: "owner_removed_at",
     },
+    name_refresh: expiringRefresh,
+    name_refresh_request: expiringRequest,
   },
   allowance: {},
 };
