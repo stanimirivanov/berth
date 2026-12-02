@@ -62,6 +62,9 @@ export function setupDatabase(path: string, migration?: string) {
           },
           bind(...values: (string | null)[]) {
             return {
+              async first<T>(): Promise<T | null> {
+                return (statement.get(...values) as T | undefined) ?? null;
+              },
               async run() {
                 const { changes } = statement.run(...values);
                 return { success: true, meta: { changes: Number(changes) } };

@@ -17,16 +17,21 @@ const site = "https://berth.example.test";
 const { initial: credential, project, branch, main } = neonFixture;
 
 /** Serve Neon reads from one synthetic project through an authenticated Setup API. */
-function openSetup() {
+function openSetup(bridge?: typeof fetch) {
   const { db, binding } = setupDatabase(
     ":memory:",
     readFileSync("sql/setup-draft.sql", "utf8") +
-      readFileSync("sql/setup-neon.sql", "utf8"),
+      readFileSync("sql/setup-neon.sql", "utf8") +
+      readFileSync("sql/setup-target.sql", "utf8"),
   );
   const env = {
     ...setupAccessBindings,
     BERTH_SETUP_DB: binding,
     BERTH_SETUP_CREDENTIAL_KEY: setupCredentialKey(),
+    ...(bridge && {
+      BERTH_SETUP_TARGET_ORIGIN: "https://managed.compute.example.neon.tech",
+      BERTH_SETUP_TARGET_TOKEN: "t".repeat(40),
+    }),
   };
   const provider = setupNeonProvider();
   return {
@@ -47,7 +52,10 @@ function openSetup() {
           }),
           env,
         },
-        provider.fetch,
+        (url, options) =>
+          bridge && new URL(String(url)).pathname === "/api/setup-target"
+            ? bridge(url, options)
+            : provider.fetch(url, options),
       );
       assert.equal(response.headers.get("cache-control"), "no-store");
       const raw = await response.text();
@@ -62,6 +70,16 @@ function openSetup() {
       return { status: response.status, body: JSON.parse(raw) as unknown };
     },
   };
+}
+
+/** Read the opaque handle returned after a candidate credential is verified. */
+function issuedDraft(result: { status: number; body: unknown }) {
+  assert.equal(result.status, 200);
+  assert.ok(
+    result.body && typeof result.body === "object" && "draft" in result.body,
+  );
+  assert.equal(typeof result.body.draft, "string");
+  return result.body.draft;
 }
 
 test("owner Setup connects to Neon, saves a verified branch, and reads it again", async () => {
@@ -220,7 +238,10 @@ test("owner Setup retains its target through rejected keys and reconnects only t
     });
     provider.requests.length = 0;
     assert.deepEqual(
-      await request("POST", { credential: neonFixture.wrongProject }),
+      await request("POST", {
+        credential: neonFixture.wrongProject,
+        expectedTarget: selection,
+      }),
       { status: 422, body: { error: "target-inaccessible" } },
     );
     assert.deepEqual(provider.requests, [
@@ -231,7 +252,10 @@ test("owner Setup retains its target through rejected keys and reconnects only t
     ]);
     provider.branchAvailable = false;
     assert.deepEqual(
-      await request("POST", { credential: neonFixture.replacement }),
+      await request("POST", {
+        credential: neonFixture.replacement,
+        expectedTarget: selection,
+      }),
       { status: 422, body: { error: "target-inaccessible" } },
     );
     provider.branchAvailable = true;
@@ -248,7 +272,10 @@ test("owner Setup retains its target through rejected keys and reconnects only t
       },
     };
     assert.deepEqual(
-      await request("POST", { credential: neonFixture.replacement }),
+      await request("POST", {
+        credential: neonFixture.replacement,
+        expectedTarget: selection,
+      }),
       restored,
     );
     assert.deepEqual(await request(), restored);
@@ -338,7 +365,12 @@ test("owner Setup keeps credential ciphertext separate and preserves the draft a
       body: { state: "reconnect", target: { project, branch } },
     });
     assert.equal(
-      (await request("POST", { credential: neonFixture.replacement })).status,
+      (
+        await request("POST", {
+          credential: neonFixture.replacement,
+          expectedTarget: { projectId: project.id, branchId: branch.id },
+        })
+      ).status,
       200,
     );
   } finally {
@@ -370,5 +402,181 @@ test("Neon Setup denies signed-out and cross-origin credential submissions befor
       upstream,
     );
     assert.equal(response.status, expected);
+  }
+});
+
+test("owner Setup retains the verified Neon label after access to the renamed branch is lost", async () => {
+  const { db, request, provider } = openSetup();
+  try {
+    assert.equal((await request("POST", { credential })).status, 200);
+    assert.equal(
+      (await request("PUT", { projectId: project.id, branchId: branch.id }))
+        .status,
+      200,
+    );
+    provider.branchName = "Renamed trial branch";
+    const target = {
+      project,
+      branch: { ...branch, name: "Renamed trial branch" },
+    };
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "connected", target },
+    });
+    provider.revoked = true;
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "reconnect", target },
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("owner Setup rejects a Neon credential submission if the displayed target changes", async () => {
+  let revision: string | null = null;
+  const { db, request, provider } = openSetup(async (_url, options) => {
+    if (options?.method === "GET") {
+      return Response.json({ authority: "a".repeat(64), revision });
+    }
+    assert.equal(options?.method, "PUT");
+    const candidate = JSON.parse(String(options?.body)) as {
+      previous: string | null;
+      revision: string;
+    };
+    assert.equal(candidate.previous, revision);
+    revision = candidate.revision;
+    return Response.json({ kind: "activated" });
+  });
+  const original = { projectId: project.id, branchId: main.id };
+  const selected = { projectId: project.id, branchId: branch.id };
+  const replacement = neonFixture.replacement;
+  const stale = { status: 409, body: { error: "setup-changed" } };
+  const branchRequested = Promise.withResolvers<void>();
+  const releaseBranch = Promise.withResolvers<void>();
+
+  /** Stage and publish a target against the choice displayed in the submitting tab. */
+  async function activate(
+    expectedTarget: typeof original,
+    selection: typeof original,
+  ) {
+    const draft = issuedDraft(
+      await request("POST", {
+        candidateCredential: replacement,
+        expectedTarget,
+      }),
+    );
+    assert.equal((await request("PUT", { ...selection, draft })).status, 200);
+  }
+
+  try {
+    assert.equal((await request("POST", { credential })).status, 200);
+    assert.equal((await request("PUT", original)).status, 200);
+    await activate(original, selected);
+    provider.pauseBranch = () => {
+      branchRequested.resolve();
+      return releaseBranch.promise;
+    };
+    const rotating = request("POST", { credential, expectedTarget: selected });
+    await Promise.race([
+      branchRequested.promise,
+      rotating.then((result) =>
+        assert.fail(
+          `Rotation finished with status ${result.status} before verification`,
+        ),
+      ),
+    ]);
+    try {
+      await activate(selected, original);
+    } finally {
+      releaseBranch.resolve();
+    }
+    assert.deepEqual(await rotating, stale);
+
+    const previousReads = provider.requests.length;
+    assert.deepEqual(
+      await request("POST", { credential, expectedTarget: selected }),
+      stale,
+    );
+    assert.deepEqual(
+      await request("POST", {
+        candidateCredential: credential,
+        expectedTarget: selected,
+      }),
+      stale,
+    );
+    assert.deepEqual(await request("POST", { credential }), stale);
+    assert.equal(provider.requests.length, previousReads);
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "connected", target: { project, branch: main } },
+    });
+    assert.equal(provider.requests.at(-1)?.credential, replacement);
+  } finally {
+    releaseBranch.resolve();
+    db.close();
+  }
+});
+
+test("owner Setup retires verified Neon drafts and reuses an ambiguous publication revision", async () => {
+  const attempts = new Set<string>();
+  let revision: string | null = null;
+  let publish = false;
+  const { db, request } = openSetup(async (_url, options) => {
+    if (options?.method === "GET") {
+      return Response.json({ authority: "a".repeat(64), revision });
+    }
+    assert.equal(options?.method, "PUT");
+    const candidate = JSON.parse(String(options?.body)) as { revision: string };
+    attempts.add(candidate.revision);
+    if (publish) revision = candidate.revision;
+    return Response.json({ error: "unavailable" }, { status: 503 });
+  });
+  const current = { projectId: project.id, branchId: branch.id };
+  const replacement = { projectId: project.id, branchId: main.id };
+  const preparing = {
+    candidateCredential: neonFixture.replacement,
+    expectedTarget: current,
+  };
+  try {
+    assert.equal((await request("POST", { credential })).status, 200);
+    assert.equal((await request("PUT", current)).status, 200);
+    const rotation = issuedDraft(await request("POST", preparing));
+    assert.equal(
+      (await request("PUT", { ...current, draft: rotation })).status,
+      200,
+    );
+    assert.deepEqual(await request("PUT", { ...current, draft: rotation }), {
+      status: 409,
+      body: { error: "setup-changed" },
+    });
+    assert.equal(attempts.size, 0);
+
+    const draft = issuedDraft(await request("POST", preparing));
+    const selection = { ...replacement, draft };
+    const unavailable = {
+      status: 503,
+      body: { error: "activation-unavailable" },
+    };
+    assert.deepEqual(await request("PUT", selection), unavailable);
+    assert.deepEqual(await request("PUT", selection), unavailable);
+    assert.equal(attempts.size, 1);
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "connected", target: { project, branch } },
+    });
+    publish = true;
+    assert.deepEqual(await request("PUT", selection), unavailable);
+    assert.equal(attempts.size, 1);
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "connected", target: { project, branch: main } },
+    });
+    assert.equal(
+      db.prepare("SELECT draft FROM berth_setup_target_draft").get(),
+      undefined,
+    );
+  } finally {
+    db.close();
   }
 });

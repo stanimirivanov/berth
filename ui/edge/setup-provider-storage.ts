@@ -3,6 +3,7 @@ export interface SetupProviderDatabase {
   prepare(query: string): {
     first<T>(): Promise<T | null>;
     bind(...values: (string | null)[]): {
+      first<T>(): Promise<T | null>;
       run(): Promise<{ success: boolean; meta: { changes: number } }>;
     };
   };

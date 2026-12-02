@@ -91,6 +91,8 @@ export function setupNeonProvider() {
                 branches: [{ ...main, project_id: project.id }],
                 pagination: { next: "next+page=" },
               });
+        case `${projectPath}/branches/${main.id}`:
+          return Response.json({ branch: { ...main, project_id: project.id } });
         case branchPath:
           await fixture.pauseBranch?.();
           return fixture.branchAvailable

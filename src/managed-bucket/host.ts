@@ -9,6 +9,7 @@ import {
   bucketTeardownApprovalPath,
   bucketTeardownReviewPath,
 } from "../../contracts/bucket-teardown.ts";
+import { setupTargetPath } from "../../contracts/setup-target.ts";
 import { bucketNameRefresh } from "../application/bucket-name-refresh/refresh.ts";
 import { bucketProvisioning } from "../application/bucket-provisioning/provisioning.ts";
 import { bucketRetryActions } from "../application/bucket-provisioning/retry.ts";
@@ -30,8 +31,10 @@ import {
   managedBucketConnection,
   managedBucketDatabaseConfig,
 } from "../storage/postgres/managed-bucket-database.ts";
+import { postgresSetupTarget } from "../storage/postgres/setup-target.ts";
 import { managedBucketScope } from "./bindings.ts";
 import { managedBucketEvidence } from "./evidence.ts";
+import { setupTargetApi } from "./setup-target.ts";
 
 /** Tests may intercept the real driver's destination and the already-signed OCI request. */
 interface ManagedBucketTransports {
@@ -57,6 +60,41 @@ const bucketRoutes = new Set([
 /** This public surface cannot acquire the independent owner removal connection. */
 async function unavailableOwnerConnection(): Promise<never> {
   throw Error("Owner intake is separate");
+}
+
+/** Keep an absent or invalid Setup binding isolated from existing managed operations. */
+function setupActivation(
+  env: Record<string, string | undefined>,
+  expectedHost: string | undefined,
+  tenancy: string,
+  database: ManagedBucketTransports["database"],
+) {
+  const token = env.BERTH_SETUP_TARGET_TOKEN ?? "";
+  if (
+    !/^[A-Za-z0-9_-]{32,128}$/.test(token) ||
+    token === env.BERTH_MANAGED_READ_TOKEN ||
+    token === env.BERTH_MANAGED_ACTION_TOKEN
+  ) {
+    return undefined;
+  }
+  try {
+    const config = managedBucketDatabaseConfig(
+      "activation",
+      env.BERTH_SETUP_TARGET_DATABASE_URL,
+    );
+    if (config.host !== expectedHost) {
+      return undefined;
+    }
+    return setupTargetApi(
+      token,
+      postgresSetupTarget(
+        managedBucketConnection("activation", config, database),
+        tenancy,
+      ),
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 /** Validate server bindings before composing the exact application and schedule handlers. */
@@ -198,6 +236,12 @@ function compose(
     actions,
     retry,
     schedule,
+    activation: setupActivation(
+      env,
+      write.host,
+      scope.tenancy,
+      transports.database,
+    ),
     history: historyApi(readToken, store.history),
     inventory: inventoryApi(readToken, store.inventory),
   };
@@ -228,9 +272,12 @@ export function managedBucketHost(
               ? "retry"
               : path === "/scheduled"
                 ? "schedule"
-                : null;
+                : path === setupTargetPath
+                  ? "activation"
+                  : null;
       if (key === null) return new Response(null, { status: 404 });
-      if (!handlers)
+      const handler = handlers?.[key];
+      if (!handler)
         return Response.json(
           { error: "managed-bucket-unavailable" },
           {
@@ -241,7 +288,7 @@ export function managedBucketHost(
             },
           },
         );
-      return handlers[key].fetch(request);
+      return handler.fetch(request);
     },
   };
 }

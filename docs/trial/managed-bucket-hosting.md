@@ -37,7 +37,7 @@ invocation and has no Pages route.
 
 ## Private bindings and roles
 
-Use versions 014 through 027 of the migrations relevant to this application, in
+Use versions 014 through 028 of the migrations relevant to this application, in
 order. The separate OCI allowance collector and owner evidence writer retain
 their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
@@ -107,6 +107,40 @@ distinct Neon service tokens. Use a separate `BERTH_BUCKET_ACCESS_TOKEN` for the
 owner's existing sign-in flow. The allowance panel and allowance evidence intake
 use their dedicated Function and existing private upstream bindings. Keep all
 service tokens, connection URLs, key material and raw evidence server-side.
+
+## Setup target activation
+
+Migration `028_setup_target_activation.sql` installs the Setup revision pointer
+in the existing managed ledger. The owner Setup Pages deployment keeps verified
+provider targets and their encrypted credentials in D1. The managed ledger
+stores provider-specific opaque revision IDs and compares the expected active
+revision under the same tenancy lock as managed approvals and reservations. It
+also proves the stable identity of that ledger and its managed tenancy before
+accepting a revision.
+Queued or active work and unresolved writes block a replacement. Retained
+sources require a complete owner-attested inventory with no admission hold.
+Reconcile possible sends and release retained reserves before activating the
+replacement. [Request activity procedure](managed-request-activity.md#publish-and-reconcile-observations)
+
+An exact replay of a committed revision returns the original success without
+issuing provider calls.
+
+The managed host's `BERTH_SETUP_TARGET_DATABASE_URL` uses the restricted
+`berth_setup_target` login on the same direct PostgreSQL endpoint as the writer,
+with the same verified TLS and SCRAM channel binding. Migration 028 starts the
+role with `NOLOGIN`. It can execute only the two Setup revision functions. Bind
+a dedicated `BERTH_SETUP_TARGET_TOKEN` to the managed host and the matching
+owner Setup deployment. Keep this token independent of the existing managed read
+and action tokens. Configure the managed endpoint in the
+[owner Setup runbook](owner-setup-release.md#configure-once).
+
+Keep the control connection pinned to the same managed ledger when preparing a
+new Neon branch or OCI compartment. A successful replacement holds new
+provisioning on the still-pinned managed runtime until operation reviews are
+wired to the selected scope. History, Retry and teardown retain their original
+bindings. Independent legacy writers remain subject to the existing cutover
+procedure. Roll back application code with this migration retained so the
+ledger keeps the active revisions and the old runtime's provisioning hold.
 
 ## Independent owner intake
 

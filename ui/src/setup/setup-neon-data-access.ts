@@ -1,8 +1,12 @@
+import { isSetupTargetRevision } from "../../../contracts/setup-target";
 import {
   type NeonResource,
   type NeonSetup,
+  type NeonTarget,
   neonRecord,
   neonResource,
+  neonTarget,
+  neonTargetIdentity,
 } from "../../contracts/setup-neon";
 
 /** A stable error category from the protected Neon Setup route. */
@@ -23,7 +27,7 @@ async function requestNeon(
     method,
     credentials: "same-origin",
     cache: "no-store",
-    redirect: "error",
+    redirect: "manual",
     ...(input === undefined
       ? {}
       : {
@@ -31,6 +35,13 @@ async function requestNeon(
           body: JSON.stringify(input),
         }),
   });
+  if (
+    response.status === 401 ||
+    response.status === 403 ||
+    response.type === "opaqueredirect"
+  ) {
+    throw new NeonSetupRequestError("unauthorized");
+  }
   const value = neonRecord(await response.json());
   if (!response.ok) {
     throw new NeonSetupRequestError(value?.error);
@@ -53,15 +64,20 @@ function state(value: Record<string, unknown> | undefined): NeonSetup {
     case "unconnected":
       return { state: "unconnected" };
     case "choose":
-      return { state: "choose", projects: resources(value.projects) };
+      if (value.draft === undefined || isSetupTargetRevision(value.draft)) {
+        return {
+          state: "choose",
+          projects: resources(value.projects),
+          ...(value.draft && { draft: value.draft }),
+        };
+      }
+      break;
     case "connected":
     case "reconnect":
     case "unavailable": {
-      const target = neonRecord(value.target);
-      const project = neonResource(target?.project);
-      const branch = neonResource(target?.branch);
-      if (project && branch) {
-        return { state: value.state, target: { project, branch } };
+      const target = neonTarget(value.target);
+      if (target) {
+        return { state: value.state, target };
       }
       if (value.state !== "connected" && value.target === null) {
         return { state: value.state, target: null };
@@ -80,17 +96,39 @@ export async function readNeonSetup() {
 }
 
 /** Verify a new key and replace the saved key on success. */
-export async function connectNeon(credential: string) {
-  return state(await requestNeon("POST", "", { credential }));
+export async function connectNeon(
+  credential: string,
+  changing: boolean,
+  target: NeonTarget | null,
+) {
+  return state(
+    await requestNeon("POST", "", {
+      ...(changing ? { candidateCredential: credential } : { credential }),
+      ...(target && { expectedTarget: neonTargetIdentity(target) }),
+    }),
+  );
 }
 
 /** Offer branches from the selected Neon project. */
-export async function readNeonBranches(projectId: string) {
-  const search = new URLSearchParams({ project: projectId });
+export async function readNeonBranches(projectId: string, draft?: string) {
+  const search = new URLSearchParams({
+    project: projectId,
+    ...(draft && { draft }),
+  });
   return resources((await requestNeon("GET", `?${search}`))?.branches);
 }
 
 /** Confirm a provider-verified project and branch on explicit owner selection. */
-export async function saveNeonBranch(projectId: string, branchId: string) {
-  return state(await requestNeon("PUT", "", { projectId, branchId }));
+export async function saveNeonBranch(
+  projectId: string,
+  branchId: string,
+  draft?: string,
+) {
+  return state(
+    await requestNeon("PUT", "", {
+      projectId,
+      branchId,
+      ...(draft && { draft }),
+    }),
+  );
 }

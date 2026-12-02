@@ -1316,6 +1316,43 @@ test("managed owner intake construction belongs to the standalone receipt comman
   }
 });
 
+test("Setup activation owns its private runtime and dependency-free wire contract", () => {
+  const contract = "contracts/setup-target.ts";
+  const host = "src/managed-bucket/host.ts";
+  const api = "src/managed-bucket/setup-target.ts";
+  const adapter = "src/storage/postgres/setup-target.ts";
+  const browser = "ui/src/setup/setup-neon-data-access.ts";
+  const sources = {
+    [contract]: "",
+    [host]:
+      'import "./setup-target.ts"; import "../storage/postgres/setup-target.ts";',
+    [api]:
+      'import "node:crypto"; import "../../contracts/setup-target.ts"; import "../http/bounded-json.ts";',
+    [adapter]:
+      'import "../../../contracts/setup-target.ts"; import "./managed-bucket-database.ts";',
+    [browser]: 'import "../../../contracts/setup-target";',
+    "src/http/bounded-json.ts": "",
+    "src/storage/postgres/managed-bucket-database.ts": "",
+  };
+  assert.deepEqual(analyze(sources), []);
+  for (const [file, source] of /** @type {[string, string][]} */ ([
+    [contract, 'import "../src/storage/postgres/setup-target.ts";'],
+    [api, 'import "pg";'],
+    [
+      api,
+      'import type { postgresSetupTarget } from "../storage/postgres/setup-target.ts";',
+    ],
+    [browser, 'import "../../../src/managed-bucket/setup-target.ts";'],
+  ])) {
+    assert.ok(
+      analyze({ ...sources, [file]: source }).some(
+        (finding) => finding.file === file && finding.rule === "architecture",
+      ),
+      file,
+    );
+  }
+});
+
 test("OCI storage adapters share a neutral wire contract with no dependencies", () => {
   const wire = "contracts/oci-storage.ts";
   const bridge = "ui/contracts/oci-storage.ts";

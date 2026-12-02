@@ -11,9 +11,10 @@ export const managedBucketRoles = {
   settlement: "berth_bucket_settlement",
   removal: "berth_bucket_owner_evidence",
   allowance: "berth_bucket_allowance_reader",
+  activation: "berth_setup_target",
 } as const;
 
-/** The adapter uses these five roles to separate HTTP reads, execution, settlement, owner intake and allowance reads. */
+/** The adapter separates managed reads, execution, settlement, owner intake, allowance reads and Setup activation. */
 type ManagedBucketAccess = keyof typeof managedBucketRoles;
 
 /** Managed ledger relations visible to one or more restricted logins. */
@@ -143,6 +144,7 @@ const grants: Record<ManagedBucketAccess, Grants> = {
     name_refresh_request: expiringRequest,
   },
   allowance: {},
+  activation: {},
 };
 
 /** Validate a direct Neon URL with verified TLS and required SCRAM channel binding. */
@@ -196,6 +198,10 @@ const functions: Record<ManagedBucketAccess, string[]> = {
   settlement: [],
   removal: [],
   allowance: [snapshot],
+  activation: [
+    "berth_setup_control.active_revision(text,text)",
+    "berth_setup_control.activate(text,text,uuid,uuid,text)",
+  ],
 };
 const verifyConnection = `WITH expected_functions AS (
   SELECT to_regprocedure(signature)::oid AS oid FROM unnest($3::text[]) AS expected(signature)
@@ -260,7 +266,11 @@ export function managedBucketConnection(
         managedBucketRoles[access],
         JSON.stringify(grants[access]),
         functions[access],
-        access === "allowance" ? "berth_oci_allowances" : "berth_bucket",
+        access === "allowance"
+          ? "berth_oci_allowances"
+          : access === "activation"
+            ? "berth_setup_control"
+            : "berth_bucket",
       ]);
       if (check.rows.length !== 1 || check.rows[0]?.restricted !== true)
         throw Error("Unexpected managed bucket privileges");

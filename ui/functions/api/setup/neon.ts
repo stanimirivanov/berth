@@ -1,7 +1,11 @@
+import { isSetupTargetRevision } from "../../../../contracts/setup-target.js";
 import {
   isNeonId,
   type NeonSetup,
+  type NeonTarget,
   neonRecord,
+  neonTarget,
+  neonTargetIdentity,
 } from "../../../contracts/setup-neon.js";
 import {
   type SetupAccessBindings,
@@ -14,6 +18,7 @@ import {
 } from "../../../edge/setup-neon-provider.js";
 import {
   readNeonSetup,
+  refreshNeonTarget,
   saveNeonCredential,
   saveNeonTarget,
 } from "../../../edge/setup-neon-storage.js";
@@ -23,9 +28,15 @@ import {
   readSetupRequestJson,
   setupJsonResponse as reply,
 } from "../../../edge/setup-request.js";
+import {
+  matchesSetupTargetIdentity,
+  type SetupTargetBindings,
+  SetupTargetUnavailable,
+  setupTargetActivation,
+} from "../../../edge/setup-target.js";
 
 /** Bind the reused owner Access boundary and Neon Setup storage. */
-interface NeonBindings extends SetupAccessBindings {
+interface NeonBindings extends SetupAccessBindings, SetupTargetBindings {
   BERTH_SETUP_DB?: SetupProviderDatabase;
   BERTH_SETUP_CREDENTIAL_KEY?: string;
 }
@@ -54,11 +65,13 @@ export async function onRequest(
   if (access !== "owner" || !db) return reply({ error: "unavailable" }, 503);
 
   const requestedProject = url.searchParams.get("project");
+  const requestedDraft = url.searchParams.get("draft");
   if (
     url.search &&
     (method !== "GET" ||
-      url.searchParams.size !== 1 ||
-      !isNeonId(requestedProject))
+      !isNeonId(requestedProject) ||
+      url.searchParams.size !== (requestedDraft === null ? 1 : 2) ||
+      (requestedDraft !== null && !isSetupTargetRevision(requestedDraft)))
   ) {
     return reply({ error: "invalid-request" }, 400);
   }
@@ -76,12 +89,25 @@ export async function onRequest(
       env.BERTH_SETUP_CREDENTIAL_KEY,
       "neon",
     );
-    const snapshot = await readNeonSetup(db);
-    const { ciphertext, target } = snapshot;
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
+    const activation = setupTargetActivation(
+      db,
+      env,
+      "neon",
+      signal,
+      upstream,
+      {
+        decode: neonTarget,
+        identity: neonTargetIdentity,
+      },
+    );
+    const revision = await activation.current();
+    const activated = revision && (await activation.read(revision));
+    const snapshot = activated || (await readNeonSetup(db));
+    const { ciphertext, target } = snapshot;
     const provider = (credential: string) =>
       neonProvider(credential, signal, upstream);
-    /** Verify the saved identities, or load choices before a target has been saved. */
+    /** Verify the active identities, or load choices before a branch has been selected. */
     const status = async (
       client: ReturnType<typeof provider>,
     ): Promise<NeonSetup> =>
@@ -91,27 +117,75 @@ export async function onRequest(
             target: await client.target(target.project.id, target.branch.id),
           }
         : { state: "choose", projects: await client.list() };
+    /** Keep a verified rename or credential rotation on the same target revision. */
+    const refresh = async (verified: NeonTarget, sealed: string) => {
+      if (revision && activated) {
+        if (!(await activation.refresh(revision, activated, sealed, verified)))
+          return false;
+      } else {
+        if (
+          sealed !== ciphertext &&
+          !(await saveNeonCredential(db, snapshot, sealed))
+        )
+          return false;
+        if (target) await refreshNeonTarget(db, target, sealed, verified);
+      }
+      return (await activation.current()) === revision;
+    };
 
     if (method === "POST") {
-      const credential = input?.credential;
+      const preparing = input && "candidateCredential" in input;
+      const credential = preparing
+        ? input?.candidateCredential
+        : input?.credential;
       if (
         !input ||
-        Object.keys(input).length !== 1 ||
+        Object.keys(input).length !== 1 + Number("expectedTarget" in input) ||
         typeof credential !== "string" ||
         !/^[!-~]{1,512}$/.test(credential)
       ) {
         return reply({ error: "invalid-request" }, 400);
       }
+      if (
+        !matchesSetupTargetIdentity(
+          target && neonTargetIdentity(target),
+          input.expectedTarget,
+        ) ||
+        (preparing && !target)
+      ) {
+        return reply({ error: "setup-changed" }, 409);
+      }
+      if (preparing) {
+        const projects = await provider(credential).list();
+        if ((await activation.current()) !== revision)
+          return reply({ error: "setup-changed" }, 409);
+        const draft = await activation.prepare(
+          revision,
+          await vault.seal(credential),
+        );
+        return reply({ state: "choose", projects, draft } satisfies NeonSetup);
+      }
       const connected = await status(provider(credential));
       const sealed = await vault.seal(credential);
-      return (await saveNeonCredential(db, snapshot, sealed))
-        ? reply(connected)
-        : reply({ error: "setup-changed" }, 409);
+      const saved =
+        connected.state === "connected"
+          ? await refresh(connected.target, sealed)
+          : await saveNeonCredential(db, snapshot, sealed);
+      return saved ? reply(connected) : reply({ error: "setup-changed" }, 409);
     }
 
     if (method === "PUT" || requestedProject) {
-      if (target || !ciphertext) return reply({ error: "setup-changed" }, 409);
-      const client = provider(await vault.open(ciphertext));
+      const draft =
+        method === "PUT" ? input?.draft : (requestedDraft ?? undefined);
+      if (draft !== undefined && !isSetupTargetRevision(draft)) {
+        return reply({ error: "invalid-request" }, 400);
+      }
+      const sealed = draft
+        ? await activation.draft(draft, revision)
+        : ciphertext;
+      if (Boolean(target) !== Boolean(draft) || !sealed)
+        return reply({ error: "setup-changed" }, 409);
+      const client = provider(await vault.open(sealed));
       if (requestedProject) {
         return reply({ branches: await client.list(requestedProject) });
       }
@@ -119,32 +193,54 @@ export async function onRequest(
       const branchId = input?.branchId;
       if (
         !input ||
-        Object.keys(input).length !== 2 ||
+        Object.keys(input).length !== (draft ? 3 : 2) ||
         !isNeonId(projectId) ||
         !isNeonId(branchId)
       ) {
         return reply({ error: "invalid-request" }, 400);
       }
       const verified = await client.target(projectId, branchId);
-      return (await saveNeonTarget(db, ciphertext, verified))
-        ? reply({ state: "connected", target: verified } satisfies NeonSetup)
-        : reply({ error: "setup-changed" }, 409);
+      const connected = {
+        state: "connected",
+        target: verified,
+      } satisfies NeonSetup;
+      if (!target) {
+        return (await saveNeonTarget(db, sealed, verified))
+          ? reply(connected)
+          : reply({ error: "setup-changed" }, 409);
+      }
+      if (!draft) return reply({ error: "setup-changed" }, 409);
+      if (target.project.id === projectId && target.branch.id === branchId) {
+        if (!(await refresh(verified, sealed)))
+          return reply({ error: "setup-changed" }, 409);
+        await activation.retireDraft(draft);
+        return reply(connected);
+      }
+      const kind = await activation.activate(revision, draft, sealed, verified);
+      return kind === "activated"
+        ? reply(connected)
+        : reply({ error: kind }, 409);
     }
 
     if (!ciphertext && !target) {
       return reply({ state: "unconnected" } satisfies NeonSetup);
     }
     try {
-      if (!ciphertext) {
+      const credential = ciphertext
+        ? await vault.open(ciphertext).catch(() => undefined)
+        : undefined;
+      if (!ciphertext || !credential)
         return reply({ state: "reconnect", target } satisfies NeonSetup);
+      const connected = await status(provider(credential));
+      if (
+        target &&
+        connected.state === "connected" &&
+        (target.project.name !== connected.target.project.name ||
+          target.branch.name !== connected.target.branch.name)
+      ) {
+        await refresh(connected.target, ciphertext);
       }
-      let credential: string;
-      try {
-        credential = await vault.open(ciphertext);
-      } catch {
-        return reply({ state: "reconnect", target } satisfies NeonSetup);
-      }
-      return reply(await status(provider(credential)));
+      return reply(connected);
     } catch (error) {
       return reply({
         state: error instanceof NeonAccessError ? "reconnect" : "unavailable",
@@ -152,9 +248,16 @@ export async function onRequest(
       } satisfies NeonSetup);
     }
   } catch (error) {
-    if (error instanceof NeonAccessError) {
+    if (error instanceof NeonAccessError)
       return reply({ error: error.reason }, 422);
-    }
-    return reply({ error: "unavailable" }, 503);
+    return reply(
+      {
+        error:
+          error instanceof SetupTargetUnavailable
+            ? "activation-unavailable"
+            : "unavailable",
+      },
+      503,
+    );
   }
 }

@@ -19,6 +19,7 @@ import {
   managedFixtureOrigin,
   managedFixtureRead,
   managedFixtureScope,
+  managedFixtureSetupTarget,
   managedFixtureTrigger,
   managedHostingFixture,
 } from "../fixtures/managed-bucket-host.ts";
@@ -1531,4 +1532,204 @@ test("signed response loss preserves hosted accounting and admits independent re
     "get",
     "delete",
   ]);
+});
+
+test("Setup target activation waits for queued work and unresolved writes on the managed ledger", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const host = fixture.restart();
+  const endpoint = `${managedFixtureOrigin}/api/setup-target`;
+  const headers = { authorization: `Bearer ${managedFixtureSetupTarget}` };
+  const candidate = randomUUID();
+  let authority = "";
+  const { tenancy, namespace, region, compartment } = managedFixtureScope;
+
+  /** Send a proposed immutable Setup revision without exposing provider credentials. */
+  async function activate(
+    previous: string | null,
+    revision = candidate,
+    coordinator = authority,
+    status = 200,
+  ) {
+    const response = await host.fetch(
+      new Request(endpoint, {
+        method: "PUT",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({
+          provider: "neon",
+          previous,
+          revision,
+          authority: coordinator,
+        }),
+      }),
+    );
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response.json();
+  }
+
+  /** Read the revision through a freshly composed server after any lost response. */
+  async function savedRevision() {
+    const response = await fixture
+      .restart()
+      .fetch(new Request(`${endpoint}?provider=neon`, { headers }));
+    assert.equal(response.status, 200);
+    const state = await response.json();
+    assert.match(state.authority, /^[a-f0-9]{64}$/);
+    if (authority) assert.equal(state.authority, authority);
+    authority = state.authority;
+    return { revision: state.revision };
+  }
+
+  const unauthorized = await host.fetch(
+    new Request(`${endpoint}?provider=neon`, {
+      headers: { authorization: `Bearer ${managedFixtureAction}` },
+    }),
+  );
+  assert.equal(unauthorized.status, 401);
+  assert.deepEqual(await savedRevision(), { revision: null });
+  const differentAuthority =
+    authority === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64);
+  assert.deepEqual(await activate(null, candidate, differentAuthority), {
+    kind: "setup-changed",
+  });
+
+  const archive = "fixture-retained-archive";
+  await fixture.registerActivity(archive);
+  assert.deepEqual(await activate(null, candidate, authority, 503), {
+    error: "unavailable",
+  });
+  const dispatch = {
+    id: "fixture-possible-write",
+    dispatchedAt: new Date().toISOString(),
+    chargedAt: null,
+  };
+  assert.equal(
+    await fixture.publishActivity(archive, 1, { dispatches: [dispatch] }),
+    "published",
+  );
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 2),
+    "published",
+  );
+  await fixture.attestActivity();
+  assert.deepEqual(await activate(null), { kind: "unresolved-write" });
+  const observation = new Date().toISOString();
+  const settledDispatches = [{ ...dispatch, notDispatched: true }];
+  await fixture.admin.query(
+    "SELECT berth_request_activity.authorize_correction($1, $2, 2, $3, $4, '[]')",
+    [tenancy, archive, observation, JSON.stringify(settledDispatches)],
+  );
+  assert.equal(
+    await fixture.publishActivity(archive, 2, {
+      observedAt: observation,
+      dispatches: settledDispatches,
+    }),
+    "published",
+  );
+  assert.deepEqual(await savedRevision(), { revision: null });
+
+  const plan = randomUUID();
+  await fixture.admin.query(
+    `INSERT INTO berth_bucket.plan
+    (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at,
+      execution_expires_at, evidence, reviewed_activity)
+    VALUES ($1, $2, $3, $4, $5, 'Fixture.Setup', now() - interval '3 minutes', now() + interval '1 minute',
+      now() + interval '2 minutes', '{}', '{}')`,
+    [plan, tenancy, namespace, region, compartment],
+  );
+  const writer = fixture.testRole("write");
+  await writer.connect();
+  let operation: string;
+  try {
+    await writer.query("BEGIN");
+    const queued = await writer.query<{ id: string }>(
+      `INSERT INTO berth_bucket.operation (plan, tenancy, name)
+       VALUES ($1, $2, 'Fixture.Setup') RETURNING id`,
+      [plan, tenancy],
+    );
+    const id = queued.rows[0]?.id;
+    assert.ok(id);
+    operation = id;
+    const activation = activate(null);
+    let waiting = false;
+    for (let attempt = 0; attempt < 75 && !waiting; attempt++) {
+      const lock = await fixture.admin.query(
+        `SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+      );
+      waiting = lock.rowCount !== 0;
+      if (!waiting) {
+        await delay(10);
+      }
+    }
+    await writer.query("COMMIT");
+    assert.deepEqual(await activation, { kind: "active-operation" });
+    assert.equal(
+      waiting,
+      true,
+      "activation must wait for the pending approval to commit",
+    );
+  } finally {
+    await writer.end();
+  }
+  assert.deepEqual(await savedRevision(), { revision: null });
+
+  await fixture.admin.query(
+    `UPDATE berth_bucket.operation SET state = 'uncertain',
+       approved_at = now() - interval '2 minutes' WHERE id = $1`,
+    [operation],
+  );
+  await fixture.admin.query(
+    `INSERT INTO berth_bucket.request (operation, lease, action, dispatched_at)
+     VALUES ($1, $2, 'create', now() - interval '90 seconds')`,
+    [operation, randomUUID()],
+  );
+  assert.deepEqual(await activate(null), { kind: "unresolved-write" });
+  assert.deepEqual(await savedRevision(), { revision: null });
+
+  await fixture.admin.query(
+    `UPDATE berth_bucket.plan SET expires_at = now() - interval '75 seconds',
+       execution_expires_at = now() - interval '1 minute' WHERE id = $1`,
+    [plan],
+  );
+  assert.ok(await fixture.retainTerminalCreateProof(operation));
+  const reconciled = await fixture.admin.query(
+    `SELECT q.resolved_at, o.retry_closed_at FROM berth_bucket.request q
+     JOIN berth_bucket.operation o ON o.id = q.operation WHERE operation = $1`,
+    [operation],
+  );
+  assert.ok(reconciled.rows[0]?.resolved_at);
+  assert.equal(reconciled.rows[0]?.retry_closed_at, null);
+  assert.deepEqual(await activate(null), { kind: "activated" });
+  assert.deepEqual(await savedRevision(), { revision: candidate });
+  assert.deepEqual(await activate(null), { kind: "activated" });
+  assert.deepEqual(await activate(null, randomUUID()), {
+    kind: "setup-changed",
+  });
+  assert.equal(
+    (
+      await fixture.admin.query(
+        `SELECT state FROM berth_bucket.operation WHERE id = $1`,
+        [operation],
+      )
+    ).rows[0]?.state,
+    "uncertain",
+  );
+  const stalePlan = randomUUID();
+  await fixture.admin.query(
+    `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name,
+         reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
+     SELECT $1, tenancy, namespace, region, compartment, 'Fixture.StaleBinding',
+         now(), now() + interval '1 minute', now() + interval '2 minutes', evidence, reviewed_activity
+     FROM berth_bucket.plan WHERE id = $2`,
+    [stalePlan, plan],
+  );
+  const staleApproval = await fixture.admin.query(
+    `INSERT INTO berth_bucket.operation (plan, tenancy, name)
+     VALUES ($1, $2, 'Fixture.StaleBinding') RETURNING id`,
+    [stalePlan, tenancy],
+  );
+  assert.equal(staleApproval.rowCount, 0);
+  assert.deepEqual(fixture.wire.calls, []);
 });
