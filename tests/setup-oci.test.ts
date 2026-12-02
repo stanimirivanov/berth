@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setupOciVerificationPath } from "../contracts/setup-oci-verification.ts";
 import type { OciSetup, OciSetupDraft } from "../ui/contracts/setup-oci.ts";
+import {
+  SetupTargetUnavailable,
+  setupTargetTransport,
+} from "../ui/edge/setup-target.ts";
 import { onRequest } from "../ui/functions/api/setup/oci.ts";
 import {
   setupAccessBindings,
@@ -36,7 +40,9 @@ function openSetup() {
   };
   const provider = setupOciProvider();
   const ledger = setupOciLedger();
+  const bridgeRequests: string[] = [];
   return {
+    bridgeRequests,
     db,
     env,
     provider,
@@ -61,10 +67,17 @@ function openSetup() {
           }),
           env,
         },
-        (input, options) =>
-          new URL(String(input)).pathname === setupOciVerificationPath
-            ? ledger.fetch(input, options)
-            : provider.fetch(input, options),
+        (input, options) => {
+          if (new URL(String(input)).pathname === setupOciVerificationPath) {
+            assert.match(
+              new Headers(options?.headers).get("authorization") ?? "",
+              /^Bearer /,
+            );
+            bridgeRequests.push(String(input));
+            return ledger.fetch(input, options);
+          }
+          return provider.fetch(input, options);
+        },
       );
       assert.equal(response.headers.get("cache-control"), "no-store");
       if (method === "GET" && response.ok)
@@ -169,6 +182,94 @@ test("owner Setup discovers OCI through signed read-only requests and saves the 
         .filter((url) => new URL(url).hostname.startsWith("objectstorage"))
         .map((url) => new URL(url).pathname),
       ["/n", "/n", "/n", `/n/${target.namespace}/b`],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("a repeated OCI verify returns saved namespace status after the committed acknowledgement is lost", async () => {
+  const app = openSetup();
+  const { db, ledger, provider } = app;
+  try {
+    const { act } = await prepare(app);
+    const selection = { compartment: ociFixture.target.compartment.id };
+    ledger.loseRecord = true;
+    assert.equal((await act("verify", selection)).status, 503);
+    const sends = [...provider.requests];
+    const replay = await act("verify", selection);
+    assert.equal(replay.status, 200);
+    const status = replay.body as OciSetup;
+    assert.deepEqual(status.draft?.window?.reads, { "verify-namespace": "ok" });
+    assert.equal(status.draft?.verifiedTarget, null);
+    assert.deepEqual(ledger.dispatches, ["verify-namespace"]);
+    assert.deepEqual(provider.requests, sends);
+  } finally {
+    db.close();
+  }
+});
+
+test("a saved OCI key can publish committed proof after a lost final acknowledgement without another provider read", async () => {
+  const app = openSetup();
+  const { db, provider, ledger, request } = app;
+  try {
+    await connect(app);
+    const prior = (await request()).body as OciSetup;
+    const saved = await prepare(app, "saved-target");
+    ledger.loseFinalRecord = true;
+    assert.equal((await saved.act("verify")).status, 503);
+    const sends = [...provider.requests];
+    const replay = await saved.act("verify");
+    assert.equal(replay.status, 200);
+    const status = replay.body as OciSetup;
+    assert.equal(status.draft?.window?.state, "activated");
+    assert.equal(status.lastVerified, saved.window.verifiedAt);
+    assert.notEqual(status.lastVerified, prior.lastVerified);
+    assert.deepEqual((await saved.act("verify")).body, status);
+    assert.deepEqual(provider.requests, sends);
+  } finally {
+    db.close();
+  }
+});
+
+test("a qualified Namespace read followed by a failed Identity check records the action as failed", async () => {
+  const app = openSetup();
+  const { db, request, provider } = app;
+  try {
+    const { act } = await prepare(app);
+    provider.homeRegion = "us-ashburn-1";
+    const failure = (await act("discover")).body as OciSetup;
+    assert.equal(failure.reason, "home-region-mismatch");
+    const status = (await request()).body as OciSetup;
+    assert.equal(status.draft?.window?.state, "sealed");
+    assert.deepEqual(status.draft?.window?.reads, {
+      "discovery-namespace": "failed",
+    });
+    assert.equal(status.draft?.scope, null);
+  } finally {
+    db.close();
+  }
+});
+
+test("final OCI verification proves the selected compartment belongs to the pinned tenancy before ListBuckets", async () => {
+  const app = openSetup();
+  const { db, provider } = app;
+  try {
+    await connect(app);
+    const saved = await prepare(app, "saved-target");
+    const priorBuckets = provider.requests.filter((url) =>
+      new URL(url).pathname.endsWith("/b"),
+    ).length;
+    provider.compartmentInTenancy = false;
+    const failure = (await saved.act("verify")).body as OciSetup;
+    assert.equal(failure.reason, "target-inaccessible");
+    assert.equal(failure.draft?.window?.state, "sealed");
+    assert.equal(failure.draft?.verifiedTarget, null);
+    assert.equal((await saved.act("activate")).status, 409);
+    assert.equal(
+      provider.requests.filter((url) => new URL(url).pathname.endsWith("/b"))
+        .length,
+      priorBuckets,
     );
   } finally {
     db.close();
@@ -350,6 +451,73 @@ test("owner OCI status refuses stale legacy custody when a pinned bridge becomes
   } finally {
     db.close();
   }
+});
+
+test("owner OCI status refuses a changed bridge origin before sending its credential", async () => {
+  const { db, request, provider, bridgeRequests, env } = openSetup();
+  try {
+    db.prepare(
+      "INSERT INTO berth_setup_oci_target (slot, target) VALUES (1, ?)",
+    ).run(JSON.stringify(ociFixture.target));
+    const original = env.BERTH_SETUP_TARGET_ORIGIN;
+    assert.ok(original);
+    assert.deepEqual(
+      ((await request()).body as OciSetup).target,
+      ociFixture.target,
+    );
+    assert.deepEqual(bridgeRequests, [
+      `${original}${setupOciVerificationPath}`,
+    ]);
+    env.BERTH_SETUP_TARGET_ORIGIN =
+      "https://different.compute.example.neon.tech";
+    const mismatch = (await request()).body as OciSetup;
+    assert.equal(mismatch.managed, "unavailable");
+    assert.equal(mismatch.target, null);
+    assert.deepEqual(bridgeRequests, [
+      `${original}${setupOciVerificationPath}`,
+    ]);
+    env.BERTH_SETUP_TARGET_ORIGIN = original;
+    assert.deepEqual(
+      ((await request()).body as OciSetup).target,
+      ociFixture.target,
+    );
+    assert.deepEqual(
+      bridgeRequests,
+      Array(2).fill(`${original}${setupOciVerificationPath}`),
+    );
+    assert.deepEqual(provider.requests, []);
+  } finally {
+    db.close();
+  }
+});
+
+test("the managed transport refuses destinations outside the configured origin before sending", async () => {
+  const requests: string[] = [];
+  const origin = "https://managed.compute.example.neon.tech";
+  const transport = setupTargetTransport(
+    {
+      BERTH_SETUP_TARGET_ORIGIN: origin,
+      BERTH_SETUP_TARGET_TOKEN: "t".repeat(40),
+    },
+    new AbortController().signal,
+    async (url, init) => {
+      assert.match(
+        new Headers(init?.headers).get("authorization") ?? "",
+        /^Bearer /,
+      );
+      requests.push(String(url));
+      return Response.json({});
+    },
+  );
+  for (const path of [
+    "//different.compute.example.neon.tech/private",
+    "https://different.compute.example.neon.tech/private",
+  ]) {
+    await assert.rejects(transport.send(path, "GET"), SetupTargetUnavailable);
+  }
+  assert.deepEqual(requests, []);
+  await transport.send("/private", "GET");
+  assert.deepEqual(requests, [`${origin}/private`]);
 });
 
 test("a delayed committed permit reply cannot start OCI or release its possible-send accounting", async () => {

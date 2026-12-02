@@ -100,47 +100,47 @@
             <dt>Proof expires</dt><dd><time [attr.datetime]="expires">{{ expires }}</time></dd>
           }
         </dl>
-        @if (window.state === "open") {
-          @if (canSelect()) {
-            @if (window.reads["discovery-namespace"] === undefined) {
-              <button mat-flat-button type="button" (click)="store.act('discover')" [disabled]="store.pending()">Discover OCI compartments</button>
-            } @else if (candidate.scope) {
-              @if (candidate.moreCompartments && window.reads["search-namespace"] === undefined) {
-                <form (submit)="searchCompartments($event, compartmentName.value)">
-                  <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
-                  <p id="setup-oci-search-help">Enter one exact compartment name to search within this window.</p>
-                  <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-search-help" required maxlength="100">
-                  <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
-                </form>
-              }
-              @if (candidate.compartments.length) {
-                <div class="oci-compartment-fields">
-                  <label for="setup-oci-compartment">OCI compartment</label>
-                  <p id="setup-oci-compartment-help"><a href="/setup#help-select-oci">Help choosing an OCI compartment</a></p>
-                  <select #compartment id="setup-oci-compartment" aria-describedby="setup-oci-compartment-help"
-                    [value]="store.compartmentId()" [disabled]="store.pending()" (change)="store.selectCompartment(compartment.value)">
-                    <option value="">Choose a compartment</option>
-                    @for (option of candidate.compartments; track option.id) {
-                      <option [value]="option.id">{{ option.name }} ({{ option.id }})</option>
-                    }
-                  </select>
-                  <button mat-flat-button type="button" (click)="store.act('verify', { compartment: store.compartmentId() })"
-                    [disabled]="store.pending() || !store.compartmentId()">Verify and stage OCI target</button>
-                </div>
-              } @else {
-                <p>No accessible active compartments match the selection.</p>
-              }
-            }
-          } @else {
-            <button mat-flat-button type="button" (click)="store.act('verify')" [disabled]="store.pending()">
-              {{ candidate.intent === 'saved-target' ? 'Verify saved OCI key' : 'Verify and stage OCI key' }}
-            </button>
+        @if (canDiscover()) {
+          <button mat-flat-button type="button" (click)="store.act('discover')" [disabled]="store.pending()">Discover OCI compartments</button>
+        }
+        @if (showCompartmentSelection()) {
+          @if (canSearch()) {
+            <form (submit)="searchCompartments($event, compartmentName.value)">
+              <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
+              <p id="setup-oci-search-help">Enter one exact compartment name to search within this window.</p>
+              <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-search-help" required maxlength="100">
+              <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
+            </form>
           }
+          @if (candidate.compartments.length) {
+            <div class="oci-compartment-fields">
+              <label for="setup-oci-compartment">OCI compartment</label>
+              <p id="setup-oci-compartment-help"><a href="/setup#help-select-oci">Help choosing an OCI compartment</a></p>
+              <select #compartment id="setup-oci-compartment" aria-describedby="setup-oci-compartment-help"
+                [value]="store.compartmentId()" [disabled]="store.pending() || !canVerify()" (change)="store.selectCompartment(compartment.value)">
+                <option value="">Choose a compartment</option>
+                @for (option of candidate.compartments; track option.id) {
+                  <option [value]="option.id">{{ option.name }} ({{ option.id }})</option>
+                }
+              </select>
+              <button mat-flat-button type="button" (click)="store.act('verify', { compartment: store.compartmentId() })"
+                [disabled]="store.pending() || !canVerify() || !store.compartmentId()">Verify and stage OCI target</button>
+            </div>
+          } @else {
+            <p>No accessible active compartments match the selection.</p>
+          }
+        }
+        @if (canVerifyKey()) {
+          <button mat-flat-button type="button" (click)="store.act('verify')" [disabled]="store.pending()">
+            {{ candidate.intent === 'saved-target' ? 'Verify saved OCI key' : 'Verify and stage OCI key' }}
+          </button>
+        }
+        @if (canSeal()) {
           <button mat-button type="button" (click)="store.act('seal')" [disabled]="store.pending()">Seal OCI window</button>
         }
         @if (canRetrySavedProof()) {
           <button mat-flat-button type="button" (click)="store.act('verify')" [disabled]="store.pending()">Apply saved-key verification</button>
-        } @else if (window.state === "ready") {
+        } @else if (canActivate()) {
           <button mat-flat-button type="button" (click)="activate()" [disabled]="store.pending()">Activate OCI draft</button>
         }
       }

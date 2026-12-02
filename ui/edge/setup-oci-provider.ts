@@ -58,8 +58,9 @@ export async function ociProvider(
     objectStorage = false,
   ) {
     const headers = await sign(url);
-    if (performance.now() >= deadline)
+    if (performance.now() >= deadline) {
       throw new Error("OCI Setup permit expired");
+    }
     const started = Date.now();
     const response = await fetchUntilAborted(signal, () =>
       upstream(url, {
@@ -101,7 +102,7 @@ export async function ociProvider(
     };
   }
 
-  /** Verify the exact tenancy, its ready home subscription and the signer's namespace. */
+  /** Verify the tenancy and its ready home subscription for the separately verified namespace. */
   async function scope(namespace: string): Promise<OciScope> {
     const tenancyUrl = `${identity}/tenancies/${tenancyId}`;
     const tenancy = ociResource(
@@ -193,7 +194,7 @@ export async function ociProvider(
     };
   }
 
-  /** Confirm the exact active compartment and prove Object Storage access within it. */
+  /** Confirm active membership in the pinned tenancy before asking Object Storage about the compartment. */
   async function target(
     verified: OciScope,
     compartmentId: string,
@@ -205,8 +206,13 @@ export async function ociProvider(
     const compartment = ociResource(value, "compartment");
     if (
       compartment?.id !== compartmentId ||
+      !isSetupOciCompartmentName(compartment.name) ||
       ociRecord(value)?.lifecycleState !== "ACTIVE"
     ) {
+      throw new OciAccessError("target-inaccessible");
+    }
+    const membership = await compartments(compartment.name);
+    if (!membership.compartments.some(({ id }) => id === compartmentId)) {
       throw new OciAccessError("target-inaccessible");
     }
     const buckets = new URL(`${storage}/n/${verified.namespace}/b`);

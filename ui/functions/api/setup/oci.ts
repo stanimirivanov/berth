@@ -129,12 +129,7 @@ async function showDraft(
   draft: SetupOciCandidate,
   status?: SetupOciLedgerStatus,
 ): Promise<OciSetupDraft> {
-  const window =
-    status?.window?.credentialVersion === draft.credentialVersion &&
-    status.window.expectedRevision === draft.previousRevision &&
-    status.window.intent === draft.intent
-      ? status.window
-      : null;
+  const window = candidateWindow(draft, status?.window);
   const results =
     window &&
     ociAttemptStorage(db, draft, {
@@ -200,22 +195,16 @@ function matchesPredecessor(
   );
 }
 
-/** Pin the exact authorization window supplied by the UI before the first claim. */
-function exactWindow(
+/** Expose and dispatch only a window bound to the same draft, intent and predecessor. */
+function candidateWindow(
   draft: SetupOciCandidate,
-  status: SetupOciLedgerStatus,
-  input: Omit<SetupOciAttempt, "authority">,
-): SetupOciWindow | undefined {
-  const window = status.window;
-  if (
-    window?.id === input.window &&
-    window.attempt === input.attempt &&
-    window.credentialVersion === draft.credentialVersion &&
-    window.intent === draft.intent &&
-    window.expectedRevision === draft.previousRevision
-  )
-    return window;
-  return undefined;
+  window: SetupOciWindow | null | undefined,
+): SetupOciWindow | null {
+  return window?.credentialVersion === draft.credentialVersion &&
+    window.expectedRevision === draft.previousRevision &&
+    window.intent === draft.intent
+    ? window
+    : null;
 }
 
 /** Keep target and credential drafts durable and provider-free, including before binding. */
@@ -230,37 +219,42 @@ async function prepare(
   if (
     !isSetupOciIntent(intent) ||
     Object.keys(input).length !== (intent === "saved-target" ? 2 : 3)
-  )
+  ) {
     return { error: "invalid-request" } as const;
+  }
   if (
     (intent === "first-selection") !== !saved.target ||
     (intent === "saved-target" && !saved.ciphertext)
-  )
+  ) {
     return { error: "setup-changed" } as const;
+  }
 
   const credential =
     intent === "saved-target" && saved.ciphertext
       ? await openKey(vault, saved.ciphertext)
       : ociCredential(input.credential);
-  if (!credential)
+  if (!credential) {
     return {
       error:
         intent === "saved-target"
           ? "credential-unavailable"
           : "invalid-request",
     } as const;
+  }
   if (
     status &&
     (credential.tenancyId !== status.tenancy ||
       credential.region !== status.region)
-  )
+  ) {
     return { error: "setup-changed" } as const;
+  }
   if (
     saved.target &&
     (credential.tenancyId !== saved.target.tenancy.id ||
       credential.region !== saved.target.region)
-  )
+  ) {
     return { error: "setup-changed" } as const;
+  }
   const candidate: SetupOciCandidate = {
     candidate: crypto.randomUUID(),
     credentialVersion:
@@ -288,7 +282,9 @@ async function publish(
   identity: SetupOciAttempt,
   target: OciTarget | undefined,
 ) {
-  if (!target) return "proof-unavailable";
+  if (!target) {
+    return "proof-unavailable";
+  }
   const result = ociRecord(
     await bridge.send({
       ...identity,
@@ -351,15 +347,20 @@ async function perform(
       work,
     );
   if (input.action === "discover") {
-    if (draft.intent !== "first-selection" && draft.intent !== "replace-target")
+    if (
+      draft.intent !== "first-selection" &&
+      draft.intent !== "replace-target"
+    ) {
       return "invalid-request";
+    }
     const result = await read("discovery-namespace", async (provider) => {
       const scope = await provider.scope(status.namespace);
       const selection = await provider.compartments();
       if (
         !(await results.write("discovery-namespace", { scope, ...selection }))
-      )
+      ) {
         throw new Error("OCI discovery changed");
+      }
     });
     return result.reason;
   }
@@ -368,8 +369,9 @@ async function perform(
       (draft.intent !== "first-selection" &&
         draft.intent !== "replace-target") ||
       !isSetupOciCompartmentName(input.name)
-    )
+    ) {
       return "invalid-request";
+    }
     const name = input.name;
     const result = await read("search-namespace", async (provider) => {
       if (
@@ -377,8 +379,9 @@ async function perform(
           "search-namespace",
           await provider.compartments(name),
         ))
-      )
+      ) {
         throw new Error("OCI search changed");
+      }
     });
     return result.reason;
   }
@@ -390,13 +393,17 @@ async function perform(
   if (
     !isSetupOcid(compartment, "compartment") ||
     (window.compartment && window.compartment !== compartment)
-  )
+  ) {
     return "invalid-request";
+  }
   // A concurrent final verification cannot pick a different compartment for this attempt.
-  if (!(await results.write("selection", { compartment })))
+  if (!(await results.write("selection", { compartment }))) {
     return "setup-changed";
+  }
   const namespace = await read("verify-namespace", async () => {});
-  if (namespace.kind !== "ok") return namespace.reason;
+  if (namespace.kind !== "recorded") {
+    return namespace.reason;
+  }
   const buckets = await read(
     "verify-buckets",
     async (provider, signal) => {
@@ -412,12 +419,15 @@ async function perform(
       if (
         !(await results.write("verify-buckets", target)) ||
         !(await results.stageTarget(pin, target))
-      )
+      ) {
         throw new Error("OCI target changed");
+      }
     },
     compartment,
   );
-  if (buckets.kind !== "ok") return buckets.reason;
+  if (buckets.kind !== "recorded") {
+    return buckets.reason;
+  }
   if (draft.intent === "saved-target") {
     const kind = await publish(
       bridge,
@@ -425,7 +435,9 @@ async function perform(
       identity,
       ociTarget(await results.read("verify-buckets")),
     );
-    if (kind !== "activated") return kind;
+    if (kind !== "activated") {
+      return kind;
+    }
   }
   return undefined;
 }
@@ -436,23 +448,34 @@ export async function onRequest(
   upstream: typeof fetch = fetch,
 ): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/setup/oci")
+  if (url.pathname !== "/api/setup/oci") {
     return reply({ error: "not-found" }, 404);
+  }
   const post = request.method === "POST";
-  if (!post && request.method !== "GET")
+  if (!post && request.method !== "GET") {
     return reply({ error: "method-not-allowed" }, 405, { allow: "GET, POST" });
-  if (!hasSetupRequestOrigin(request, url.origin, post))
+  }
+  if (!hasSetupRequestOrigin(request, url.origin, post)) {
     return reply({ error: "forbidden" }, 403);
+  }
   const access = await setupOwner(request, env, upstream);
-  if (access === "unauthorized") return reply({ error: access }, 401);
+  if (access === "unauthorized") {
+    return reply({ error: access }, 401);
+  }
   const db = env.BERTH_SETUP_DB;
   const pages = setupPages({
     accountId: env.BERTH_SETUP_PAGES_ACCOUNT_ID,
     origin: env.BERTH_SETUP_PAGES_ORIGIN,
   });
-  if (access !== "owner" || !pages) return reply({ error: "unavailable" }, 503);
-  if (url.origin !== pages.origin) return reply({ error: "forbidden" }, 403);
-  if (url.search) return reply({ error: "invalid-request" }, 400);
+  if (access !== "owner" || !pages) {
+    return reply({ error: "unavailable" }, 503);
+  }
+  if (url.origin !== pages.origin) {
+    return reply({ error: "forbidden" }, 403);
+  }
+  if (url.search) {
+    return reply({ error: "invalid-request" }, 400);
+  }
   const statusHeader = post ? undefined : { "x-berth-oci-setup": "held-v1" };
   const unavailable = () =>
     reply(
@@ -467,23 +490,27 @@ export async function onRequest(
       200,
       statusHeader,
     );
-  if (!db)
+  if (!db) {
     return post ? reply({ error: "custody-unavailable" }, 503) : unavailable();
+  }
 
   try {
     let input: Record<string, unknown> | undefined;
     if (post) {
       const body = await readSetupRequestJson(request, 10 * 1024);
-      if ("errorStatus" in body)
+      if ("errorStatus" in body) {
         return reply({ error: "invalid-request" }, body.errorStatus);
+      }
       input = ociRecord(body.value);
-      if (!input || typeof input.action !== "string")
+      if (!input || typeof input.action !== "string") {
         return reply({ error: "invalid-request" }, 400);
+      }
     }
     const requested =
       input && "candidate" in input ? input.candidate : undefined;
-    if (requested !== undefined && !isSetupTargetRevision(requested))
+    if (requested !== undefined && !isSetupTargetRevision(requested)) {
       return reply({ error: "invalid-request" }, 400);
+    }
     const draft = await readOciCandidate(db, requested);
     const bridge = ociVerificationBridge(
       db,
@@ -522,45 +549,61 @@ export async function onRequest(
         statusHeader,
       );
 
-    if (!input) return await statusReply();
-    if (!vault) return reply({ error: "custody-unavailable" }, 503);
+    if (!input) {
+      return await statusReply();
+    }
+    if (!vault) {
+      return reply({ error: "custody-unavailable" }, 503);
+    }
     if (input.action === "draft") {
       const result = await prepare(db, input, saved, binding?.status, vault);
-      if ("error" in result)
+      if ("error" in result) {
         return reply(
           { error: result.error },
           result.error === "invalid-request" ? 400 : 409,
         );
+      }
       const context = binding && {
         ...binding,
         status: { ...binding.status, window: null },
       };
       return await statusReply(result.candidate, context);
     }
-    if (!binding) return reply({ error: "managed-unavailable" }, 503);
+    if (!binding) {
+      return reply({ error: "managed-unavailable" }, 503);
+    }
     if (
       !isSetupTargetRevision(input.candidate) ||
       !isSetupTargetRevision(input.window) ||
       !isSetupTargetRevision(input.attempt) ||
       !draft
-    )
+    ) {
       return reply({ error: "invalid-request" }, 400);
+    }
     const identity = {
       authority: binding.status.authority,
       window: input.window,
       attempt: input.attempt,
     };
     if (input.action === "activate") {
-      if (Object.keys(input).length !== 4)
+      if (Object.keys(input).length !== 4) {
         return reply({ error: "invalid-request" }, 400);
+      }
       const staged = ociTarget(
         await ociAttemptStorage(db, draft, identity).read("verify-buckets"),
       );
       const kind = await publish(bridge, draft, identity, staged);
-      if (kind !== "activated") return reply({ error: kind }, 409);
+      if (kind !== "activated") {
+        return reply({ error: kind }, 409);
+      }
     } else {
-      const window = exactWindow(draft, binding.status, identity);
-      if (!window) return reply({ error: "window-required" }, 409);
+      const window = candidateWindow(draft, binding.status.window);
+      if (
+        window?.id !== identity.window ||
+        window.attempt !== identity.attempt
+      ) {
+        return reply({ error: "window-required" }, 409);
+      }
       if (input.action === "seal" && Object.keys(input).length === 4) {
         await bridge.send({ ...identity, action: "seal" });
       } else {
@@ -576,24 +619,36 @@ export async function onRequest(
               (input.action === "verify" && selecting)) &&
               Object.keys(input).length === 5)
           )
-        )
+        ) {
           return reply({ error: "invalid-request" }, 400);
+        }
         if (!matchesPredecessor(draft, binding.status, saved)) {
-          if (window.state === "activated") return await statusReply();
+          if (window.state === "activated") {
+            return await statusReply();
+          }
           return reply({ error: "setup-changed" }, 409);
         }
         if (
-          window.state === "open" ||
-          (draft.intent === "saved-target" &&
-            (window.state === "verified" || window.state === "ready"))
+          input.action === "verify" &&
+          draft.intent === "saved-target" &&
+          (window.state === "verified" || window.state === "ready")
         ) {
+          const staged = ociTarget(
+            await ociAttemptStorage(db, draft, identity).read("verify-buckets"),
+          );
+          const kind = await publish(bridge, draft, identity, staged);
+          if (kind !== "activated") {
+            return reply({ error: kind }, 409);
+          }
+        } else if (window.state === "open") {
           const credential = await openKey(vault, draft.ciphertext);
           if (
             !credential ||
             credential.tenancyId !== binding.status.tenancy ||
             credential.region !== binding.status.region
-          )
+          ) {
             return reply({ error: "credential-unavailable" }, 409);
+          }
           const failure = await perform(
             input,
             db,

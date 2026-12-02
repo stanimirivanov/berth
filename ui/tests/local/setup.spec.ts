@@ -712,6 +712,63 @@ test("OCI Setup clears the visible scope and credential fields when owner access
   }
 });
 
+test("OCI Setup distinguishes settled failure, unknown outcome and an owner seal after refresh", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await enterOciCredential(page);
+    await page.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    const discover = page.getByRole("button", {
+      name: "Discover OCI compartments",
+    });
+    const refresh = page.getByRole("button", { name: "Refresh OCI status" });
+    const panel = page.locator("berth-setup-oci-panel");
+    await authorizeOci(page, app);
+    app.oci.homeRegion = "us-ashburn-1";
+    await discover.click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "OCI could not confirm",
+    );
+    await refresh.click();
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(
+      panel.getByText(
+        "An OCI verification step failed. Authorize a fresh held window to try again.",
+      ),
+    ).toBeVisible();
+    await expect(discover).toHaveCount(0);
+
+    await authorizeOci(page, app);
+    app.oci.qualified = false;
+    await discover.click();
+    await expect(panel.getByRole("alert")).toBeVisible();
+    await refresh.click();
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(
+      panel.getByText(
+        "An OCI read has an unknown outcome. Reconcile the possible request before reopening managed activity.",
+      ),
+    ).toBeVisible();
+    await expect(discover).toHaveCount(0);
+
+    await authorizeOci(page, app);
+    await panel.getByRole("button", { name: "Seal OCI window" }).click();
+    await expect(
+      panel.getByText("Verification window sealed without successful proof."),
+    ).toBeVisible();
+  } finally {
+    app.stop();
+  }
+});
+
 test("the owner can search by exact OCI compartment name when the initial choices are incomplete", async ({
   page,
 }) => {

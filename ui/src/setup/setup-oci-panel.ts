@@ -40,12 +40,41 @@ export class SetupOciPanel implements OnInit {
       ? "/setup#help-reconnect-oci"
       : "/setup#help-connect-oci",
   );
-  protected readonly canSelect = computed(() => {
+  private readonly openDraft = computed(() => {
     const draft = this.draft();
+    return draft?.window?.state === "open" ? draft : null;
+  });
+  private readonly selectsCompartment = computed(() => {
+    const intent = this.openDraft()?.intent;
+    return intent === "first-selection" || intent === "replace-target";
+  });
+  protected readonly canDiscover = computed(
+    () =>
+      this.selectsCompartment() &&
+      this.openDraft()?.window?.reads["discovery-namespace"] === undefined,
+  );
+  protected readonly showCompartmentSelection = computed(
+    () => this.selectsCompartment() && !!this.openDraft()?.scope,
+  );
+  protected readonly canSearch = computed(() => {
+    const draft = this.openDraft();
     return (
-      draft?.intent === "first-selection" || draft?.intent === "replace-target"
+      this.showCompartmentSelection() &&
+      !!draft?.moreCompartments &&
+      draft.window?.reads["search-namespace"] === undefined
     );
   });
+  protected readonly canVerify = computed(() => {
+    const draft = this.openDraft();
+    return !!draft && draft.window?.reads["verify-namespace"] === undefined;
+  });
+  protected readonly canVerifyKey = computed(
+    () => this.canVerify() && !this.selectsCompartment(),
+  );
+  protected readonly canSeal = computed(() => !!this.openDraft());
+  protected readonly canActivate = computed(
+    () => this.draft()?.window?.state === "ready" && !this.canRetrySavedProof(),
+  );
   protected readonly canRetrySavedProof = computed(() => {
     const draft = this.draft();
     return (
@@ -54,8 +83,12 @@ export class SetupOciPanel implements OnInit {
     );
   });
   protected readonly windowMessage = computed(() => {
-    switch (this.draft()?.window?.state) {
+    const window = this.draft()?.window;
+    switch (window?.state) {
       case "open":
+        if (window.reads["verify-namespace"] !== undefined) {
+          return "OCI verification started. Refresh to check its outcome or seal the window to end this attempt.";
+        }
         return "Verification window open.";
       case "verified":
         return "Verified. Complete owner drain and re-attestation before activation.";
@@ -63,8 +96,16 @@ export class SetupOciPanel implements OnInit {
         return "Verified and ready to activate.";
       case "expired":
         return "Verification window or proof expired.";
-      case "sealed":
+      case "sealed": {
+        const reads = Object.values(window.reads);
+        if (reads.includes("unknown") || reads.includes(null)) {
+          return "An OCI read has an unknown outcome. Reconcile the possible request before reopening managed activity.";
+        }
+        if (reads.includes("failed")) {
+          return "An OCI verification step failed. Authorize a fresh held window to try again.";
+        }
         return "Verification window sealed without successful proof.";
+      }
       case "activated":
         return "Verification applied to the saved OCI connection.";
       default:

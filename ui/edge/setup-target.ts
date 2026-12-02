@@ -64,8 +64,13 @@ export function setupTargetTransport(
     origin,
     /** Complete the bounded private response before exposing any decision to Pages. */
     async send(path: string, method: "GET" | "PUT" | "POST", payload?: object) {
-      if (!configured) throw new SetupTargetUnavailable();
-      const url = new URL(path, site);
+      if (!configured) {
+        throw new SetupTargetUnavailable();
+      }
+      const url = URL.parse(path, site);
+      if (url?.origin !== site.origin) {
+        throw new SetupTargetUnavailable();
+      }
       try {
         const response = await fetchUntilAborted(signal, () =>
           upstream(url, {
@@ -101,6 +106,22 @@ export function setupTargetTransport(
   };
 }
 
+/** Read the stored authority and reject a changed origin before sending its credential. */
+export async function readSetupTargetPin(
+  db: SetupProviderDatabase,
+  origin: string | undefined,
+) {
+  const pin = await db
+    .prepare(
+      "SELECT authority FROM berth_setup_target_authority WHERE slot = 1",
+    )
+    .first<{ authority: string }>();
+  if (pin && (!origin || !pin.authority.startsWith(`${origin}/`))) {
+    throw new SetupTargetUnavailable();
+  }
+  return pin;
+}
+
 /** Pin the first verified managed authority and refuse later origin or identity changes. */
 export async function pinSetupTargetAuthority(
   db: SetupProviderDatabase,
@@ -109,11 +130,7 @@ export async function pinSetupTargetAuthority(
 ) {
   if (!origin) throw new SetupTargetUnavailable();
   const verified = `${origin}/${authority}`;
-  const pinned = await db
-    .prepare(
-      "SELECT authority FROM berth_setup_target_authority WHERE slot = 1",
-    )
-    .first<{ authority: string }>();
+  const pinned = await readSetupTargetPin(db, origin);
   if (pinned) {
     if (pinned.authority !== verified) throw new SetupTargetUnavailable();
     return verified;
@@ -175,11 +192,7 @@ export function setupTargetActivation<T>(
   return {
     /** Resolve the active version before returning any saved target or opening a key. */
     async current() {
-      const binding = await db
-        .prepare(
-          "SELECT authority FROM berth_setup_target_authority WHERE slot = 1",
-        )
-        .first<{ authority: string }>();
+      const binding = await readSetupTargetPin(db, origin);
       if (!configured) {
         if (
           !binding &&
@@ -189,8 +202,6 @@ export function setupTargetActivation<T>(
           return null;
         throw new SetupTargetUnavailable();
       }
-      if (binding && !binding.authority.startsWith(`${origin}/`))
-        throw new SetupTargetUnavailable();
       const value = await send("GET");
       if (
         !isSetupTargetAuthority(value?.authority) ||

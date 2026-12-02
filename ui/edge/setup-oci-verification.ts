@@ -16,6 +16,7 @@ import type { SetupOciCandidate } from "./setup-oci-storage.js";
 import type { SetupProviderDatabase } from "./setup-provider-storage.js";
 import {
   pinSetupTargetAuthority,
+  readSetupTargetPin,
   type SetupTargetBindings,
   SetupTargetUnavailable,
   setupTargetTransport,
@@ -40,10 +41,13 @@ export function ociVerificationBridge(
     send,
     /** Require the same D1 authority pin used by runtime readiness and Neon activation. */
     async status(candidate?: string) {
+      await readSetupTargetPin(db, transport.origin);
       const status = decodeSetupOciLedgerStatus(
         await send({ action: "status", ...(candidate && { candidate }) }),
       );
-      if (!status) throw new SetupTargetUnavailable();
+      if (!status) {
+        throw new SetupTargetUnavailable();
+      }
       const pin = await pinSetupTargetAuthority(
         db,
         transport.origin,
@@ -54,8 +58,8 @@ export function ociVerificationBridge(
   };
 }
 
-/** A staged step either advanced, replayed an accepted result, or left the current status intact. */
-type StepResult = { kind: "ok" | "stopped"; reason?: OciAccessReason };
+/** Only the handler that obtained and settled a fresh permit can advance the action. */
+type StepResult = { kind: "recorded" | "stopped"; reason?: OciAccessReason };
 
 /** No caller can issue a provider read without the unique committed permit for this step. */
 export async function readOciVerification(
@@ -73,16 +77,17 @@ export async function readOciVerification(
 ): Promise<StepResult> {
   const start = performance.now();
   const claim = decodeSetupOciClaim(await bridge.send(command));
-  if (!claim) throw new SetupTargetUnavailable();
-  if (claim.kind === "replayed")
-    return { kind: claim.outcome === "ok" ? "ok" : "stopped" };
-  if (claim.kind !== "dispatch") return { kind: "stopped" };
+  if (!claim) {
+    throw new SetupTargetUnavailable();
+  }
+  if (claim.kind !== "dispatch") {
+    return { kind: "stopped" };
+  }
   const { authority, window, attempt, step, compartment } = command;
   const identity = { authority, window, attempt };
   let receipt: SetupOciResponseReceipt | undefined;
   let outcome: SetupOciOutcome = "unknown";
   let reason: OciAccessReason | undefined;
-  let complete = false;
   try {
     // Conservatively count the complete SQL round trip, including the private HTTP response.
     const deadline = start + claim.remainingMs;
@@ -96,8 +101,9 @@ export async function readOciVerification(
       claim.compartment !== compartment ||
       claim.operation !==
         (step === "verify-buckets" ? "list-buckets" : "get-namespace")
-    )
+    ) {
       throw new Error("OCI Setup permit unusable");
+    }
     const signal = AbortSignal.any([
       requestSignal,
       AbortSignal.timeout(remaining),
@@ -113,30 +119,29 @@ export async function readOciVerification(
     );
     if (step !== "verify-buckets") {
       await provider.verifyNamespace(namespace);
-      if (!receipt) throw new Error("Unqualified OCI namespace receipt");
-      outcome = "ok";
+      if (!receipt) {
+        throw new Error("Unqualified OCI namespace receipt");
+      }
     }
     await work(provider, signal);
     signal.throwIfAborted();
-    if (performance.now() >= deadline)
+    if (performance.now() >= deadline) {
       throw new Error("OCI Setup permit expired");
+    }
     if (receipt) {
       outcome = "ok";
-      complete = true;
     }
   } catch (failure) {
-    if (receipt && outcome !== "ok") outcome = "failed";
+    if (receipt) {
+      outcome = "failed";
+    }
     reason =
       failure instanceof OciAccessError
         ? failure.reason
         : "provider-unavailable";
   }
 
-  // A qualified namespace charge remains valid if a later bounded Identity read failed.
-  // Seal first so a concurrent action cannot advance from that successful namespace receipt.
-  if (!complete && outcome === "ok") {
-    await bridge.send({ ...identity, action: "seal" });
-  }
+  // Recording a failed action preserves any qualified charge and seals the window atomically.
   const settlement = await bridge.send(
     await settlementCommand(identity, claim.receipt, outcome, receipt),
   );
@@ -150,8 +155,8 @@ export async function readOciVerification(
     await bridge.send({ ...identity, action: "seal" });
     return { kind: "stopped", reason: "provider-unavailable" };
   }
-  return complete
-    ? { kind: "ok" }
+  return outcome === "ok"
+    ? { kind: "recorded" }
     : { kind: "stopped", reason: reason ?? "provider-unavailable" };
 }
 

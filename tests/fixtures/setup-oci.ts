@@ -111,6 +111,7 @@ export function setupOciProvider() {
     abortedNamespace: false,
     revoked: false,
     compartmentAvailable: true,
+    compartmentInTenancy: true,
     largeCompartmentList: false,
     homeRegion: region,
     namespace,
@@ -171,7 +172,10 @@ export function setupOciProvider() {
           if (url.searchParams.has("name")) {
             const name = url.searchParams.get("name");
             return Response.json(
-              [compartment, otherCompartment]
+              [
+                ...(fixture.compartmentInTenancy ? [compartment] : []),
+                otherCompartment,
+              ]
                 .filter((entry) => entry.name === name)
                 .map((entry) => ({ ...entry, lifecycleState: "ACTIVE" })),
             );
@@ -214,7 +218,9 @@ export function setupOciProvider() {
           if (fixture.compartmentAvailable) {
             return Response.json({
               ...compartment,
-              compartmentId: tenancy.id,
+              compartmentId: fixture.compartmentInTenancy
+                ? otherCompartment.id
+                : "ocid1.tenancy.oc1..aaaaanothertenancy",
               lifecycleState: "ACTIVE",
             });
           }
