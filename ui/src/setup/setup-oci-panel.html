@@ -23,11 +23,11 @@
       @case ("connected") { <p>OCI compartment saved and access verified.</p> }
       @case ("reconnect") {
         <p>{{ verificationMessage() }}</p>
-        <p><a href="{{ ociCredentialHelp() }}">Help reconnecting OCI</a></p>
+        <p><a href="{{ target() ? '/setup#help-reconnect-oci' : '/setup#help-connect-oci' }}">Help reconnecting OCI</a></p>
       }
       @case ("unavailable") {
         <p>{{ verificationMessage() }}</p>
-        <p><a href="/setup#help-reconnect-oci">Help restoring OCI access</a></p>
+        <p><a href="{{ target() || connection.reason === 'custody-unavailable' ? '/setup#help-reconnect-oci' : '/setup#help-connect-oci' }}">Help restoring OCI access</a></p>
       }
       @case ("choose") {
         @if (connection.moreCompartments) {
@@ -160,11 +160,20 @@
   <p role="status">Checking OCI access…</p>
 }
 @if (store.error(); as error) {
-  <p role="alert">{{ error }}</p>
-  @if (store.mode() === "change") {
-    <p><a href="/setup#help-change-target">Help with blocked OCI activation</a></p>
-  } @else {
-    <p><a href="{{ ociCredentialHelp() }}">Help restoring the OCI connection</a></p>
+  <p role="alert">{{ error.message }}</p>
+  @switch (error.help) {
+    @case ("activation") {
+      <p><a href="/setup#help-change-target">Help with blocked OCI activation</a></p>
+    }
+    @case ("selection") {
+      <p><a href="/setup#help-select-oci">Help with OCI compartment access</a></p>
+    }
+    @case ("custody") {
+      <p><a href="/setup#help-reconnect-oci">Help restoring OCI credential storage</a></p>
+    }
+    @default {
+      <p><a href="{{ ociCredentialHelp() }}">Help with these OCI key details</a></p>
+    }
   }
 }
 @if (showReload()) {

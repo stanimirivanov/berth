@@ -22,7 +22,7 @@
       }
       @case ("unavailable") {
         <p>Could not verify Neon access. Try again.</p>
-        <p><a href="{{ neonCredentialHelp() }}">Help verifying Neon access</a></p>
+        <p><a href="{{ target() ? '/setup#help-reconnect-neon' : '/setup#help-connect-neon' }}">Help verifying Neon access</a></p>
       }
       @case ("choose") {
         @if (connection.projects.length === 0) {
@@ -91,11 +91,17 @@
   <p role="status">Checking Neon access…</p>
 }
 @if (store.error(); as error) {
-  <p role="alert">{{ error }}</p>
-  @if (store.changing()) {
-    <p><a href="/setup#help-change-target">Help with blocked Neon activation</a></p>
-  } @else {
-    <p><a href="{{ neonCredentialHelp() }}">Help restoring Neon access</a></p>
+  <p role="alert">{{ error.message }}</p>
+  @switch (error.help) {
+    @case ("activation") {
+      <p><a href="/setup#help-change-target">Help with blocked Neon activation</a></p>
+    }
+    @case ("selection") {
+      <p><a href="/setup#help-select-neon">Help with Neon project and branch access</a></p>
+    }
+    @default {
+      <p><a href="{{ neonCredentialHelp() }}">Help with this Neon API key</a></p>
+    }
   }
 }
 @if (showReload()) {

@@ -9,7 +9,7 @@ import {
   ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
-import { SetupHelp } from "./setup-help";
+import { SetupHelp } from "./components/setup-help";
 import { SetupNeonPanel } from "./setup-neon-panel";
 import { SetupOciPanel } from "./setup-oci-panel";
 import { SetupReadinessPanel } from "./setup-readiness-panel";

@@ -47,12 +47,12 @@ export class SetupNeonPanel implements OnInit {
     () =>
       this.store.projectId() !== "" &&
       !this.store.pending() &&
-      this.store.error() === "",
+      this.store.error() === null,
   );
 
   protected readonly showReload = computed(
     () =>
-      this.store.error() !== "" ||
+      this.store.error() !== null ||
       this.store.connection()?.state === "unavailable",
   );
 

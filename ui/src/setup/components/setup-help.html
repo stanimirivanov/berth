@@ -45,6 +45,7 @@
   <h3 id="help-reconnect-neon" tabindex="-1">Reconnect Neon</h3>
   <p>Use a replacement project-scoped API key that can access the saved project and branch. Enter it in <strong>Neon API key</strong> and select <strong>Reconnect Neon</strong>. Berth verifies both saved resources before replacing the key.</p>
   <p>If access is still unverified, compare the saved project and branch names with the Neon Console and verify the replacement key has access to that project.</p>
+  <p>If Setup cannot verify the Neon writer, confirm that the saved branch has a direct read-write compute endpoint in the Neon Console, then <a href="/setup#help-operation-readiness">check operation readiness</a> again.</p>
   @if (draftSaved()) {
     <p><a href="/setup#setup-neon">Back to Neon connection</a></p>
   }

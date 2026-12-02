@@ -10,7 +10,12 @@ import {
   readOciSetup,
   saveOciCompartment,
 } from "./setup-oci-data-access";
-import { setupTargetMessage } from "./setup-target-message";
+import {
+  type SetupProviderAction,
+  type SetupProviderError,
+  setupErrorHelp,
+  setupTargetMessage,
+} from "./setup-provider-error";
 
 /** Keep the signed-in visit's visible state and compartment selection only. */
 interface OciViewState {
@@ -20,7 +25,7 @@ interface OciViewState {
   compartmentId: string;
   searchName: string;
   pending: boolean;
-  error: string;
+  error: SetupProviderError | null;
 }
 
 const initialState: OciViewState = {
@@ -30,7 +35,7 @@ const initialState: OciViewState = {
   compartmentId: "",
   searchName: "",
   pending: false,
-  error: "",
+  error: null,
 };
 
 /** Give specific recovery instructions for failures known to Setup. */
@@ -68,11 +73,15 @@ export const SetupOciStore = signalStore(
   withState(initialState),
   withMethods((store) => {
     /** Serialize requests and discard protected state once owner access is denied. */
-    async function run(action: () => Promise<OciSetup>, searchName = "") {
+    async function run(
+      kind: SetupProviderAction,
+      action: () => Promise<OciSetup>,
+      searchName = "",
+    ) {
       if (store.pending()) {
         return;
       }
-      patchState(store, { pending: true, error: "" });
+      patchState(store, { pending: true, error: null });
       try {
         const connection = await action();
         if (connection.state === "choose" && connection.draft) {
@@ -90,15 +99,17 @@ export const SetupOciStore = signalStore(
             searchName: connection.state === "choose" ? searchName : "",
           });
         }
-      } catch (error) {
+      } catch (failure) {
         const reason =
-          error instanceof OciSetupRequestError ? error.reason : undefined;
-        const message = ociSetupErrorMessage(reason);
-        if (reason === "unauthorized") {
-          patchState(store, { ...initialState, error: message });
-        } else {
-          patchState(store, { error: message });
-        }
+          failure instanceof OciSetupRequestError ? failure.reason : undefined;
+        const error = {
+          message: ociSetupErrorMessage(reason),
+          help: setupErrorHelp(kind, reason),
+        };
+        patchState(
+          store,
+          reason === "unauthorized" ? { ...initialState, error } : { error },
+        );
       } finally {
         patchState(store, { pending: false });
       }
@@ -107,7 +118,7 @@ export const SetupOciStore = signalStore(
     return {
       /** Restore the latest OCI state when opening Setup. */
       async load() {
-        await run(readOciSetup);
+        await run("connection", readOciSetup);
       },
       /** Replace the saved OCI key only after verification succeeds. */
       async connect(readCredential: () => Promise<OciCredential>) {
@@ -115,7 +126,7 @@ export const SetupOciStore = signalStore(
         const target =
           connection && "target" in connection ? connection.target : null;
         const changing = store.mode() === "change";
-        await run(async () =>
+        await run("connection", async () =>
           connectOci(await readCredential(), changing, target),
         );
       },
@@ -126,19 +137,26 @@ export const SetupOciStore = signalStore(
           candidate: null,
           compartmentId: "",
           searchName: "",
-          error: "",
+          error: null,
         });
       },
       /** Replace the visible choices with the provider's exact-name matches. */
       async search(name: string) {
         if (name && !isSetupOciCompartmentName(name)) {
           patchState(store, {
-            error:
-              "Enter the exact OCI compartment name, up to 100 letters, numbers, periods, hyphens or underscores.",
+            error: {
+              message:
+                "Enter the exact OCI compartment name, up to 100 letters, numbers, periods, hyphens or underscores.",
+              help: "selection",
+            },
           });
           return;
         }
-        await run(() => readOciSetup(name, store.candidate()?.draft), name);
+        await run(
+          "selection",
+          () => readOciSetup(name, store.candidate()?.draft),
+          name,
+        );
       },
       /** Retain the selected compartment until the owner saves it. */
       selectCompartment(compartmentId: string) {
@@ -153,7 +171,10 @@ export const SetupOciStore = signalStore(
             ({ id }) => id === compartmentId,
           );
           if (compartment) {
-            await run(() => saveOciCompartment(compartment, connection.draft));
+            const draft = connection.draft;
+            await run(draft ? "activation" : "selection", () =>
+              saveOciCompartment(compartment, draft),
+            );
           }
         }
       },

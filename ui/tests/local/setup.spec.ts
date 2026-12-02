@@ -732,10 +732,139 @@ test("the owner can search by exact OCI compartment name when the initial choice
   }
 });
 
+test("Neon replacement help follows rejected credentials and failed branch discovery", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  const key = page.getByLabel("Neon API key", { exact: true });
+  const project = page.getByLabel("Neon project", { exact: true });
+  const neon = page
+    .getByRole("heading", { name: "Neon connection" })
+    .locator("..");
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await key.fill(neonFixture.initial);
+    await neon.getByRole("button", { name: "Connect Neon" }).click();
+    await project.selectOption({ label: neonFixture.project.name });
+    await page
+      .getByLabel("Neon branch", { exact: true })
+      .selectOption({ label: neonFixture.branch.name });
+    await neon.getByRole("button", { name: "Save Neon branch" }).click();
+    await neon.getByRole("button", { name: "Change Neon target" }).click();
+
+    const find = neon.getByRole("button", { name: "Find Neon targets" });
+    await key.fill(neonFixture.rejected);
+    await find.click();
+    await expect(neon.getByRole("alert")).toHaveText(
+      "Neon rejected this API key.",
+    );
+    await neon
+      .getByRole("link", { name: "Help with this Neon API key" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Connect Neon", exact: true }),
+    ).toBeFocused();
+
+    await key.fill(neonFixture.wrongProject);
+    await find.click();
+    await project.selectOption({ label: neonFixture.otherProject.name });
+    await expect(neon.getByRole("alert")).toContainText(
+      "cannot access the requested Neon project or branch",
+    );
+    await neon
+      .getByRole("link", { name: "Help with Neon project and branch access" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Choose a Neon project and branch" }),
+    ).toBeFocused();
+    await expect(neon.locator("dd").last()).toHaveText(neonFixture.branch.name);
+  } finally {
+    app.stop();
+  }
+});
+
+test("OCI Help follows compartment failures and rejected replacement keys", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  const { target, replacement } = ociFixture;
+  const oci = page
+    .getByRole("heading", { name: "OCI connection" })
+    .locator("..");
+  const selectionHelp = oci.getByRole("link", {
+    name: "Help with OCI compartment access",
+  });
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await enterOciCredential(page, replacement);
+    await oci.getByRole("button", { name: "Connect OCI" }).click();
+    await page
+      .getByLabel("OCI compartment", { exact: true })
+      .selectOption({ label: target.compartment.name });
+    const save = oci.getByRole("button", { name: "Save OCI compartment" });
+    app.oci.compartmentAvailable = false;
+    await save.click();
+    await expect(oci.getByRole("alert")).toContainText(
+      "cannot verify access to the requested compartment",
+    );
+    await expect(selectionHelp).toHaveAttribute(
+      "href",
+      "/setup#help-select-oci",
+    );
+    app.oci.compartmentAvailable = true;
+    await save.click();
+    await oci.getByRole("button", { name: "Change OCI target" }).click();
+
+    app.oci.revoked = true;
+    const find = oci.getByRole("button", { name: "Find OCI targets" });
+    await enterOciCredential(page);
+    await find.click();
+    await expect(oci.getByRole("alert")).toContainText(
+      "OCI could not authenticate this request",
+    );
+    await oci
+      .getByRole("link", { name: "Help with these OCI key details" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Connect OCI", exact: true }),
+    ).toBeFocused();
+
+    app.oci.largeCompartmentList = true;
+    await enterOciCredential(page, replacement);
+    await find.click();
+    await page
+      .getByLabel("Exact OCI compartment name", { exact: true })
+      .fill("invalid name");
+    await oci.getByRole("button", { name: "Find OCI compartment" }).click();
+    await expect(oci.getByRole("alert")).toContainText(
+      "Enter the exact OCI compartment name",
+    );
+    await selectionHelp.click();
+    await expect(
+      page.getByRole("heading", { name: "Choose an OCI compartment" }),
+    ).toBeFocused();
+    await expect(oci.locator("dl").first().locator("dd").last()).toHaveText(
+      target.compartment.name,
+    );
+  } finally {
+    app.stop();
+  }
+});
+
 test("the owner keeps the current target while queued and unresolved work blocks a verified replacement", async ({
   page,
 }) => {
-  let blocker: "active-operation" | "unresolved-write" | undefined;
+  let blocker:
+    | "active-operation"
+    | "unresolved-write"
+    | "setup-changed"
+    | undefined;
   let authority = "a".repeat(64);
   let revision: string | null = null;
   const app = await serveSetup(true, async (target, options) => {
@@ -837,6 +966,14 @@ test("the owner keeps the current target while queued and unresolved work blocks
       "provider write still needs reconciliation",
     );
     await expect(neon.locator("dd").last()).toHaveText("Renamed trial branch");
+
+    blocker = "setup-changed";
+    await activate.click();
+    await expect(neon.getByRole("alert")).toContainText("Neon Setup changed");
+    await expect(activationHelp).toHaveAttribute(
+      "href",
+      "/setup#help-change-target",
+    );
 
     blocker = undefined;
     await activate.click();

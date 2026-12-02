@@ -67,7 +67,7 @@ export class SetupOciPanel implements OnInit {
 
   protected readonly showReload = computed(
     () =>
-      this.store.error() !== "" ||
+      this.store.error() !== null ||
       this.store.connection()?.state === "unavailable",
   );
 
