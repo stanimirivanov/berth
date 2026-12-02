@@ -579,7 +579,12 @@ async function connectOci(page: Page, app: SetupBrowser) {
   await page
     .getByRole("button", { name: "Verify and stage OCI target" })
     .click();
-  await expect(page.getByText(/Complete owner drain/)).toBeVisible();
+  await expect(
+    page.getByText(
+      "Verified. Complete owner drain and re-attestation before activation.",
+      { exact: true },
+    ),
+  ).toBeVisible();
   app.ledger.reopen(window);
   await page.getByRole("button", { name: "Refresh OCI status" }).click();
   await page.getByRole("button", { name: "Activate OCI draft" }).click();
@@ -650,7 +655,12 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
     await panel
       .getByRole("button", { name: "Verify and stage OCI key" })
       .click();
-    await expect(page.getByText(/Complete owner drain/)).toBeVisible();
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     await expect(panel.locator("time").first()).toHaveAttribute(
       "datetime",
       verified ?? "",
@@ -732,7 +742,12 @@ test("the owner can search by exact OCI compartment name when the initial choice
     await page
       .getByRole("button", { name: "Verify and stage OCI target" })
       .click();
-    await expect(page.getByText(/Complete owner drain/)).toBeVisible();
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     app.ledger.reopen(window);
     await page.getByRole("button", { name: "Refresh OCI status" }).click();
     await page.getByRole("button", { name: "Activate OCI draft" }).click();
@@ -1035,7 +1050,12 @@ test("the owner can rotate the active OCI key and activate a separately verified
     await panel
       .getByRole("button", { name: "Verify and stage OCI key" })
       .click();
-    await expect(page.getByText(/Complete owner drain/)).toBeVisible();
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     await expect(lastVerified).toHaveAttribute("datetime", initialTime ?? "");
     app.ledger.reopen(rotation);
     await panel.getByRole("button", { name: "Refresh OCI status" }).click();
@@ -1061,7 +1081,12 @@ test("the owner can rotate the active OCI key and activate a separately verified
     await panel
       .getByRole("button", { name: "Verify and stage OCI target" })
       .click();
-    await expect(page.getByText(/Complete owner drain/)).toBeVisible();
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     await expect(saved).toHaveText(ociFixture.target.compartment.name);
     app.ledger.reopen(replacement);
     app.ledger.blocked = "active-operation";
@@ -1264,7 +1289,12 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
     await page
       .getByRole("button", { name: "Verify and stage OCI key" })
       .click();
-    await expect(page.getByText(/Complete owner drain/)).toBeVisible();
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     app.ledger.reopen(rotation);
     await page.getByRole("button", { name: "Refresh OCI status" }).click();
     await page.getByRole("button", { name: "Activate OCI draft" }).click();
