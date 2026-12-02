@@ -4,8 +4,8 @@ ignoreScripts: true
 # Preserve the already-reviewed npm graph where import chose older patch versions.
 overrides:
   graceful-fs: 4.2.12
-  # Stay within node-pre-gyp's range while avoiding GHSA-25mm-r35j-6hgm.
-  tar: 7.5.21
+  # node-pre-gyp still requests tar 7. The published fixes require tar 8.
+  "@mapbox/node-pre-gyp>tar": 8.0.2
 # Exact versions retained from the pre-migration lockfile; no new package exceptions.
 minimumReleaseAgeStrict: true
 minimumReleaseAgeExclude:
@@ -24,3 +24,5 @@ minimumReleaseAgeExclude:
   - alchemy@2.0.0-beta.86
   - graceful-fs@4.2.12
   - neon@9.4.0
+patchedDependencies:
+  '@mapbox/node-pre-gyp@2.0.3': patches/@mapbox__node-pre-gyp@2.0.3.patch

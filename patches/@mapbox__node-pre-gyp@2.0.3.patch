@@ -1,0 +1,25 @@
+diff --git a/lib/package.js b/lib/package.js
+index 5a8a759affc327d8aa3db9bdbe2a19b004e14939..a22dd93a134b8474ba940a4ffa3f2927fc529162 100644
+--- a/lib/package.js
++++ b/lib/package.js
+@@ -54,16 +54,15 @@ function _package(gyp, argv, callback) {
+       files = files.map((file) => {
+         return path.join(base, path.relative(from, file));
+       });
+-      tar.create({
++      return tar.create({
+         portable: false,
+         gzip: true,
+         filter: filter_func,
+         file: tarball,
+         cwd: path.dirname(from)
+-      }, files, (err2) => {
+-        if (err2)  console.error('[' + package_json.name + '] ' + err2.message);
+-        else log.info('package', 'Binary staged at "' + tarball + '"');
+-        return callback(err2);
++      }, files).then(() => {
++        log.info('package', 'Binary staged at "' + tarball + '"');
++        return callback();
+       });
+     }).catch((err) => {
+       return callback(err);

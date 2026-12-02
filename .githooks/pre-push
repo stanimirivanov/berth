@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  case "$remote_ref" in
+    refs/heads/*|refs/tags/*)
+      # Git represents a deletion with an all-zero local object ID.
+      case "$local_oid" in
+        *[!0]*) sh tools/check-audit.sh "$local_oid" </dev/null ;;
+      esac
+      ;;
+  esac
+done

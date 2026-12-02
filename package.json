@@ -39,6 +39,7 @@
     "security": "pnpm run secrets && pnpm audit --audit-level high",
     "check:effect": "effect-tsgo diagnostics --project tsconfig.effect.json --format text --strict",
     "check:dependencies": "knip --dependencies --cycles && knip --directory ui --include unlisted",
+    "check:audit": "sh tools/check-audit.sh",
     "check:fast": "pnpm run floor && pnpm run lint && pnpm run typecheck && pnpm run harness && pnpm run check:effect",
     "check": "pnpm run check:fast && pnpm test && pnpm run build:runtime-probe && pnpm run security && pnpm run check:ui",
     "test:state-db": "pnpm run build && node --test dist/tests/integration/state-contract.test.js",

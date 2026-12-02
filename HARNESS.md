@@ -171,6 +171,7 @@ limitation visible when extending tests.
 | --- | --- | --- |
 | Focused edit | Existing slice test or `pnpm test:harness` | Run checks for the affected boundary |
 | Fast verification / hook | `pnpm check:fast` | Fix floor, style, type, contract or import failure |
+| Dependency audit / pre-push hook | `pnpm check:audit` | Check both lockfiles for high or critical advisories before pushing |
 | Pre-PR / CI | `pnpm check` | Application and browser tests, bundles, secret scan and dependency audits |
 | Dependency graph | `pnpm check:dependencies` | Check package ownership and cycles after installing both frozen lockfiles |
 | Seeded backend coverage | `pnpm test:coverage` | Replay seed 211 and inspect the compiled backend source report |
@@ -266,17 +267,17 @@ restricted to PR #28's merge SHA. The floor permits an unchanged command followe
 by ` && pnpm run namespace:check` when that additional script exists. It blocks
 removing/renaming literal baseline tests or replacing an existing verification command.
 
-The local hook is opt-in and never silently overwrites existing hooks. Inspect
+The local hooks are opt-in. Inspect
 `git config --get core.hooksPath`; if unused, enable with:
 
 ```bash
 git config --local core.hooksPath .githooks
 ```
 
-It requires tracked/unignored worktree inputs to match the index before checking;
-partial staging is rejected rather than verified against different code. Ignored
-build/dependency output remains outside that guarantee. Hooks can be bypassed; CI
-and reviewed branch rules are the authority. The hook never stages or changes files.
+The pre-commit hook requires tracked and unignored worktree inputs to match
+the index. The pre-push hook checks both lockfiles from each branch or tag
+commit being pushed, including when those lockfiles are unchanged. GitHub CI
+still runs its own audits. Neither hook stages or changes repository files.
 
 ## Local bucket provisioning
 
