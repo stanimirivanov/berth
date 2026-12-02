@@ -203,3 +203,47 @@ test("advisory retirement restores unconditional canonical verification", () => 
   );
   for (const step of steps) assert.equal(step["continue-on-error"], undefined);
 });
+
+test("only versioned release publication may deploy the owner Pages artifact while normal CI compiles it", () => {
+  const release = parse(
+    readFileSync(".github/workflows/owner-release.yml", "utf8"),
+  );
+  const ci = parse(readFileSync(".github/workflows/ci.yml", "utf8"));
+  assert.deepEqual(release.on, { release: { types: ["published"] } });
+  assert.deepEqual(ci.on.push, { branches: ["main"] });
+  assert.equal(ci.on.release, undefined);
+  assert.deepEqual(release.permissions, { contents: "read" });
+  assert.equal(release.concurrency["cancel-in-progress"], false);
+  assert.equal(release.concurrency.queue, "max");
+  assert.equal(release.jobs.deploy.environment, "owner-setup-production");
+  /** @type {{uses?: string, run?: string, with?: Record<string, unknown>, env?: Record<string, unknown>}[]} */
+  const steps = release.jobs.deploy.steps;
+  const checkout = steps.find((step) =>
+    step.uses?.startsWith("actions/checkout@"),
+  );
+  assert.ok(checkout);
+  assert.deepEqual(checkout.with, {
+    ref: `\${{ github.sha }}`,
+    "fetch-depth": 0,
+    "persist-credentials": false,
+  });
+  const build = steps.findIndex(
+    (step) => step.run === "node scripts/package-owner-release.mjs release",
+  );
+  const deploy = steps.findIndex(
+    (step) => step.run === "node scripts/deploy-owner-release.mjs",
+  );
+  assert.ok(build >= 0 && deploy > build);
+  for (const step of steps.filter((step) => step.uses))
+    assert.match(step.uses ?? "", /@[a-f0-9]{40}$/);
+  for (const [index, step] of steps.entries()) {
+    assert.equal(JSON.stringify(step).includes("secrets."), index === deploy);
+  }
+  assert.ok(
+    ci.jobs.verify.steps.some(
+      (/** @type {{run?: string}} */ step) =>
+        step.run === "node scripts/package-owner-release.mjs fixture",
+    ),
+  );
+  assert.equal(JSON.stringify(ci).includes("deploy-owner-release.mjs"), false);
+});

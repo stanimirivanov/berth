@@ -69,6 +69,7 @@ jobs:
           fi
       - run: pnpm run check:dependencies
       - run: pnpm check
+      - run: node scripts/package-owner-release.mjs fixture
       - name: Report backend source coverage (seed 211)
         run: pnpm run test:coverage
       - run: pnpm run build:oci-storage

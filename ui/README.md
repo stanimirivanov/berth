@@ -44,6 +44,8 @@ artifact under `ui/dist/owner-setup`. The Pages project root is the artifact's
 `ui/` directory, which contains `functions/` and the `browser/` asset directory.
 The artifact's `sql/setup-draft.sql` initializes its independent D1 database.
 The browser entry point is `/setup`.
+Follow the [owner release runbook](../docs/trial/owner-setup-release.md) to deploy
+a tagged revision.
 
 The Setup deployment needs its own Cloudflare Access application restricted to
 the owner's identity. Its Pages Functions need the following bindings.
