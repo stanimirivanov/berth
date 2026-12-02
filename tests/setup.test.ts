@@ -120,6 +120,40 @@ test("Setup rejects forged, expired, wrong-application, and non-owner assertions
   }
 });
 
+test("Setup rejects a redirect from the Access signing-key endpoint", async () => {
+  const { db, binding } = setupDatabase(
+    ":memory:",
+    readFileSync("sql/setup-draft.sql", "utf8"),
+  );
+  const request = new Request(`${site}/api/setup`, {
+    headers: { "cf-access-jwt-assertion": setupAssertion() },
+  });
+  const requests: { url: string; redirect: RequestRedirect | undefined }[] = [];
+  try {
+    const response = await onRequest(
+      { request, env: { ...auth, BERTH_SETUP_DB: binding } },
+      async (target, options) => {
+        requests.push({ url: String(target), redirect: options?.redirect });
+        const keys = await setupPublicKeys(target);
+        return new Response(keys.body, {
+          status: 302,
+          headers: { location: "https://redirect.example.test/access/certs" },
+        });
+      },
+    );
+    assert.deepEqual(requests, [
+      {
+        url: `${auth.BERTH_SETUP_ACCESS_ISSUER}/cdn-cgi/access/certs`,
+        redirect: "manual",
+      },
+    ]);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "unavailable" });
+  } finally {
+    db.close();
+  }
+});
+
 test("Setup accepts only a bounded same-origin checkpoint write", async () => {
   const { db, binding } = setupDatabase(
     ":memory:",

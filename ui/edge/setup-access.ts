@@ -101,7 +101,8 @@ export async function setupOwner(
     const response = await fetchUntilAborted(signal, () =>
       upstream(`${issuer}/cdn-cgi/access/certs`, {
         headers: { accept: "application/json" },
-        redirect: "error",
+        // Workerd returns 3xx responses for the status check below.
+        redirect: "manual",
         signal,
       }),
     );
