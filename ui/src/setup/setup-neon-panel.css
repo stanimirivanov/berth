@@ -18,6 +18,7 @@ berth-setup-neon-panel dt {
 }
 
 berth-setup-neon-panel form p,
+berth-setup-neon-panel .neon-resource-fields p,
 berth-setup-neon-panel dd {
   margin: 0;
 }

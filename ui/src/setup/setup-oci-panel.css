@@ -18,6 +18,7 @@ berth-setup-oci-panel dt {
 }
 
 berth-setup-oci-panel form p,
+berth-setup-oci-panel .oci-compartment-fields p,
 berth-setup-oci-panel dd {
   margin: 0;
 }

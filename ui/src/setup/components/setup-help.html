@@ -1,0 +1,111 @@
+<section aria-labelledby="setup-help">
+  <h2 id="setup-help" tabindex="-1">Setup Help</h2>
+  <p>Start Setup to save your progress, then connect Neon and OCI and choose the resources Berth should use.</p>
+  <nav aria-label="Setup Help steps">
+    <ul>
+      <li><a href="/setup#help-connect-neon">Connect Neon</a></li>
+      <li><a href="/setup#help-select-neon">Choose a Neon project and branch</a></li>
+      <li><a href="/setup#help-reconnect-neon">Reconnect Neon</a></li>
+      <li><a href="/setup#help-connect-oci">Connect OCI</a></li>
+      <li><a href="/setup#help-select-oci">Choose an OCI compartment</a></li>
+      <li><a href="/setup#help-reconnect-oci">Reconnect OCI</a></li>
+      <li><a href="/setup#help-change-target">Change a saved target</a></li>
+      <li><a href="/setup#help-operation-readiness">Check the managed runtime</a></li>
+    </ul>
+  </nav>
+  <p><a href="/setup#setup-top">Back to Setup</a></p>
+
+  <h3 id="help-connect-neon" tabindex="-1">Connect Neon</h3>
+  <ol>
+    <li>In the Neon Console, switch to the organization that owns the project you want to use.</li>
+    <li>Open <strong>Settings → API keys</strong> and select <strong>Create new</strong>, then choose <strong>Project-scoped</strong> and select your project.</li>
+    <li>Paste the key into <strong>Neon API key</strong> and select <strong>Connect Neon</strong> for a new connection. Select <strong>Reconnect Neon</strong> if you already entered a key.</li>
+  </ol>
+  <p>Berth uses Neon Management API reads to check which project and branches the key can access.</p>
+  <p><a href="https://neon.com/docs/manage/api-keys#create-project-scoped-organization-api-keys" target="_blank" rel="noopener noreferrer">Create a project-scoped API key</a></p>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-neon">Back to Neon connection</a></p>
+  }
+
+  <h3 id="help-select-neon" tabindex="-1">Choose a Neon project and branch</h3>
+  <ol>
+    <li>Select the project by name. If it is missing, verify that the API key is scoped to the intended project.</li>
+    <li>Select the existing branch Berth should use. Confirm the branch has a direct read-write compute endpoint for the managed runtime.</li>
+    <li>Select <strong>Save Neon branch</strong>. Setup displays the saved project and branch names.</li>
+  </ol>
+  <figure>
+    <img src="/setup-help-images/neon-selection.png" width="640" height="289"
+      alt="Neon project and branch selectors above Save Neon branch">
+    <figcaption>Example Neon selection. Project and branch names are redacted.</figcaption>
+  </figure>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-neon">Back to Neon connection</a></p>
+  }
+
+  <h3 id="help-reconnect-neon" tabindex="-1">Reconnect Neon</h3>
+  <p>Use a replacement project-scoped API key that can access the saved project and branch. Enter it in <strong>Neon API key</strong> and select <strong>Reconnect Neon</strong>. Berth verifies both saved resources before replacing the key.</p>
+  <p>If access is still unverified, compare the saved project and branch names with the Neon Console and verify the replacement key has access to that project.</p>
+  <p>If Setup cannot verify the Neon writer, confirm that the saved branch has a direct read-write compute endpoint in the Neon Console, then <a href="/setup#help-operation-readiness">check operation readiness</a> again.</p>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-neon">Back to Neon connection</a></p>
+  }
+
+  <h3 id="help-connect-oci" tabindex="-1">Connect OCI</h3>
+  <ol>
+    <li>In the OCI Console, open <strong>Tenancy Details</strong>. Copy the tenancy OCID and enter its home region identifier.</li>
+    <li>Copy the signing user's OCID. Under that user's <strong>API Keys</strong>, copy the fingerprint of the registered public key.</li>
+    <li>Choose the matching unencrypted RSA private key in PEM format and select <strong>Connect OCI</strong>.</li>
+  </ol>
+  <p>Use a commercial OCI tenancy and a signing user with access to inspect the tenancy, the intended compartment and its buckets.</p>
+  <p><a href="https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm" target="_blank" rel="noopener noreferrer">Oracle’s guide to API signing keys and OCIDs</a></p>
+  <figure>
+    <img src="/setup-help-images/oci-connection.png" width="640" height="673"
+      alt="OCI connection form with fields for tenancy OCID, home region, user OCID, key fingerprint and RSA private key">
+    <figcaption>Example OCI connection. Account details and the key filename are redacted.</figcaption>
+  </figure>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-oci">Back to OCI connection</a></p>
+  }
+
+  <h3 id="help-select-oci" tabindex="-1">Choose an OCI compartment</h3>
+  <ol>
+    <li>Select the existing, active compartment where Berth should manage buckets. If multiple options share a name, compare the displayed OCID with the intended compartment in OCI.</li>
+    <li>If Setup reaches its result limit, enter the exact compartment name and select <strong>Find OCI compartment</strong>. If a compartment is missing, verify the signing user's access.</li>
+    <li>Select <strong>Save OCI compartment</strong>. Setup verifies access to that compartment and makes a read-only request to list its buckets.</li>
+  </ol>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-oci">Back to OCI connection</a></p>
+  }
+
+  <h3 id="help-reconnect-oci" tabindex="-1">Reconnect OCI</h3>
+  <p>With the saved tenancy and home region selected, supply the signing user's OCID, the new API key fingerprint and the matching PEM file, then select <strong>Reconnect OCI</strong>. To replace a working key, select <strong>Rotate OCI key</strong> first.</p>
+  <p>Berth verifies the saved compartment before replacing the key. If OCI rejects authentication, compare the key and fingerprint in the OCI Console and confirm the tenancy home region.</p>
+  <p>If credential storage is unavailable, restore the original <code>BERTH_SETUP_CREDENTIAL_KEY</code> in the owner Pages project, then reload the OCI connection.</p>
+  <p><a href="/setup#help-connect-oci">Find the OCI signing details</a></p>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-oci">Back to OCI connection</a></p>
+  }
+
+  <h3 id="help-change-target" tabindex="-1">Change a saved target</h3>
+  <ol>
+    <li>Select <strong>Change Neon target</strong> or <strong>Change OCI target</strong> and verify credentials for the replacement.</li>
+    <li>Choose the new branch or compartment and select <strong>Activate Neon branch</strong> or <strong>Activate OCI compartment</strong>.</li>
+    <li>If activation is blocked by an active operation or an unresolved provider write, open <strong>Operation history</strong> to check its status. Keep or reconnect the current target until the work finishes or is reconciled, then retry activation.</li>
+    <li>If Setup could not confirm the outcome, reload Setup and check which target is active before trying again.</li>
+  </ol>
+  <p>After activation, run <a href="/setup#help-operation-readiness">the operation readiness check</a> for the new target.</p>
+  @if (draftSaved()) {
+    <p><a href="/setup#setup-neon">Back to Neon target controls</a> · <a href="/setup#setup-oci">Back to OCI target controls</a></p>
+  }
+
+  <h3 id="help-operation-readiness" tabindex="-1">Check the managed runtime</h3>
+  <ol>
+    <li>Save a <a href="/setup#help-select-neon">Neon branch</a> and an <a href="/setup#help-select-oci">OCI compartment</a>, then select <strong>Check operation readiness</strong>.</li>
+    <li>If Setup cannot verify the Neon writer, <a href="/setup#help-reconnect-neon">reconnect Neon</a> and verify that the saved branch has a direct read-write compute endpoint.</li>
+    <li>If the runtime does not match, align its writer database and OCI signer scope with the saved Neon branch and OCI tenancy, home region, namespace and compartment. If it is unavailable, verify the Setup connection to the managed Function and its operation site origin, then check again.</li>
+    <li>After a successful check, select <strong>Review a new bucket</strong> within 15 minutes. A target change or expiry requires another readiness check.</li>
+  </ol>
+  <p>The bucket review checks OCI name and allowance evidence. When approval is available, review its deadline and the execution start and deadline. To request a future start, choose a UTC time within the review window and review the plan again before approving.</p>
+  <p>Use <strong>Open operation history</strong> in Setup to follow existing operations while new creation is blocked.</p>
+  <p><a href="/setup#setup-operation-readiness">Back to operation readiness</a></p>
+</section>

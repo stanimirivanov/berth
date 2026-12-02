@@ -33,6 +33,12 @@ export class SetupNeonPanel implements OnInit {
     return choices?.state === "choose" ? choices.projects : [];
   });
 
+  protected readonly neonCredentialHelp = computed(() =>
+    this.target() && !this.store.changing()
+      ? "/setup#help-reconnect-neon"
+      : "/setup#help-connect-neon",
+  );
+
   protected readonly saveDisabled = computed(
     () => this.store.pending() || !this.store.branchId(),
   );
@@ -41,12 +47,12 @@ export class SetupNeonPanel implements OnInit {
     () =>
       this.store.projectId() !== "" &&
       !this.store.pending() &&
-      this.store.error() === "",
+      this.store.error() === null,
   );
 
   protected readonly showReload = computed(
     () =>
-      this.store.error() !== "" ||
+      this.store.error() !== null ||
       this.store.connection()?.state === "unavailable",
   );
 

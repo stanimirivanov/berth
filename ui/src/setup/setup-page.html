@@ -1,4 +1,5 @@
-<h1>Setup</h1>
+<h1 id="setup-top" tabindex="-1">Setup</h1>
+<p><a href="/setup#setup-help">Setup Help</a></p>
 <div role="status">
   @switch (store.status()) {
     @case ("loading") { <p>Loading Setup…</p> }
@@ -27,3 +28,5 @@
 <berth-setup-readiness-panel
   [readiness]="readiness.result()" [pending]="readiness.pending()"
   [checkDisabled]="readiness.checkDisabled()" [error]="readiness.error()" (check)="readiness.check()" />
+
+<berth-setup-help [draftSaved]="store.status() === 'saved'" />
