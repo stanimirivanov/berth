@@ -2,9 +2,11 @@ import { isSetupTargetRevision } from "../../../contracts/setup-target";
 import {
   type NeonResource,
   type NeonSetup,
+  type NeonTarget,
   neonRecord,
   neonResource,
   neonTarget,
+  neonTargetIdentity,
 } from "../../contracts/setup-neon";
 
 /** A stable error category from the protected Neon Setup route. */
@@ -94,13 +96,16 @@ export async function readNeonSetup() {
 }
 
 /** Verify a new key and replace the saved key on success. */
-export async function connectNeon(credential: string, changing: boolean) {
+export async function connectNeon(
+  credential: string,
+  changing: boolean,
+  target: NeonTarget | null,
+) {
   return state(
-    await requestNeon(
-      "POST",
-      "",
-      changing ? { candidateCredential: credential } : { credential },
-    ),
+    await requestNeon("POST", "", {
+      ...(changing ? { candidateCredential: credential } : { credential }),
+      ...(target && { expectedTarget: neonTargetIdentity(target) }),
+    }),
   );
 }
 

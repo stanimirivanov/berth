@@ -1338,6 +1338,10 @@ test("Setup activation owns its private runtime and dependency-free wire contrac
   for (const [file, source] of /** @type {[string, string][]} */ ([
     [contract, 'import "../src/storage/postgres/setup-target.ts";'],
     [api, 'import "pg";'],
+    [
+      api,
+      'import type { postgresSetupTarget } from "../storage/postgres/setup-target.ts";',
+    ],
     [browser, 'import "../../../src/managed-bucket/setup-target.ts";'],
   ])) {
     assert.ok(

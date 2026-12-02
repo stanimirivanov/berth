@@ -117,8 +117,13 @@ stores provider-specific opaque revision IDs and compares the expected active
 revision under the same tenancy lock as managed approvals and reservations. It
 also proves the stable identity of that ledger and its managed tenancy before
 accepting a revision.
-Queued or active work and unresolved writes block a replacement. A retry of a
-committed revision returns the original success without issuing provider calls.
+Queued or active work and unresolved writes block a replacement. Retained
+sources require a complete owner-attested inventory with no admission hold.
+Reconcile possible sends and release retained reserves before activating the
+replacement. [Request activity procedure](managed-request-activity.md#publish-and-reconcile-observations)
+
+An exact replay of a committed revision returns the original success without
+issuing provider calls.
 
 The managed host's `BERTH_SETUP_TARGET_DATABASE_URL` uses the restricted
 `berth_setup_target` login on the same direct PostgreSQL endpoint as the writer,

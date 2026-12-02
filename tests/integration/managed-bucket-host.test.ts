@@ -1549,6 +1549,7 @@ test("Setup target activation waits for queued work and unresolved writes on the
     previous: string | null,
     revision = candidate,
     coordinator = authority,
+    status = 200,
   ) {
     const response = await host.fetch(
       new Request(endpoint, {
@@ -1562,7 +1563,7 @@ test("Setup target activation waits for queued work and unresolved writes on the
         }),
       }),
     );
-    assert.equal(response.status, 200);
+    assert.equal(response.status, status);
     assert.equal(response.headers.get("cache-control"), "no-store");
     return response.json();
   }
@@ -1593,12 +1594,47 @@ test("Setup target activation waits for queued work and unresolved writes on the
     kind: "setup-changed",
   });
 
+  const archive = "fixture-retained-archive";
+  await fixture.registerActivity(archive);
+  assert.deepEqual(await activate(null, candidate, authority, 503), {
+    error: "unavailable",
+  });
+  const dispatch = {
+    id: "fixture-possible-write",
+    dispatchedAt: new Date().toISOString(),
+    chargedAt: null,
+  };
+  assert.equal(
+    await fixture.publishActivity(archive, 1, { dispatches: [dispatch] }),
+    "published",
+  );
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 2),
+    "published",
+  );
+  await fixture.attestActivity();
+  assert.deepEqual(await activate(null), { kind: "unresolved-write" });
+  const observation = new Date().toISOString();
+  const settledDispatches = [{ ...dispatch, notDispatched: true }];
+  await fixture.admin.query(
+    "SELECT berth_request_activity.authorize_correction($1, $2, 2, $3, $4, '[]')",
+    [tenancy, archive, observation, JSON.stringify(settledDispatches)],
+  );
+  assert.equal(
+    await fixture.publishActivity(archive, 2, {
+      observedAt: observation,
+      dispatches: settledDispatches,
+    }),
+    "published",
+  );
+  assert.deepEqual(await savedRevision(), { revision: null });
+
   const plan = randomUUID();
   await fixture.admin.query(
     `INSERT INTO berth_bucket.plan
     (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at,
       execution_expires_at, evidence, reviewed_activity)
-    VALUES ($1, $2, $3, $4, $5, 'Fixture.Setup', now(), now() + interval '1 minute',
+    VALUES ($1, $2, $3, $4, $5, 'Fixture.Setup', now() - interval '3 minutes', now() + interval '1 minute',
       now() + interval '2 minutes', '{}', '{}')`,
     [plan, tenancy, namespace, region, compartment],
   );
@@ -1640,25 +1676,31 @@ test("Setup target activation waits for queued work and unresolved writes on the
   assert.deepEqual(await savedRevision(), { revision: null });
 
   await fixture.admin.query(
-    "UPDATE berth_bucket.operation SET state = 'uncertain' WHERE id = $1",
+    `UPDATE berth_bucket.operation SET state = 'uncertain',
+       approved_at = now() - interval '2 minutes' WHERE id = $1`,
     [operation],
   );
   await fixture.admin.query(
-    `INSERT INTO berth_bucket.request (operation, lease, action)
-    VALUES ($1, $2, 'create')`,
+    `INSERT INTO berth_bucket.request (operation, lease, action, dispatched_at)
+     VALUES ($1, $2, 'create', now() - interval '90 seconds')`,
     [operation, randomUUID()],
   );
   assert.deepEqual(await activate(null), { kind: "unresolved-write" });
   assert.deepEqual(await savedRevision(), { revision: null });
 
   await fixture.admin.query(
-    "UPDATE berth_bucket.request SET resolved_at = now() WHERE operation = $1",
+    `UPDATE berth_bucket.plan SET expires_at = now() - interval '75 seconds',
+       execution_expires_at = now() - interval '1 minute' WHERE id = $1`,
+    [plan],
+  );
+  assert.ok(await fixture.retainTerminalCreateProof(operation));
+  const reconciled = await fixture.admin.query(
+    `SELECT q.resolved_at, o.retry_closed_at FROM berth_bucket.request q
+     JOIN berth_bucket.operation o ON o.id = q.operation WHERE operation = $1`,
     [operation],
   );
-  await fixture.admin.query(
-    "UPDATE berth_bucket.operation SET retry_closed_at = now() WHERE id = $1",
-    [operation],
-  );
+  assert.ok(reconciled.rows[0]?.resolved_at);
+  assert.equal(reconciled.rows[0]?.retry_closed_at, null);
   assert.deepEqual(await activate(null), { kind: "activated" });
   assert.deepEqual(await savedRevision(), { revision: candidate });
   assert.deepEqual(await activate(null), { kind: "activated" });
@@ -1679,7 +1721,7 @@ test("Setup target activation waits for queued work and unresolved writes on the
     `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name,
          reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
      SELECT $1, tenancy, namespace, region, compartment, 'Fixture.StaleBinding',
-         reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity
+         now(), now() + interval '1 minute', now() + interval '2 minutes', evidence, reviewed_activity
      FROM berth_bucket.plan WHERE id = $2`,
     [stalePlan, plan],
   );

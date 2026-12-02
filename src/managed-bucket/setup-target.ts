@@ -4,10 +4,21 @@ import {
   isSetupTargetProvider,
   isSetupTargetRevision,
   type SetupTargetActivation,
+  type SetupTargetActivationKind,
+  type SetupTargetProvider,
   setupTargetPath,
 } from "../../contracts/setup-target.ts";
 import { boundedJson, requestBodySignal } from "../http/bounded-json.ts";
-import type { postgresSetupTarget } from "../storage/postgres/setup-target.ts";
+
+/** Private activation needs only a coordinator read and an atomic publish decision. */
+interface SetupTargetStore {
+  /** Resolve the active pointer and its stable ledger identity. */
+  read(
+    provider: SetupTargetProvider,
+  ): Promise<{ authority: string; revision: string | null }>;
+  /** Publish the verified revision only while the observed predecessor and ledger remain current. */
+  activate(input: SetupTargetActivation): Promise<SetupTargetActivationKind>;
+}
 
 /** Decode only the expected identities for the immutable Setup revision. */
 function activation(value: unknown): SetupTargetActivation | undefined {
@@ -47,10 +58,7 @@ function reply(body: object, status = 200) {
 }
 
 /** Restrict this ledger capability to the independently bound owner Setup service. */
-export function setupTargetApi(
-  token: string,
-  store: ReturnType<typeof postgresSetupTarget>,
-) {
+export function setupTargetApi(token: string, store: SetupTargetStore) {
   const expected = createHash("sha256").update(`Bearer ${token}`).digest();
   return {
     /** Authenticate before parsing a revision or contacting the managed database. */

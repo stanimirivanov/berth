@@ -743,6 +743,12 @@ test("the owner can rotate the active OCI key and activate a separately verified
     await expect(saved).toBeVisible();
     await expect(currentCompartment).toHaveText(target.compartment.name);
 
+    const stale = await page.context().newPage();
+    await stale.goto(`${app.origin}/setup`);
+    await expect(
+      stale.getByText(target.compartment.name, { exact: true }),
+    ).toBeVisible();
+
     await page.getByRole("button", { name: "Change OCI target" }).click();
     await enterOciCredential(page, replacement);
     await page.getByRole("button", { name: "Find OCI targets" }).click();
@@ -756,6 +762,26 @@ test("the owner can rotate the active OCI key and activate a separately verified
     await expect(currentCompartment).toHaveText(otherCompartment.name);
     await page.reload();
     await expect(currentCompartment).toHaveText(otherCompartment.name);
+
+    const staleOci = stale
+      .getByRole("heading", { name: "OCI connection" })
+      .locator("..");
+    const staleMessage =
+      "OCI Setup changed. Reload the OCI connection and try again.";
+    const previousReads = app.oci.requests.length;
+    await stale.getByRole("button", { name: "Rotate OCI key" }).click();
+    await enterOciCredential(stale, replacement);
+    await stale.getByRole("button", { name: "Reconnect OCI" }).click();
+    await expect(staleOci.getByRole("alert")).toHaveText(staleMessage);
+    await stale
+      .getByRole("button", { name: "Keep current OCI target" })
+      .click();
+    await stale.getByRole("button", { name: "Change OCI target" }).click();
+    await enterOciCredential(stale, replacement);
+    await stale.getByRole("button", { name: "Find OCI targets" }).click();
+    await expect(staleOci.getByRole("alert")).toHaveText(staleMessage);
+    expect(app.oci.requests).toHaveLength(previousReads);
+    await stale.close();
   } finally {
     app.stop();
   }

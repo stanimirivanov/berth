@@ -186,7 +186,6 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
   "src/managed-bucket/setup-target.ts": [
     "contracts/setup-target.ts",
     "src/http/bounded-json.ts",
-    "src/storage/postgres/setup-target.ts",
   ],
   "src/storage/postgres/setup-target.ts": [
     "contracts/setup-target.ts",

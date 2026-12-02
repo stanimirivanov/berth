@@ -25,6 +25,16 @@ export interface OciTarget extends OciScope {
   compartment: OciResource;
 }
 
+/** Identify the selected scope independently of its display names. */
+export function ociTargetIdentity(target: OciTarget) {
+  return {
+    tenancyId: target.tenancy.id,
+    region: target.region,
+    namespace: target.namespace,
+    compartmentId: target.compartment.id,
+  };
+}
+
 /** Pages identity from the verified owner release configuration. */
 export interface SetupPages {
   accountId: string;

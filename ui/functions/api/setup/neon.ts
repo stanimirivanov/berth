@@ -5,6 +5,7 @@ import {
   type NeonTarget,
   neonRecord,
   neonTarget,
+  neonTargetIdentity,
 } from "../../../contracts/setup-neon.js";
 import {
   type SetupAccessBindings,
@@ -28,6 +29,7 @@ import {
   setupJsonResponse as reply,
 } from "../../../edge/setup-request.js";
 import {
+  matchesSetupTargetIdentity,
   type SetupTargetBindings,
   SetupTargetUnavailable,
   setupTargetActivation,
@@ -88,9 +90,19 @@ export async function onRequest(
       "neon",
     );
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
-    const activation = setupTargetActivation(db, env, "neon", signal, upstream);
+    const activation = setupTargetActivation(
+      db,
+      env,
+      "neon",
+      signal,
+      upstream,
+      {
+        decode: neonTarget,
+        identity: neonTargetIdentity,
+      },
+    );
     const revision = await activation.current();
-    const activated = revision && (await activation.read(revision, neonTarget));
+    const activated = revision && (await activation.read(revision));
     const snapshot = activated || (await readNeonSetup(db));
     const { ciphertext, target } = snapshot;
     const provider = (credential: string) =>
@@ -108,15 +120,17 @@ export async function onRequest(
     /** Keep a verified rename or credential rotation on the same target revision. */
     const refresh = async (verified: NeonTarget, sealed: string) => {
       if (revision && activated) {
-        return activation.refresh(revision, activated, sealed, verified);
+        if (!(await activation.refresh(revision, activated, sealed, verified)))
+          return false;
+      } else {
+        if (
+          sealed !== ciphertext &&
+          !(await saveNeonCredential(db, snapshot, sealed))
+        )
+          return false;
+        if (target) await refreshNeonTarget(db, target, sealed, verified);
       }
-      if (
-        sealed !== ciphertext &&
-        !(await saveNeonCredential(db, snapshot, sealed))
-      )
-        return false;
-      if (target) await refreshNeonTarget(db, target, sealed, verified);
-      return true;
+      return (await activation.current()) === revision;
     };
 
     if (method === "POST") {
@@ -126,15 +140,25 @@ export async function onRequest(
         : input?.credential;
       if (
         !input ||
-        Object.keys(input).length !== 1 ||
+        Object.keys(input).length !== 1 + Number("expectedTarget" in input) ||
         typeof credential !== "string" ||
         !/^[!-~]{1,512}$/.test(credential)
       ) {
         return reply({ error: "invalid-request" }, 400);
       }
+      if (
+        !matchesSetupTargetIdentity(
+          target && neonTargetIdentity(target),
+          input.expectedTarget,
+        ) ||
+        (preparing && !target)
+      ) {
+        return reply({ error: "setup-changed" }, 409);
+      }
       if (preparing) {
-        if (!target) return reply({ error: "setup-changed" }, 409);
         const projects = await provider(credential).list();
+        if ((await activation.current()) !== revision)
+          return reply({ error: "setup-changed" }, 409);
         const draft = await activation.prepare(
           revision,
           await vault.seal(credential),
@@ -185,12 +209,13 @@ export async function onRequest(
           ? reply(connected)
           : reply({ error: "setup-changed" }, 409);
       }
-      if (target.project.id === projectId && target.branch.id === branchId) {
-        return (await refresh(verified, sealed))
-          ? reply(connected)
-          : reply({ error: "setup-changed" }, 409);
-      }
       if (!draft) return reply({ error: "setup-changed" }, 409);
+      if (target.project.id === projectId && target.branch.id === branchId) {
+        if (!(await refresh(verified, sealed)))
+          return reply({ error: "setup-changed" }, 409);
+        await activation.retireDraft(draft);
+        return reply(connected);
+      }
       const kind = await activation.activate(revision, draft, sealed, verified);
       return kind === "activated"
         ? reply(connected)

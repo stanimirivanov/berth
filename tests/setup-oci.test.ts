@@ -211,6 +211,12 @@ test("owner Setup keeps its first OCI choices and verifies an exact name beyond 
 test("owner Setup preserves the saved OCI scope through expired keys and failed verification", async () => {
   const { db, request, provider } = openSetup();
   const { initial, replacement, pages, target } = ociFixture;
+  const expectedTarget = {
+    tenancyId: target.tenancy.id,
+    region: target.region,
+    namespace: target.namespace,
+    compartmentId: target.compartment.id,
+  };
   try {
     assert.equal((await request("POST", { credential: initial })).status, 200);
     assert.deepEqual(
@@ -249,28 +255,38 @@ test("owner Setup preserves the saved OCI scope through expired keys and failed 
           ...replacement,
           tenancyId: "ocid1.tenancy.oc1..different",
         },
+        expectedTarget,
       }),
       { status: 422, body: { error: "tenancy-inaccessible" } },
     );
     assert.equal(provider.requests.length, previousReads);
 
     provider.homeRegion = "eu-paris-1";
-    assert.deepEqual(await request("POST", { credential: replacement }), {
-      status: 422,
-      body: { error: "home-region-mismatch" },
-    });
+    assert.deepEqual(
+      await request("POST", { credential: replacement, expectedTarget }),
+      {
+        status: 422,
+        body: { error: "home-region-mismatch" },
+      },
+    );
     provider.homeRegion = target.region;
     provider.namespace = "differentnamespace";
-    assert.deepEqual(await request("POST", { credential: replacement }), {
-      status: 422,
-      body: { error: "namespace-mismatch" },
-    });
+    assert.deepEqual(
+      await request("POST", { credential: replacement, expectedTarget }),
+      {
+        status: 422,
+        body: { error: "namespace-mismatch" },
+      },
+    );
     provider.namespace = target.namespace;
     provider.compartmentAvailable = false;
-    assert.deepEqual(await request("POST", { credential: replacement }), {
-      status: 422,
-      body: { error: "target-inaccessible" },
-    });
+    assert.deepEqual(
+      await request("POST", { credential: replacement, expectedTarget }),
+      {
+        status: 422,
+        body: { error: "target-inaccessible" },
+      },
+    );
     assert.deepEqual(await request(), expired);
 
     provider.compartmentAvailable = true;
@@ -279,7 +295,7 @@ test("owner Setup preserves the saved OCI scope through expired keys and failed 
       body: { state: "connected", pages, target },
     };
     assert.deepEqual(
-      await request("POST", { credential: replacement }),
+      await request("POST", { credential: replacement, expectedTarget }),
       verified,
     );
     assert.deepEqual(await request(), verified);

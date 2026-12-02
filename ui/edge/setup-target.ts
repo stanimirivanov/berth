@@ -21,13 +21,33 @@ export interface SetupTargetBindings {
 /** Report an unavailable ledger without returning its credentials or diagnostics. */
 export class SetupTargetUnavailable extends Error {}
 
+/** Compare the submitted identities without relying on mutable display names. */
+export function matchesSetupTargetIdentity(
+  current: Record<string, string> | null,
+  expected: unknown,
+) {
+  if (!current) return expected === undefined;
+  if (!expected || typeof expected !== "object" || Array.isArray(expected))
+    return false;
+  const identity = expected as Record<string, unknown>;
+  const entries = Object.entries(current);
+  return (
+    Object.keys(identity).length === entries.length &&
+    entries.every(([name, value]) => identity[name] === value)
+  );
+}
+
 /** Read and publish revisions through the same authoritative managed ledger. */
-export function setupTargetActivation(
+export function setupTargetActivation<T>(
   db: SetupProviderDatabase,
   env: SetupTargetBindings,
   provider: SetupTargetProvider,
   signal: AbortSignal,
   upstream: typeof fetch,
+  targets: {
+    decode: (value: unknown) => T | undefined;
+    identity: (target: T) => Record<string, string>;
+  },
 ) {
   const origin = env.BERTH_SETUP_TARGET_ORIGIN;
   const token = env.BERTH_SETUP_TARGET_TOKEN;
@@ -80,6 +100,17 @@ export function setupTargetActivation(
 
   let authority: string | undefined;
 
+  /** Remove just the draft used for a completed selection. */
+  async function retireDraft(draft: string) {
+    const deleted = await db
+      .prepare(
+        "DELETE FROM berth_setup_target_draft WHERE provider = ? AND draft = ?",
+      )
+      .bind(provider, draft)
+      .run();
+    if (!deleted.success) throw new SetupTargetUnavailable();
+  }
+
   return {
     /** Resolve the active version before returning any saved target or opening a key. */
     async current() {
@@ -125,10 +156,10 @@ export function setupTargetActivation(
       previous: string | null,
       draft: string,
       ciphertext: string,
-      target: object,
+      target: T,
     ) {
       if (!configured || !authority) throw new SetupTargetUnavailable();
-      const revision = crypto.randomUUID();
+      const verifiedAuthority = `${origin}/${authority}`;
       const staged = await db
         .prepare(`
           INSERT INTO berth_setup_target_revision (provider, revision, authority, target, ciphertext)
@@ -137,11 +168,12 @@ export function setupTargetActivation(
               SELECT 1 FROM berth_setup_target_draft
               WHERE provider = ? AND draft = ? AND previous IS ? AND ciphertext = ?
             )
+          ON CONFLICT (provider, revision) DO NOTHING
         `)
         .bind(
           provider,
-          revision,
-          `${origin}/${authority}`,
+          draft,
+          verifiedAuthority,
           JSON.stringify(target),
           ciphertext,
           provider,
@@ -151,24 +183,45 @@ export function setupTargetActivation(
         )
         .run();
       if (!staged.success) throw new SetupTargetUnavailable();
-      if (staged.meta.changes !== 1) return "setup-changed";
+      if (staged.meta.changes !== 1) {
+        const pending = await db
+          .prepare(`
+            SELECT revision.target FROM berth_setup_target_revision AS revision
+            JOIN berth_setup_target_draft AS draft
+              ON draft.provider = revision.provider AND draft.draft = revision.revision
+            WHERE revision.provider = ? AND revision.revision = ? AND revision.authority = ?
+              AND draft.previous IS ? AND draft.ciphertext = ? AND revision.ciphertext = ?
+          `)
+          .bind(
+            provider,
+            draft,
+            verifiedAuthority,
+            previous,
+            ciphertext,
+            ciphertext,
+          )
+          .first<{ target: string }>();
+        const verified = pending && targets.decode(JSON.parse(pending.target));
+        if (
+          !verified ||
+          !matchesSetupTargetIdentity(
+            targets.identity(target),
+            targets.identity(verified),
+          )
+        )
+          return "setup-changed";
+      }
 
       const result = await send("PUT", {
         provider,
         previous,
-        revision,
+        revision: draft,
         authority,
       });
       if (!isSetupTargetActivationKind(result?.kind))
         throw new SetupTargetUnavailable();
-      if (result.kind !== "activated") {
-        await db
-          .prepare(
-            "DELETE FROM berth_setup_target_revision WHERE provider = ? AND revision = ?",
-          )
-          .bind(provider, revision)
-          .run();
-      }
+      // Another request for the same staged revision may still publish it after a blocker clears.
+      if (result.kind === "activated") await retireDraft(draft);
       return result.kind;
     },
     /** Store the candidate key independently from its current target and key. */
@@ -187,7 +240,7 @@ export function setupTargetActivation(
         throw new SetupTargetUnavailable();
       return draft;
     },
-    /** Read the precise prepared key only while its base revision remains current. */
+    /** Read the prepared key for the observed predecessor revision. */
     async draft(draft: string, previous: string | null) {
       const value = await db
         .prepare(`
@@ -199,20 +252,30 @@ export function setupTargetActivation(
       return value?.ciphertext;
     },
     /** Load the already staged D1 snapshot selected by the ledger. */
-    async read<T>(revision: string, decode: (value: unknown) => T | undefined) {
+    async read(revision: string) {
       const value = await db
         .prepare(`
-        SELECT ciphertext, target AS saved, authority FROM berth_setup_target_revision
-        WHERE provider = ? AND revision = ?
+        SELECT revision.ciphertext, revision.target AS saved, revision.authority, draft.draft
+        FROM berth_setup_target_revision AS revision
+        LEFT JOIN berth_setup_target_draft AS draft
+          ON draft.provider = revision.provider AND draft.draft = revision.revision
+        WHERE revision.provider = ? AND revision.revision = ?
       `)
         .bind(provider, revision)
-        .first<{ ciphertext: string; saved: string; authority: string }>();
+        .first<{
+          ciphertext: string;
+          saved: string;
+          authority: string;
+          draft: string | null;
+        }>();
       if (!authority || !value || value.authority !== `${origin}/${authority}`)
         throw new SetupTargetUnavailable();
-      const target = decode(JSON.parse(value.saved));
+      const target = targets.decode(JSON.parse(value.saved));
       if (!target) throw new SetupTargetUnavailable();
-      return { ...value, target };
+      if (value.draft) await retireDraft(value.draft);
+      return { ciphertext: value.ciphertext, saved: value.saved, target };
     },
+    retireDraft,
     /** Update only metadata or verified key material for the selected identity. */
     async refresh(
       revision: string,

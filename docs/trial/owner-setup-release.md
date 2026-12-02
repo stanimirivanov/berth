@@ -97,6 +97,23 @@ response, reload Setup to see which target the ledger published. Keep both store
 when rolling back. After publishing a target revision, use a rollback release
 that can resolve the ledger's revision pointer.
 
+Setup checks the target displayed in the submitting tab before verifying a
+reconnect, key rotation, or replacement. Reload the provider connection if
+another tab has changed the target.
+
+D1 keeps one editable draft per provider. The first activation attempt stages
+one encrypted revision for that draft and selection. Retry the same selection
+to reuse the staged revision. To select a different target after staging, open
+a new draft. Successful activation, a reload that finds the revision published,
+or a verified same-target rotation removes the exact draft used.
+
+Staged revisions survive blocked and uncertain responses because a concurrent
+request may still publish the same revision. Keep active and retained provider
+configuration available to the releases and recovery procedures that reference
+it. Treat D1 exports and backups as sensitive credential material and keep them
+with the matching ledger state. Remove a staged revision only when publication
+is ruled out and retained operations and rollback procedures no longer need it.
+
 In the Neon Console, open the organization that owns the project. Under
 **Settings > API keys**, create a project-scoped API key for the project. Neon
 grants the key Editor access to that project. Berth uses read-only Management

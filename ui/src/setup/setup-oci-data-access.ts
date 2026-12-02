@@ -4,10 +4,12 @@ import {
   type OciCredential,
   type OciResource,
   type OciSetup,
+  type OciTarget,
   ociRecord,
   ociResource,
   ociScope,
   ociTarget,
+  ociTargetIdentity,
   setupPages,
 } from "../../contracts/setup-oci";
 
@@ -113,11 +115,15 @@ export function readOciSetup(name?: string, draft?: string) {
 }
 
 /** Verify and save API signing credentials for the selected scope. */
-export function connectOci(credential: OciCredential, changing: boolean) {
-  return requestOci(
-    "POST",
-    changing ? { candidateCredential: credential } : { credential },
-  );
+export function connectOci(
+  credential: OciCredential,
+  changing: boolean,
+  target: OciTarget | null,
+) {
+  return requestOci("POST", {
+    ...(changing ? { candidateCredential: credential } : { credential }),
+    ...(target && { expectedTarget: ociTargetIdentity(target) }),
+  });
 }
 
 /** Save a compartment confirmed by scoped provider reads. */

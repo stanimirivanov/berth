@@ -7,6 +7,7 @@ import {
   ociRecord,
   ociResource,
   ociTarget,
+  ociTargetIdentity,
   setupPages,
 } from "../../../contracts/setup-oci.js";
 import {
@@ -32,6 +33,7 @@ import {
   setupJsonResponse as reply,
 } from "../../../edge/setup-request.js";
 import {
+  matchesSetupTargetIdentity,
   type SetupTargetBindings,
   SetupTargetUnavailable,
   setupTargetActivation,
@@ -98,20 +100,20 @@ export async function onRequest(
       return reply({ error: "invalid-request" }, body.errorStatus);
     }
     input = ociRecord(body.value);
-    if (
-      !input ||
-      Object.keys(input).length !==
-        (method === "PUT" && "draft" in input ? 2 : 1)
-    ) {
+    const optional = method === "PUT" ? "draft" : "expectedTarget";
+    if (!input || Object.keys(input).length !== 1 + Number(optional in input)) {
       return reply({ error: "invalid-request" }, 400);
     }
   }
 
   try {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
-    const activation = setupTargetActivation(db, env, "oci", signal, upstream);
+    const activation = setupTargetActivation(db, env, "oci", signal, upstream, {
+      decode: ociTarget,
+      identity: ociTargetIdentity,
+    });
     const revision = await activation.current();
-    const activated = revision && (await activation.read(revision, ociTarget));
+    const activated = revision && (await activation.read(revision));
     const snapshot = activated || (await readOciSetup(db));
     const { ciphertext, target } = snapshot;
     const vault = await setupCredentialVault(
@@ -165,15 +167,17 @@ export async function onRequest(
     /** Update labels or key custody on the same verified scope. */
     const refresh = async (verified: OciTarget, sealed: string) => {
       if (revision && activated) {
-        return activation.refresh(revision, activated, sealed, verified);
+        if (!(await activation.refresh(revision, activated, sealed, verified)))
+          return false;
+      } else {
+        if (
+          sealed !== ciphertext &&
+          !(await saveOciCredential(db, snapshot, sealed))
+        )
+          return false;
+        if (target) await refreshOciTarget(db, snapshot, sealed, verified);
       }
-      if (
-        sealed !== ciphertext &&
-        !(await saveOciCredential(db, snapshot, sealed))
-      )
-        return false;
-      if (target) await refreshOciTarget(db, snapshot, sealed, verified);
-      return true;
+      return (await activation.current()) === revision;
     };
 
     if (method === "POST") {
@@ -184,9 +188,19 @@ export async function onRequest(
       if (!credential) {
         return reply({ error: "invalid-request" }, 400);
       }
+      if (
+        !matchesSetupTargetIdentity(
+          target && ociTargetIdentity(target),
+          input?.expectedTarget,
+        ) ||
+        (preparing && !target)
+      ) {
+        return reply({ error: "setup-changed" }, 409);
+      }
       if (preparing) {
-        if (!target) return reply({ error: "setup-changed" }, 409);
         const candidate = await choices(credential);
+        if ((await activation.current()) !== revision)
+          return reply({ error: "setup-changed" }, 409);
         const draft = await activation.prepare(
           revision,
           await vault.seal(JSON.stringify(credential)),
@@ -254,17 +268,18 @@ export async function onRequest(
           ? reply(connected)
           : reply({ error: "setup-changed" }, 409);
       }
-      if (
-        target.tenancy.id === verified.tenancy.id &&
-        target.region === verified.region &&
-        target.namespace === verified.namespace &&
-        target.compartment.id === verified.compartment.id
-      ) {
-        return (await refresh(verified, sealed))
-          ? reply(connected)
-          : reply({ error: "setup-changed" }, 409);
-      }
       if (!draft) return reply({ error: "setup-changed" }, 409);
+      if (
+        matchesSetupTargetIdentity(
+          ociTargetIdentity(target),
+          ociTargetIdentity(verified),
+        )
+      ) {
+        if (!(await refresh(verified, sealed)))
+          return reply({ error: "setup-changed" }, 409);
+        await activation.retireDraft(draft);
+        return reply(connected);
+      }
       const kind = await activation.activate(revision, draft, sealed, verified);
       return kind === "activated"
         ? reply(connected)

@@ -43,6 +43,16 @@ BEGIN
     SELECT FROM berth_bucket.operation o WHERE o.tenancy = p_tenancy AND o.state = 'uncertain'
       AND o.retry_closed_at IS NULL AND o.retry_verified_at IS NULL
       AND o.verification_resolved_at IS NULL AND o.removed_at IS NULL
+      AND NOT (o.provider_id IS NULL AND EXISTS (
+        -- One terminal absence proof settles the latest dispatch even if another Retry is still available.
+        SELECT FROM (
+          SELECT q.id, q.resolved_at FROM berth_bucket.request q
+          WHERE q.operation = o.id AND q.action = 'create'
+          ORDER BY q.dispatched_at DESC, q.id DESC LIMIT 1
+        ) latest JOIN berth_bucket.retry a ON a.source = latest.id AND a.operation = o.id
+        WHERE latest.resolved_at IS NOT NULL AND a.proof->>'kind' = 'create-cannot-complete'
+          AND a.proof->>'dispatch' = latest.id::text
+      ))
   ) OR EXISTS (
     SELECT FROM berth_bucket.request q JOIN berth_bucket.operation o ON o.id = q.operation
     WHERE o.tenancy = p_tenancy AND q.action = 'create' AND q.charged_at IS NULL AND q.resolved_at IS NULL
@@ -74,13 +84,34 @@ BEGIN
   IF EXISTS (
     SELECT FROM berth_request_activity.source WHERE tenancy = p_tenancy AND kind = 'local-trial'
   ) THEN
-    IF EXISTS (SELECT FROM berth_ledger.requests WHERE mutation AND outcome = 'unresolved') THEN
-      RETURN 'unresolved-write';
-    END IF;
+    IF EXISTS (
+      SELECT FROM berth_ledger.requests q WHERE q.mutation AND q.outcome = 'unresolved'
+        AND NOT EXISTS (
+          SELECT FROM berth_request_activity.local_resolution r
+          WHERE r.tenancy = p_tenancy AND r.not_dispatched
+            AND r.id = 'legacy-request-' || berth_request_activity.legacy_identity(q.id::text)
+        )
+    ) THEN RETURN 'unresolved-write'; END IF;
     IF EXISTS (
       SELECT FROM berth_ledger.trials WHERE outcome IN ('active', 'needs-reconciliation') AND NOT retry_slot_released
     ) THEN RETURN 'active-operation'; END IF;
   END IF;
+  -- A held or incomplete inventory cannot prove that independent callers are finished.
+  IF NOT berth_request_activity.admission_open(p_tenancy)
+    OR berth_request_activity.facts(p_tenancy, date_trunc('milliseconds', clock_timestamp())) IS NULL
+  THEN RAISE EXCEPTION 'Retained operation state is unavailable'; END IF;
+
+  -- Imported journals do not encode the operation kind. Keep possible sends fenced until reconciled.
+  IF EXISTS (
+    SELECT FROM berth_request_activity.dispatch d
+    JOIN berth_request_activity.source s ON (s.tenancy, s.id) = (d.tenancy, d.source)
+    WHERE d.tenancy = p_tenancy AND s.kind = 'retained' AND d.charged_at IS NULL AND NOT d.not_dispatched
+  ) THEN RETURN 'unresolved-write'; END IF;
+  IF EXISTS (
+    SELECT FROM berth_request_activity.reserve r
+    JOIN berth_request_activity.source s ON (s.tenancy, s.id) = (r.tenancy, r.source)
+    WHERE r.tenancy = p_tenancy AND s.kind = 'retained'
+  ) THEN RETURN 'active-operation'; END IF;
   RETURN NULL;
 END $$;
 

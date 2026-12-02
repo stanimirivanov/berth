@@ -90,14 +90,12 @@ export class SetupOciPanel implements OnInit {
     if (!file) {
       return;
     }
-    const privateKey =
-      file.size <= 8192 ? await file.text().catch(() => "") : "";
-    await this.store.connect({
+    await this.store.connect(async () => ({
       tenancyId: tenancy.value.trim(),
       region: region.value.trim(),
       userId: user.value.trim(),
       fingerprint: fingerprint.value.trim(),
-      privateKey,
-    });
+      privateKey: file.size <= 8192 ? await file.text().catch(() => "") : "",
+    }));
   }
 }

@@ -110,8 +110,14 @@ export const SetupOciStore = signalStore(
         await run(readOciSetup);
       },
       /** Replace the saved OCI key only after verification succeeds. */
-      async connect(credential: OciCredential) {
-        await run(() => connectOci(credential, store.mode() === "change"));
+      async connect(readCredential: () => Promise<OciCredential>) {
+        const connection = store.connection();
+        const target =
+          connection && "target" in connection ? connection.target : null;
+        const changing = store.mode() === "change";
+        await run(async () =>
+          connectOci(await readCredential(), changing, target),
+        );
       },
       /** Open or close credential preparation without modifying the saved scope. */
       chooseMode(mode: OciViewState["mode"]) {

@@ -10,6 +10,11 @@ export interface NeonTarget {
   branch: NeonResource;
 }
 
+/** Identify the selected branch independently of its display names. */
+export function neonTargetIdentity(target: NeonTarget) {
+  return { projectId: target.project.id, branchId: target.branch.id };
+}
+
 /** The Neon step state. Credential material is never part of this contract. */
 export type NeonSetup =
   | { state: "unconnected" }

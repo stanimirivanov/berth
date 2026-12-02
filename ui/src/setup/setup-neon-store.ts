@@ -104,7 +104,10 @@ export const SetupNeonStore = signalStore(
       async connect(credential: string) {
         await run(async () => {
           const changing = store.changing();
-          const state = await connectNeon(credential, changing);
+          const connection = store.connection();
+          const target =
+            connection && "target" in connection ? connection.target : null;
+          const state = await connectNeon(credential, changing, target);
           if (changing && state.state === "choose" && state.draft) {
             patchState(store, {
               candidate: state,
