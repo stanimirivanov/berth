@@ -60,6 +60,8 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
       ),
     readOnly,
     boundDatabase: databaseId,
+    boundAccount: accountId,
+    boundOrigin: site,
     upload:
       /** @type {import("../scripts/rollout-owner-release.mjs").CandidateDeployment | null} */ (
         null
@@ -149,6 +151,16 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
             compatibility_date: "2024-11-11",
             fail_open: false,
             d1_databases: { BERTH_SETUP_DB: { id: state.boundDatabase } },
+            env_vars: {
+              BERTH_SETUP_PAGES_ACCOUNT_ID: {
+                type: "plain_text",
+                value: state.boundAccount,
+              },
+              BERTH_SETUP_PAGES_ORIGIN: {
+                type: "plain_text",
+                value: state.boundOrigin,
+              },
+            },
           },
         },
         canonical_deployment: canonical,
@@ -665,6 +677,13 @@ test("the Cloudflare adapter confines rollback to the owner project and requires
   assert.deepEqual(f.writes, [
     `${f.ownerPath}/deployments/${previous.id}/rollback`,
   ]);
+  const { boundAccount, boundOrigin } = f.state;
+  f.state.boundAccount = "2".repeat(32);
+  await assert.rejects(f.ports.production(), /pinned Setup Pages identity/);
+  f.state.boundAccount = boundAccount;
+  f.state.boundOrigin = "https://another.example.invalid";
+  await assert.rejects(f.ports.production(), /pinned Setup Pages identity/);
+  f.state.boundOrigin = boundOrigin;
   f.state.boundDatabase = "00000000-0000-4000-8000-000000000009";
   await assert.rejects(f.ports.production(), /pinned Setup database/);
 });

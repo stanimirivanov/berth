@@ -7,17 +7,17 @@ import {
   type SetupAccessBindings,
   setupOwner,
 } from "../../../edge/setup-access.js";
-import { neonCredentialVault } from "../../../edge/setup-neon-credential.js";
+import { setupCredentialVault } from "../../../edge/setup-credential.js";
 import {
   NeonAccessError,
   neonProvider,
 } from "../../../edge/setup-neon-provider.js";
 import {
-  type NeonSetupDatabase,
   readNeonSetup,
   saveNeonCredential,
   saveNeonTarget,
 } from "../../../edge/setup-neon-storage.js";
+import type { SetupProviderDatabase } from "../../../edge/setup-provider-storage.js";
 import {
   hasSetupRequestOrigin,
   readSetupRequestJson,
@@ -26,7 +26,7 @@ import {
 
 /** Bind the reused owner Access boundary and Neon Setup storage. */
 interface NeonBindings extends SetupAccessBindings {
-  BERTH_SETUP_DB?: NeonSetupDatabase;
+  BERTH_SETUP_DB?: SetupProviderDatabase;
   BERTH_SETUP_CREDENTIAL_KEY?: string;
 }
 
@@ -72,7 +72,10 @@ export async function onRequest(
   }
 
   try {
-    const vault = await neonCredentialVault(env.BERTH_SETUP_CREDENTIAL_KEY);
+    const vault = await setupCredentialVault(
+      env.BERTH_SETUP_CREDENTIAL_KEY,
+      "neon",
+    );
     const snapshot = await readNeonSetup(db);
     const { ciphertext, target } = snapshot;
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);

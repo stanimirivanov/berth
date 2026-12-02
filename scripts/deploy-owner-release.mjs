@@ -169,6 +169,18 @@ export function cloudflareOwnerDeployments(config, request = fetch) {
       if (settings?.d1_databases?.BERTH_SETUP_DB?.id !== databaseId) {
         throw Error("Owner production is missing the pinned Setup database.");
       }
+      const pagesAccount = settings.env_vars?.BERTH_SETUP_PAGES_ACCOUNT_ID;
+      const pagesOrigin = settings.env_vars?.BERTH_SETUP_PAGES_ORIGIN;
+      if (
+        pagesAccount?.type !== "plain_text" ||
+        pagesAccount.value !== accountId ||
+        pagesOrigin?.type !== "plain_text" ||
+        pagesOrigin.value !== site
+      ) {
+        throw Error(
+          "Owner production is missing the pinned Setup Pages identity.",
+        );
+      }
       if (
         settings.fail_open !== false ||
         typeof settings.compatibility_date !== "string" ||

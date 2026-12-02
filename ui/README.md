@@ -42,8 +42,8 @@ loading text alongside progress.
 Run `pnpm build:ui:setup` from the repository root to stage the separate Setup
 artifact under `ui/dist/owner-setup`. The Pages project root is the artifact's
 `ui/` directory, which contains `functions/` and the `browser/` asset directory.
-The artifact's `sql/setup-draft.sql` and `sql/setup-neon.sql` initialize its
-independent D1 database.
+The artifact's `sql/setup-draft.sql`, `sql/setup-neon.sql` and `sql/setup-oci.sql`
+initialize its independent D1 database.
 The browser entry point is `/setup`.
 Follow the [owner release runbook](../docs/trial/owner-setup-release.md) to deploy
 a tagged revision.
@@ -58,6 +58,8 @@ the owner's identity. Its Pages Functions need the following bindings.
 | `BERTH_SETUP_OWNER_EMAIL` | Owner email from the signed Access identity |
 | `BERTH_SETUP_DB` | Independent D1 database initialized with the staged SQL |
 | `BERTH_SETUP_CREDENTIAL_KEY` | Encrypted Pages secret containing a base64-encoded random 32-byte key |
+| `BERTH_SETUP_PAGES_ACCOUNT_ID` | Account ID matching the checked release configuration |
+| `BERTH_SETUP_PAGES_ORIGIN` | HTTPS production origin matching the checked release configuration |
 
 The page and API verify the signed Access application token before serving Setup.
 Starting Setup saves the initial checkpoint, which the page restores from D1 on

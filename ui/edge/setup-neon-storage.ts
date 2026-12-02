@@ -1,14 +1,5 @@
 import { type NeonTarget, neonResource } from "../contracts/setup-neon.js";
-
-/** The D1 operations used to read and conditionally write Neon Setup. */
-export interface NeonSetupDatabase {
-  prepare(query: string): {
-    first<T>(): Promise<T | null>;
-    bind(...values: (string | null)[]): {
-      run(): Promise<{ success: boolean; meta: { changes: number } }>;
-    };
-  };
-}
+import type { SetupProviderDatabase } from "./setup-provider-storage.js";
 
 /** Credentials and target identities observed together for conditional writes. */
 interface NeonSnapshot {
@@ -18,7 +9,7 @@ interface NeonSnapshot {
 
 /** Read the credential and target together so a write can compare the same revision. */
 export async function readNeonSetup(
-  db: NeonSetupDatabase,
+  db: SetupProviderDatabase,
 ): Promise<NeonSnapshot> {
   const row = await db
     .prepare(`
@@ -44,7 +35,7 @@ export async function readNeonSetup(
 
 /** Replace a credential only while the verified snapshot is still current. */
 export async function saveNeonCredential(
-  db: NeonSetupDatabase,
+  db: SetupProviderDatabase,
   prior: NeonSnapshot,
   ciphertext: string,
 ) {
@@ -70,7 +61,7 @@ export async function saveNeonCredential(
 
 /** Save the first target only if its verified credential is still current. */
 export async function saveNeonTarget(
-  db: NeonSetupDatabase,
+  db: SetupProviderDatabase,
   ciphertext: string,
   target: NeonTarget,
 ) {
