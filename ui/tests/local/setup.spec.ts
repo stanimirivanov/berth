@@ -19,6 +19,8 @@ import {
   setupOciProvider,
 } from "../../../tests/fixtures/setup-oci.ts";
 
+import { expectNoAxeViolations } from "../axe";
+
 const artifact = new URL("../../dist/owner-setup/", import.meta.url);
 const browser = new URL("ui/browser/", artifact);
 const draftMigration = new URL("sql/setup-draft.sql", artifact);
@@ -200,15 +202,20 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
         outgoing.end(await response.text());
         return;
       }
-      const asset = /^\/([\w.-]+\.(js|css|ico))$/.exec(url.pathname);
-      if (asset?.[1] && asset[2]) {
+      const asset =
+        /^\/([\w.-]+\.(js|css|ico)|setup-help-images\/[\w-]+\.(png))$/.exec(
+          url.pathname,
+        );
+      const extension = asset?.[2] ?? asset?.[3];
+      if (asset?.[1] && extension) {
         outgoing.setHeader(
           "content-type",
           {
             js: "text/javascript",
             css: "text/css",
             ico: "image/x-icon",
-          }[asset[2]] ?? "application/octet-stream",
+            png: "image/png",
+          }[extension] ?? "application/octet-stream",
         );
         outgoing.end(await readFile(new URL(asset[1], browser)));
         return;
@@ -260,6 +267,92 @@ test("the owner starts Setup from a direct link and resumes after reload", async
   }
 });
 
+test("a fresh owner can open Setup Help and reach a Neon field's help by keyboard", async ({
+  page,
+}) => {
+  const app = await serveSetup(false);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    const help = page.getByRole("link", { name: "Setup Help", exact: true });
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("link", { name: "Setup", exact: true })
+      .focus();
+    await page.keyboard.press("Tab");
+    await expect(help).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(
+      page.getByRole("heading", { name: "Setup Help" }),
+    ).toBeFocused();
+    await page.getByRole("button", { name: "Start setup" }).click();
+
+    const key = page.getByLabel("Neon API key", { exact: true });
+    await expect(key).toHaveAccessibleDescription(/project-scoped API key/);
+    const neonHelp = page.getByRole("link", {
+      name: "Help with a Neon API key",
+    });
+    await neonHelp.focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(`${app.origin}/setup#help-connect-neon`);
+    await expect(
+      page.getByRole("heading", { name: "Connect Neon", exact: true }),
+    ).toBeFocused();
+    await page
+      .getByRole("link", { name: "Back to Neon connection" })
+      .first()
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Neon connection" }),
+    ).toBeFocused();
+  } finally {
+    app.stop();
+  }
+});
+
+test("staged Setup Help shows redacted examples with accessible alternatives at mobile width", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup#help-connect-oci`);
+    await expect(page.getByText("Setup draft saved.")).toBeVisible();
+    const help = page.getByRole("region", { name: "Setup Help" });
+    for (const [description, caption] of [
+      [
+        /Neon project and branch selectors/,
+        /Project and branch names are redacted/,
+      ],
+      [
+        /OCI connection form/,
+        /Account details and the key filename are redacted/,
+      ],
+    ] as const) {
+      const screenshot = help.getByRole("img", { name: description });
+      await expect(screenshot).toBeVisible();
+      await expect
+        .poll(() =>
+          screenshot.evaluate((img: HTMLImageElement) => img.naturalWidth),
+        )
+        .toBeGreaterThan(0);
+      await expect(help.getByText(caption)).toBeVisible();
+    }
+    const width = await page.evaluate(
+      () => document.documentElement.scrollWidth,
+    );
+    expect(width).toBeLessThanOrEqual(360);
+    await expectNoAxeViolations(page);
+  } finally {
+    app.stop();
+  }
+});
+
 test("the owner opens a seeded Setup draft in a fresh browser session", async ({
   page,
 }) => {
@@ -286,6 +379,15 @@ test("a signed-out browser cannot open Setup or access its saved draft", async (
   try {
     expect((await page.goto(`${app.origin}/setup`))?.status()).toBe(401);
     await expect(page.getByText("Owner sign-in required.")).toBeVisible();
+    const directHelp = await page.context().newPage();
+    expect(
+      (
+        await directHelp.goto(`${app.origin}/setup#help-connect-neon`)
+      )?.status(),
+    ).toBe(401);
+    await expect(
+      directHelp.getByRole("heading", { name: "Setup Help" }),
+    ).toHaveCount(0);
     const url = `${app.origin}/api/setup`;
     const read = await request.get(url);
     const save = await request.put(url, {
@@ -359,12 +461,19 @@ test("the owner selects a Neon branch by name and reconnects it after access exp
     await key.fill(neonFixture.initial);
     await connect.click();
     await expect(key).toHaveValue("");
+    const project = page.getByLabel("Neon project", { exact: true });
+    const branch = page.getByLabel("Neon branch", { exact: true });
+    await project.selectOption({ label: neonFixture.project.name });
+    await branch.selectOption({ label: neonFixture.branch.name });
+    await expect(branch).toHaveAccessibleDescription(/read-write compute/);
     await page
-      .getByLabel("Neon project", { exact: true })
-      .selectOption({ label: neonFixture.project.name });
-    await page
-      .getByLabel("Neon branch", { exact: true })
-      .selectOption({ label: neonFixture.branch.name });
+      .getByRole("link", { name: "Help choosing a Neon branch" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Choose a Neon project and branch" }),
+    ).toBeFocused();
+    await expect(project).toHaveValue(neonFixture.project.id);
+    await expect(branch).toHaveValue(neonFixture.branch.id);
     await page.getByRole("button", { name: "Save Neon branch" }).click();
     await expect(
       page.getByText(neonFixture.branch.name, { exact: true }),
@@ -385,6 +494,17 @@ test("the owner selects a Neon branch by name and reconnects it after access exp
     await expect(
       page.getByText(neonFixture.branch.name, { exact: true }),
     ).toBeVisible();
+    const reconnectHelp = page.getByRole("link", {
+      name: "Help reconnecting Neon",
+    });
+    await reconnectHelp.focus();
+    await page.keyboard.press("Enter");
+    const reconnectStep = page.getByRole("heading", { name: "Reconnect Neon" });
+    await expect(reconnectStep).toBeFocused();
+    await page.reload();
+    await expect(page.getByText("Setup draft saved.")).toBeVisible();
+    await expect(reconnectStep).toBeFocused();
+    await expect(reconnectStep).toBeInViewport();
     const reconnect = page.getByRole("button", { name: "Reconnect Neon" });
     await key.fill(neonFixture.rejected);
     await reconnect.click();
@@ -439,6 +559,23 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
       page.getByText(pages.accountId, { exact: true }),
     ).toBeVisible();
     await expect(page.getByText(pages.origin, { exact: true })).toBeVisible();
+    for (const [label, guidance] of [
+      ["OCI tenancy OCID", /tenancy details/],
+      ["OCI home region", /home region identifier/],
+      ["OCI user OCID", /signing user/],
+      ["OCI API key fingerprint", /registered public key/],
+      ["OCI RSA private key", /unencrypted RSA PEM/],
+    ] as const) {
+      await expect(
+        page.getByLabel(label, { exact: true }),
+      ).toHaveAccessibleDescription(guidance);
+    }
+    await page
+      .getByRole("link", { name: "Help finding the OCI home region" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Connect OCI", exact: true }),
+    ).toBeFocused();
     await enterOciCredential(page);
     const user = page.getByLabel("OCI user OCID", { exact: true });
     const fingerprint = page.getByLabel("OCI API key fingerprint", {
@@ -476,6 +613,14 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
         "OCI could not authenticate this request. Check the API key details and confirm the tenancy home region.",
       ),
     ).toBeVisible();
+    const reconnectHelp = page.getByRole("link", {
+      name: "Help reconnecting OCI",
+    });
+    await reconnectHelp.focus();
+    await page.keyboard.press("Enter");
+    await expect(
+      page.getByRole("heading", { name: "Reconnect OCI", exact: true }),
+    ).toBeFocused();
     await user.fill(replacement.userId);
     await fingerprint.fill(replacement.fingerprint);
     await key.setInputFiles({
@@ -558,6 +703,14 @@ test("the owner can search by exact OCI compartment name when the initial choice
     await expect(save).toBeEnabled();
 
     const name = page.getByLabel("Exact OCI compartment name", { exact: true });
+    await expect(name).toHaveAccessibleDescription(/exact compartment name/);
+    await page
+      .getByRole("link", { name: "Help finding an OCI compartment" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Choose an OCI compartment" }),
+    ).toBeFocused();
+    await expect(compartment).toHaveValue(otherCompartment.id);
     const search = page.getByRole("button", { name: "Find OCI compartment" });
     await name.fill("No-Such-Compartment");
     await search.click();
@@ -651,6 +804,15 @@ test("the owner keeps the current target while queued and unresolved work blocks
       "operation is still active",
     );
     await expect(neon.locator("dd").last()).toHaveText(neonFixture.branch.name);
+    const activationHelp = neon.getByRole("link", {
+      name: "Help with blocked Neon activation",
+    });
+    await activationHelp.focus();
+    await page.keyboard.press("Enter");
+    await expect(
+      page.getByRole("heading", { name: "Change a saved target" }),
+    ).toBeFocused();
+    await expect(selectBranch).toHaveValue(neonFixture.main.id);
     await page
       .getByRole("button", { name: "Keep current Neon target" })
       .click();
@@ -836,6 +998,14 @@ test("Setup keeps History open when creation requires a saved provider target", 
     await expect(
       actions.getByRole("link", { name: "Open operation history" }),
     ).toBeVisible();
+    const blockedHelp = actions.getByRole("link", {
+      name: "Help choosing a Neon target",
+    });
+    await blockedHelp.focus();
+    await page.keyboard.press("Enter");
+    await expect(
+      page.getByRole("heading", { name: "Choose a Neon project and branch" }),
+    ).toBeFocused();
     await expect(
       actions.getByRole("link", { name: "Review a new bucket" }),
     ).toHaveCount(0);
@@ -929,6 +1099,12 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
     ).toBeVisible();
     await expect(history).toBeVisible();
     await expect(review).toHaveCount(0);
+    await actions
+      .getByRole("link", { name: "Help matching the managed runtime" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Check the managed runtime" }),
+    ).toBeFocused();
 
     status = "confirmed";
     app.oci.revoked = true;

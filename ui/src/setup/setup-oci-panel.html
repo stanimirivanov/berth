@@ -1,4 +1,4 @@
-<h2>OCI connection</h2>
+<h2 id="setup-oci" tabindex="-1">OCI connection</h2>
 @if (store.connection(); as connection) {
   <dl>
     <dt>Pages account ID</dt>
@@ -21,8 +21,14 @@
   <div role="status">
     @switch (connection.state) {
       @case ("connected") { <p>OCI compartment saved and access verified.</p> }
-      @case ("reconnect") { <p>{{ verificationMessage() }}</p> }
-      @case ("unavailable") { <p>{{ verificationMessage() }}</p> }
+      @case ("reconnect") {
+        <p>{{ verificationMessage() }}</p>
+        <p><a href="{{ ociCredentialHelp() }}">Help reconnecting OCI</a></p>
+      }
+      @case ("unavailable") {
+        <p>{{ verificationMessage() }}</p>
+        <p><a href="/setup#help-reconnect-oci">Help restoring OCI access</a></p>
+      }
       @case ("choose") {
         @if (connection.moreCompartments) {
           @if (store.searchName()) {
@@ -35,6 +41,7 @@
             <p>No accessible active compartments match that name.</p>
           } @else {
             <p>No active compartments are available to this OCI API key.</p>
+            <p><a href="/setup#help-select-oci">Check OCI compartment access</a></p>
           }
         }
       }
@@ -49,28 +56,44 @@
     } @else {
       <button mat-button type="button" (click)="store.chooseMode('current')" [disabled]="store.pending()">Keep current OCI target</button>
     }
+    <p><a href="/setup#help-change-target">Help changing the OCI target</a></p>
   }
   @if ((connection.state !== "connected" || store.mode() !== "current") && (connection.state !== "unavailable" || connection.reason !== "custody-unavailable")) {
     <form (submit)="submitCredential($event, tenancy, region, user, fingerprint, key)">
       <label for="setup-oci-tenancy">OCI tenancy OCID</label>
-      <input #tenancy id="setup-oci-tenancy" maxlength="255" required autocomplete="off"
+      <p id="setup-oci-tenancy-help">
+        Copy the OCID from your tenancy details.
+        <a href="{{ ociCredentialHelp() }}">Help finding the OCI tenancy OCID</a>
+      </p>
+      <input #tenancy id="setup-oci-tenancy" aria-describedby="setup-oci-tenancy-help" maxlength="255" required autocomplete="off"
         spellcheck="false" [value]="store.mode() === 'change' ? '' : target()?.tenancy?.id ?? ''"
         [readOnly]="target() !== null && store.mode() !== 'change'" [disabled]="store.pending()">
       <label for="setup-oci-region">OCI home region</label>
-      <input #region id="setup-oci-region" maxlength="32" required autocomplete="off"
+      <p id="setup-oci-region-help">
+        Enter the tenancy's home region identifier.
+        <a href="{{ ociCredentialHelp() }}">Help finding the OCI home region</a>
+      </p>
+      <input #region id="setup-oci-region" aria-describedby="setup-oci-region-help" maxlength="32" required autocomplete="off"
         spellcheck="false" [value]="store.mode() === 'change' ? '' : target()?.region ?? ''"
         [readOnly]="target() !== null && store.mode() !== 'change'" [disabled]="store.pending()">
       <label for="setup-oci-user">OCI user OCID</label>
-      <input #user id="setup-oci-user" maxlength="255" required autocomplete="off"
+      <p id="setup-oci-user-help">
+        Copy the OCID of the signing user whose API key is registered with OCI.
+        <a href="{{ ociCredentialHelp() }}">Help finding the OCI user OCID</a>
+      </p>
+      <input #user id="setup-oci-user" aria-describedby="setup-oci-user-help" maxlength="255" required autocomplete="off"
         spellcheck="false" [disabled]="store.pending()">
       <label for="setup-oci-fingerprint">OCI API key fingerprint</label>
-      <input #fingerprint id="setup-oci-fingerprint" maxlength="47" required autocomplete="off"
+      <p id="setup-oci-fingerprint-help">
+        Copy the fingerprint of the registered public key for that user.
+        <a href="{{ ociCredentialHelp() }}">Help finding the OCI key fingerprint</a>
+      </p>
+      <input #fingerprint id="setup-oci-fingerprint" aria-describedby="setup-oci-fingerprint-help" maxlength="47" required autocomplete="off"
         spellcheck="false" [disabled]="store.pending()">
       <label for="setup-oci-key">OCI RSA private key</label>
       <p id="setup-oci-key-help">
-        Choose the unencrypted PEM file for your
-        <a href="https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm"
-          target="_blank" rel="noopener noreferrer">OCI API signing key</a>.
+        Choose the matching unencrypted RSA PEM private key file.
+        <a href="{{ ociCredentialHelp() }}">Help choosing the OCI PEM file</a>
       </p>
       <input #key id="setup-oci-key" type="file" accept=".pem" required
         aria-describedby="setup-oci-key-help" [disabled]="store.pending()">
@@ -90,12 +113,17 @@
     </dl>
     @if (!candidate.moreCompartments && compartments().length === 0) {
       <p role="status">No active compartments match the candidate selection.</p>
+      <p><a href="/setup#help-select-oci">Check candidate OCI compartment access</a></p>
     }
   }
   @if (compartments().length) {
     <div class="oci-compartment-fields">
       <label for="setup-oci-compartment">OCI compartment</label>
-      <select #compartment id="setup-oci-compartment" [value]="store.compartmentId()"
+      <p id="setup-oci-compartment-help">
+        Select the existing compartment where Berth should manage buckets.
+        <a href="/setup#help-select-oci">Help choosing an OCI compartment</a>
+      </p>
+      <select #compartment id="setup-oci-compartment" aria-describedby="setup-oci-compartment-help" [value]="store.compartmentId()"
         [disabled]="store.pending()" (change)="store.selectCompartment(compartment.value)">
         <option value="">Choose a compartment</option>
         @for (option of compartments(); track option.id) {
@@ -112,7 +140,11 @@
     @if (selection.state === "choose" && (selection.moreCompartments || store.searchName())) {
       <form (submit)="searchCompartments($event, compartmentName.value)">
         <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
-        <input #compartmentName id="setup-oci-compartment-name" maxlength="100" required
+        <p id="setup-oci-compartment-name-help">
+          Enter the exact compartment name shown in the OCI Console.
+          <a href="/setup#help-select-oci">Help finding an OCI compartment</a>
+        </p>
+        <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-compartment-name-help" maxlength="100" required
           autocomplete="off" spellcheck="false" [value]="store.searchName()" [disabled]="store.pending()">
         <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
         @if (store.searchName()) {
@@ -129,6 +161,11 @@
 }
 @if (store.error(); as error) {
   <p role="alert">{{ error }}</p>
+  @if (store.mode() === "change") {
+    <p><a href="/setup#help-change-target">Help with blocked OCI activation</a></p>
+  } @else {
+    <p><a href="{{ ociCredentialHelp() }}">Help restoring the OCI connection</a></p>
+  }
 }
 @if (showReload()) {
   <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">Reload OCI connection</button>

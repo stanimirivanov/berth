@@ -33,6 +33,12 @@ export class SetupNeonPanel implements OnInit {
     return choices?.state === "choose" ? choices.projects : [];
   });
 
+  protected readonly neonCredentialHelp = computed(() =>
+    this.target() && !this.store.changing()
+      ? "/setup#help-reconnect-neon"
+      : "/setup#help-connect-neon",
+  );
+
   protected readonly saveDisabled = computed(
     () => this.store.pending() || !this.store.branchId(),
   );

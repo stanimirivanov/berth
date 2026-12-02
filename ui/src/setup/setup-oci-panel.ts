@@ -28,6 +28,12 @@ export class SetupOciPanel implements OnInit {
     return connection && "target" in connection ? connection.target : null;
   });
 
+  protected readonly ociCredentialHelp = computed(() =>
+    this.target() && this.store.mode() !== "change"
+      ? "/setup#help-reconnect-oci"
+      : "/setup#help-connect-oci",
+  );
+
   protected readonly scope = computed(() => {
     const connection = this.store.connection();
     return connection?.state === "choose" ? connection.scope : this.target();

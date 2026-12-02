@@ -44,6 +44,18 @@
             },
             "owner-setup": {
               "outputPath": "dist/owner-setup-build",
+              "assets": [
+                {
+                  "glob": "*",
+                  "input": "public",
+                  "output": "/"
+                },
+                {
+                  "glob": "*.png",
+                  "input": "src/setup/help-images",
+                  "output": "/setup-help-images/"
+                }
+              ],
               "fileReplacements": [
                 {
                   "replace": "src/app-routes.ts",

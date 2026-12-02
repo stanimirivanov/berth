@@ -156,6 +156,14 @@ confirm the tenancy's home region. If Setup reports that credential storage
 is unavailable, restore the original `BERTH_SETUP_CREDENTIAL_KEY` in Pages and
 reload Setup. [OCI API error guidance](https://docs.oracle.com/en-us/iaas/Content/API/References/apierrors.htm#NotAuthenticated)
 
+## Setup Help
+
+The owner can open **Setup Help** at `/setup#setup-help` before starting a draft.
+Links beside fields and blocked actions open the matching step in the same page.
+The steps cover connecting Neon and OCI, choosing resources, reconnecting,
+changing targets and checking operation readiness. The owner Setup artifact
+includes both redacted examples.
+
 ## Publish and verify
 
 1. Check that the release commit passed verification on `main`. Sign in to
@@ -218,4 +226,13 @@ cloudflared access token -app=https://owner.example.com | tr -d '\n' |
 Run `node --test tests/owner-release.test.mjs tests/workflows.test.mjs`,
 `node scripts/package-owner-release.mjs fixture`, and `pnpm test:setup-browser`
 with frozen dependencies and Chromium installed. These checks use synthetic
-sessions and local fixtures.
+sessions and local fixtures. The staged browser suite follows Help links by
+keyboard, reloads a Help step, checks that opening Help preserves selections,
+and confirms that the examples load at mobile width.
+
+When updating Help screenshots, use the staged Setup browser with the local
+synthetic provider fixtures. Crop to the relevant form and use opaque masks
+over every value field or selector. Inspect the exported images at full size.
+The Neon example masks both resource names. The OCI example masks the tenancy
+and user OCIDs, home region, fingerprint and file picker. Its crop excludes the
+Pages origin, account ID and saved provider details.

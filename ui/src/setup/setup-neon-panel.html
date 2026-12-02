@@ -1,4 +1,4 @@
-<h2>Neon connection</h2>
+<h2 id="setup-neon" tabindex="-1">Neon connection</h2>
 @if (store.connection(); as connection) {
   @if (target(); as savedTarget) {
     <dl>
@@ -14,13 +14,21 @@
       @case ("reconnect") {
         @if (connection.target) {
           <p>Reconnect to verify access to the saved Neon branch.</p>
+          <p><a href="/setup#help-reconnect-neon">Help reconnecting Neon</a></p>
         } @else {
           <p>Reconnect to view the projects available to this Neon API key.</p>
+          <p><a href="/setup#help-connect-neon">Help replacing a Neon API key</a></p>
         }
       }
-      @case ("unavailable") { <p>Could not verify Neon access. Try again.</p> }
+      @case ("unavailable") {
+        <p>Could not verify Neon access. Try again.</p>
+        <p><a href="{{ neonCredentialHelp() }}">Help verifying Neon access</a></p>
+      }
       @case ("choose") {
-        @if (connection.projects.length === 0) { <p>No Neon projects are available to this API key.</p> }
+        @if (connection.projects.length === 0) {
+          <p>No Neon projects are available to this API key.</p>
+          <p><a href="/setup#help-connect-neon">Check your Neon API key's project</a></p>
+        }
       }
     }
   </div>
@@ -29,13 +37,13 @@
       [disabled]="store.pending()">
       {{ store.changing() ? 'Keep current Neon target' : 'Change Neon target' }}
     </button>
+    <p><a href="/setup#help-change-target">Help changing the Neon target</a></p>
   }
   <form (submit)="submitCredential($event, credential)">
     <label for="setup-neon-key">Neon API key</label>
     <p id="setup-neon-key-help">
-      <a href="https://neon.com/docs/manage/api-keys#create-project-scoped-organization-api-keys"
-        target="_blank" rel="noopener noreferrer">Create a project-scoped API key</a>
-      in your Neon organization. Berth uses read-only requests to verify which projects and branches the key can access.
+      Use a project-scoped API key from the organization that owns your Neon project.
+      <a href="{{ neonCredentialHelp() }}">Help with a Neon API key</a>
     </p>
     <input #credential id="setup-neon-key" type="password" maxlength="512" required
       aria-describedby="setup-neon-key-help" autocomplete="off" [disabled]="store.pending()">
@@ -46,7 +54,11 @@
   @if (projects().length) {
     <div class="neon-resource-fields">
       <label for="setup-neon-project">Neon project</label>
-      <select #project id="setup-neon-project" [value]="store.projectId()" [disabled]="store.pending()"
+      <p id="setup-neon-project-help">
+        Choose the existing project you intend Berth to use.
+        <a href="/setup#help-select-neon">Help choosing a Neon project</a>
+      </p>
+      <select #project id="setup-neon-project" aria-describedby="setup-neon-project-help" [value]="store.projectId()" [disabled]="store.pending()"
         (change)="store.selectProject(project.value)">
         <option value="">Choose a project</option>
         @for (option of projects(); track option.id) {
@@ -55,7 +67,11 @@
       </select>
       @if (store.branches().length) {
         <label for="setup-neon-branch">Neon branch</label>
-        <select #branch id="setup-neon-branch" [value]="store.branchId()" [disabled]="store.pending()"
+        <p id="setup-neon-branch-help">
+          Choose the existing branch with the read-write compute Berth should use.
+          <a href="/setup#help-select-neon">Help choosing a Neon branch</a>
+        </p>
+        <select #branch id="setup-neon-branch" aria-describedby="setup-neon-branch-help" [value]="store.branchId()" [disabled]="store.pending()"
           (change)="store.selectBranch(branch.value)">
           <option value="">Choose a branch</option>
           @for (option of store.branches(); track option.id) {
@@ -66,6 +82,7 @@
           [disabled]="saveDisabled()">{{ store.changing() ? 'Activate Neon branch' : 'Save Neon branch' }}</button>
       } @else if (showEmptyBranches()) {
         <p>No branches are available in this project.</p>
+        <p><a href="/setup#help-select-neon">Check your Neon branch selection</a></p>
       }
     </div>
   }
@@ -75,6 +92,11 @@
 }
 @if (store.error(); as error) {
   <p role="alert">{{ error }}</p>
+  @if (store.changing()) {
+    <p><a href="/setup#help-change-target">Help with blocked Neon activation</a></p>
+  } @else {
+    <p><a href="{{ neonCredentialHelp() }}">Help restoring Neon access</a></p>
+  }
 }
 @if (showReload()) {
   <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">Reload Neon connection</button>

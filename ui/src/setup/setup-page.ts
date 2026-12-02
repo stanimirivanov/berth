@@ -1,4 +1,6 @@
+import { DOCUMENT } from "@angular/common";
 import {
+  afterNextRender,
   ChangeDetectionStrategy,
   Component,
   computed,
@@ -7,6 +9,7 @@ import {
   ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
+import { SetupHelp } from "./setup-help";
 import { SetupNeonPanel } from "./setup-neon-panel";
 import { SetupOciPanel } from "./setup-oci-panel";
 import { SetupReadinessPanel } from "./setup-readiness-panel";
@@ -16,7 +19,13 @@ import { SetupStore } from "./setup-store";
 /** Start or resume the owner's Setup draft and connect its providers. */
 @Component({
   selector: "berth-setup-page",
-  imports: [MatButton, SetupNeonPanel, SetupOciPanel, SetupReadinessPanel],
+  imports: [
+    MatButton,
+    SetupHelp,
+    SetupNeonPanel,
+    SetupOciPanel,
+    SetupReadinessPanel,
+  ],
   providers: [SetupStore, SetupReadinessStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   encapsulation: ViewEncapsulation.None,
@@ -33,6 +42,17 @@ export class SetupPage implements OnInit {
       status === "empty" || status === "saving" || status === "save-failed"
     );
   });
+
+  constructor() {
+    const document = inject(DOCUMENT);
+    // The lazy component is rendered after the browser first looks for its fragment.
+    afterNextRender(() => {
+      const fragment = document.location.hash.slice(1);
+      if (fragment === "setup-help" || fragment.startsWith("help-")) {
+        document.getElementById(fragment)?.focus();
+      }
+    });
+  }
 
   /** Restore the saved checkpoint on each entry before offering to start Setup. */
   ngOnInit() {
