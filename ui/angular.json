@@ -42,6 +42,15 @@
                 "fonts": false
               }
             },
+            "owner-setup": {
+              "outputPath": "dist/owner-setup-build",
+              "fileReplacements": [
+                {
+                  "replace": "src/app-routes.ts",
+                  "with": "src/setup/owner/setup-routes.ts"
+                }
+              ]
+            },
             "managed": {
               "outputPath": "dist/managed-build",
               "fileReplacements": [

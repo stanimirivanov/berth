@@ -37,6 +37,31 @@ styles. Material motion is disabled for the static CSP. Keep the visible
 loading text alongside progress.
 [Material qualification](../docs/research/angular-material-pages-csp.md)
 
+## Owner Setup artifact
+
+Run `pnpm build:ui:setup` from the repository root to stage the separate Setup
+artifact under `ui/dist/owner-setup`. The Pages project root is the artifact's
+`ui/` directory, which contains `functions/` and the `browser/` asset directory.
+The artifact's `sql/setup-draft.sql` initializes its independent D1 database.
+The browser entry point is `/setup`.
+
+The Setup deployment needs its own Cloudflare Access application restricted to
+the owner's identity. Its Pages Functions need the following bindings.
+
+| Binding | Value |
+| --- | --- |
+| `BERTH_SETUP_ACCESS_ISSUER` | Cloudflare Access team origin, e.g. `https://berth-team.cloudflareaccess.com` |
+| `BERTH_SETUP_ACCESS_AUDIENCE` | Application Audience tag for Setup |
+| `BERTH_SETUP_OWNER_EMAIL` | Owner email from the signed Access identity |
+| `BERTH_SETUP_DB` | Independent D1 database initialized with the staged SQL |
+
+The page and API verify the signed Access application token before serving Setup.
+Starting Setup saves the initial checkpoint, which the page restores from D1 on
+reload. Run `pnpm test:setup-browser` with local Chromium to verify the staged
+artifact with synthetic Access assertions and local SQLite.
+[Cloudflare Access token validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+· [Pages D1 bindings](https://developers.cloudflare.com/pages/functions/bindings/#d1-databases)
+
 ## Preview OCI bucket plan review with fixtures
 
 Build the full UI and start the explicit loopback fixture mode from the repository root.

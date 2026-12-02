@@ -217,9 +217,13 @@ function finalizeBrowserBuild() {
   const ui = fileURLToPath(new URL("../ui/", import.meta.url));
   const target = process.argv[2] ?? "history";
   if (
-    !["history", "managed-build", "read-only", "d1-fixture-build"].includes(
-      target,
-    )
+    ![
+      "history",
+      "managed-build",
+      "read-only",
+      "d1-fixture-build",
+      "owner-setup-build",
+    ].includes(target)
   ) {
     throw new Error("Unknown Angular browser build.");
   }
