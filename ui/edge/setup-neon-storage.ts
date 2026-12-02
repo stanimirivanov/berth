@@ -33,12 +33,12 @@ export async function readNeonSetup(
       branch_id: string | null;
       branch_name: string | null;
     }>();
-  if (!row) throw Error("Missing Neon Setup state");
+  if (!row) throw new Error("Missing Neon Setup state");
   const { project_id, project_name, branch_id, branch_name, ciphertext } = row;
   if (project_id === null) return { ciphertext, target: null };
   const project = neonResource({ id: project_id, name: project_name });
   const branch = neonResource({ id: branch_id, name: branch_name });
-  if (!project || !branch) throw Error("Invalid saved Neon target");
+  if (!project || !branch) throw new Error("Invalid saved Neon target");
   return { ciphertext, target: { project, branch } };
 }
 
@@ -64,7 +64,7 @@ export async function saveNeonCredential(
       prior.target?.branch.id ?? null,
     )
     .run();
-  if (!result.success) throw Error("Could not save Neon credential");
+  if (!result.success) throw new Error("Could not save Neon credential");
   return result.meta.changes === 1;
 }
 
@@ -89,6 +89,6 @@ export async function saveNeonTarget(
       ciphertext,
     )
     .run();
-  if (!result.success) throw Error("Could not save Neon target");
+  if (!result.success) throw new Error("Could not save Neon target");
   return result.meta.changes === 1;
 }

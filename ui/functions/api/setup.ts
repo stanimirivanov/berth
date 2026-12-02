@@ -1,12 +1,13 @@
-import {
-  boundedJson,
-  requestBodySignal,
-} from "../../../src/http/bounded-json.js";
 import { setupDraft } from "../../contracts/setup.js";
 import {
   type SetupAccessBindings,
   setupOwner,
 } from "../../edge/setup-access.js";
+import {
+  hasSetupRequestOrigin,
+  readSetupRequestJson,
+  setupJsonResponse as reply,
+} from "../../edge/setup-request.js";
 
 /** The D1 operations used to read and save a Setup draft. */
 interface DraftDatabase {
@@ -21,18 +22,6 @@ interface SetupBindings extends SetupAccessBindings {
   BERTH_SETUP_DB?: DraftDatabase;
 }
 
-/** Keep private Setup responses out of browser and intermediary caches. */
-function reply(
-  value: unknown,
-  status: number,
-  headers?: HeadersInit,
-): Response {
-  const responseHeaders = new Headers(headers);
-  responseHeaders.set("cache-control", "no-store");
-  responseHeaders.set("x-content-type-options", "nosniff");
-  return Response.json(value, { status, headers: responseHeaders });
-}
-
 /** Authenticate the Setup API before consulting its bindings. */
 export async function onRequest(
   { request, env }: { request: Request; env: SetupBindings },
@@ -45,13 +34,7 @@ export async function onRequest(
   if (!save && request.method !== "GET") {
     return reply({ error: "method-not-allowed" }, 405, { allow: "GET, PUT" });
   }
-  const origin = request.headers.get("origin");
-  const fetchSite = request.headers.get("sec-fetch-site");
-  if (
-    (origin !== null && origin !== url.origin) ||
-    (save && origin !== url.origin) ||
-    (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none")
-  ) {
+  if (!hasSetupRequestOrigin(request, url.origin, save)) {
     return reply({ error: "forbidden" }, 403);
   }
   const access = await setupOwner(request, env, upstream);
@@ -70,21 +53,11 @@ export async function onRequest(
     }
     return reply({ error: "unavailable" }, 503);
   }
-  if (
-    !/^application\/json(?:\s*;|$)/i.test(
-      request.headers.get("content-type") ?? "",
-    )
-  ) {
-    return reply({ error: "invalid-draft" }, 415);
+  const input = await readSetupRequestJson(request, 128);
+  if ("errorStatus" in input) {
+    return reply({ error: "invalid-draft" }, input.errorStatus);
   }
-  let draft: ReturnType<typeof setupDraft>;
-  try {
-    draft = setupDraft(
-      await boundedJson(request.body, requestBodySignal(request, 1000), 128),
-    );
-  } catch {
-    return reply({ error: "invalid-draft" }, 400);
-  }
+  const draft = setupDraft(input.value);
   if (!draft) return reply({ error: "invalid-draft" }, 400);
   try {
     const saved = await db

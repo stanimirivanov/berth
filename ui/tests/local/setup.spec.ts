@@ -250,8 +250,23 @@ test("the owner selects a Neon branch by name and reconnects it after access exp
       .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
     await page.goto(`${app.origin}/setup`);
     const key = page.getByLabel("Neon API key", { exact: true });
+    await expect(
+      page.getByRole("link", { name: "Create a project-scoped API key" }),
+    ).toHaveAttribute(
+      "href",
+      "https://neon.com/docs/manage/api-keys#create-project-scoped-organization-api-keys",
+    );
+    app.neon.listProjects = () =>
+      Response.json({ message: "org_id is required" }, { status: 400 });
+    const connect = page.getByRole("button", { name: "Connect Neon" });
     await key.fill(neonFixture.initial);
-    await page.getByRole("button", { name: "Connect Neon" }).click();
+    await connect.click();
+    await expect(page.getByRole("alert")).toHaveText(
+      "Neon requires an organization ID for this key. Create a project-scoped API key in your Neon organization.",
+    );
+    app.neon.listProjects = undefined;
+    await key.fill(neonFixture.initial);
+    await connect.click();
     await expect(key).toHaveValue("");
     await page
       .getByLabel("Neon project", { exact: true })

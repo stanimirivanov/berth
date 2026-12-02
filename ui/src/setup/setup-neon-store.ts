@@ -34,6 +34,8 @@ function errorMessage(error: unknown) {
       return "Owner sign-in required. Reload Setup to sign in again.";
     case "credential-rejected":
       return "Neon rejected this API key.";
+    case "organization-required":
+      return "Neon requires an organization ID for this key. Create a project-scoped API key in your Neon organization.";
     case "target-inaccessible":
       return "This API key cannot access the requested Neon project or branch.";
     case "setup-changed":
@@ -49,6 +51,7 @@ function errorMessage(error: unknown) {
 export const SetupNeonStore = signalStore(
   withState(initialState),
   withMethods((store) => {
+    /** Run one request at a time and surface its redacted failure to the owner. */
     async function run(action: () => Promise<void>) {
       if (store.pending()) {
         return;
@@ -63,6 +66,7 @@ export const SetupNeonStore = signalStore(
       }
     }
 
+    /** Reset editable choices whenever a fresh connection state is installed. */
     function setConnection(connection: NeonSetup) {
       patchState(store, {
         connection,

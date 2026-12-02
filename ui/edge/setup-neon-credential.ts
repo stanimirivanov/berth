@@ -5,7 +5,7 @@ const nonceBytes = 12;
 /** Open AES-256-GCM credential custody using the separate Pages secret. */
 export async function neonCredentialVault(binding: string | undefined) {
   if (!binding || !/^[A-Za-z0-9+/]{43}=$/.test(binding)) {
-    throw Error("Neon credential custody unavailable");
+    throw new Error("Neon credential custody unavailable");
   }
   const key = await crypto.subtle.importKey(
     "raw",

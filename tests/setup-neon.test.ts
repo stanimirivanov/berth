@@ -32,6 +32,7 @@ function openSetup() {
   return {
     db,
     provider,
+    /** Check every route response for caching and accidental credential disclosure. */
     async request(method = "GET", body?: unknown, search = "") {
       const response = await onRequest(
         {
@@ -102,6 +103,96 @@ test("owner Setup connects to Neon, saves a verified branch, and reads it again"
         `/api/v2/projects/${project.id}/branches/${branch.id}`,
       ],
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("owner Setup follows the project cursor before offering any projects", async () => {
+  const { db, request, provider } = openSetup();
+  provider.listProjects = (cursor) =>
+    Response.json({
+      applications: {},
+      integrations: {},
+      ...(cursor === null
+        ? { projects: [project], pagination: { cursor: project.id } }
+        : { projects: [neonFixture.otherProject] }),
+    });
+  try {
+    assert.deepEqual(await request("POST", { credential }), {
+      status: 200,
+      body: { state: "choose", projects: [project, neonFixture.otherProject] },
+    });
+    assert.deepEqual(
+      provider.requests.map(({ path }) => path),
+      [
+        "/api/v2/projects?limit=100",
+        `/api/v2/projects?limit=100&cursor=${project.id}`,
+      ],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("owner Setup refuses incomplete or malformed project pagination", async () => {
+  const { db, request, provider } = openSetup();
+  try {
+    for (const pagination of [null, {}, { next: "wrong-cursor-field" }]) {
+      provider.listProjects = (cursor) =>
+        cursor === null
+          ? Response.json({
+              projects: [project],
+              pagination: { cursor: project.id },
+            })
+          : Response.json({ projects: [neonFixture.otherProject], pagination });
+      assert.deepEqual(await request("POST", { credential }), {
+        status: 503,
+        body: { error: "unavailable" },
+      });
+    }
+    provider.requests.length = 0;
+    provider.listProjects = (cursor) =>
+      Response.json({
+        projects: [project],
+        pagination: { cursor: String(Number(cursor) + 1) },
+      });
+    assert.deepEqual(await request("POST", { credential }), {
+      status: 503,
+      body: { error: "unavailable" },
+    });
+    assert.equal(provider.requests.length, 10);
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "unconnected" },
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("owner Setup asks for a project-scoped key when Neon requires an organization ID", async () => {
+  const { db, request, provider } = openSetup();
+  provider.listProjects = () =>
+    Response.json(
+      { message: "org_id is required", diagnostic: credential },
+      { status: 400 },
+    );
+  try {
+    assert.deepEqual(await request("POST", { credential }), {
+      status: 422,
+      body: { error: "organization-required" },
+    });
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "unconnected" },
+    });
+    provider.listProjects = () =>
+      Response.json({ message: "Some other request error" }, { status: 400 });
+    assert.deepEqual(await request("POST", { credential }), {
+      status: 503,
+      body: { error: "unavailable" },
+    });
   } finally {
     db.close();
   }
@@ -187,7 +278,7 @@ test("owner Setup refuses to save a branch verified with a concurrently replaced
     await Promise.race([
       branchRequested.promise,
       pending.then(() => {
-        throw Error("Save completed before the branch was verified");
+        throw new Error("Save completed before the branch was verified");
       }),
     ]);
     try {
@@ -257,7 +348,7 @@ test("owner Setup keeps credential ciphertext separate and preserves the draft a
 
 test("Neon Setup denies signed-out and cross-origin credential submissions before provider reads", async () => {
   const upstream: typeof fetch = async () => {
-    throw Error("Unexpected outbound request");
+    throw new Error("Unexpected outbound request");
   };
   for (const [headers, expected] of [
     [{ origin: site }, 401],

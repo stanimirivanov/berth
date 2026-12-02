@@ -39,6 +39,9 @@ export function setupNeonProvider() {
     branchAvailable: true,
     branchName: branch.name,
     requests,
+    listProjects: undefined as
+      | ((cursor: string | null) => Response)
+      | undefined,
     pauseBranch: undefined as (() => Promise<void>) | undefined,
     fetch: (async (target, options): Promise<Response> => {
       const url = new URL(String(target));
@@ -67,9 +70,10 @@ export function setupNeonProvider() {
       }
       switch (url.pathname) {
         case "/api/v2/projects":
-          return Response.json({
-            projects: [{ ...project, internal: credential }],
-          });
+          return (
+            fixture.listProjects?.(url.searchParams.get("cursor")) ??
+            Response.json({ projects: [{ ...project, internal: credential }] })
+          );
         case projectPath:
           return Response.json({ project });
         case `${projectPath}/branches`:
@@ -99,7 +103,7 @@ export function setupNeonProvider() {
               })
             : Response.json({ diagnostic: credential }, { status: 404 });
         default:
-          throw Error("Unexpected Neon read");
+          throw new Error("Unexpected Neon read");
       }
     }) satisfies typeof fetch,
   };

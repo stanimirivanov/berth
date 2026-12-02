@@ -12,9 +12,12 @@ import {
 
 /** A bounded, redacted failure from the Neon Management API. */
 export class NeonAccessError extends Error {
-  readonly reason: "credential-rejected" | "target-inaccessible";
+  readonly reason:
+    | "credential-rejected"
+    | "organization-required"
+    | "target-inaccessible";
 
-  /** Distinguish invalid access from a credential that cannot reach the requested target. */
+  /** Tell the owner how to restore access without exposing Neon response details. */
   constructor(reason: NeonAccessError["reason"]) {
     super(reason);
     this.reason = reason;
@@ -27,7 +30,7 @@ export function neonProvider(
   signal: AbortSignal,
   upstream: typeof fetch,
 ) {
-  /** Keep authenticated reads fresh and discard failed responses without logging their contents. */
+  /** Keep authenticated reads fresh and expose only known, redacted access failures. */
   async function get(path: string) {
     const response = await fetchUntilAborted(signal, () =>
       upstream(`https://console.neon.tech/api/v2${path}`, {
@@ -42,23 +45,34 @@ export function neonProvider(
       }),
     );
     if (!response.ok) {
-      discardBody(response.body);
+      const listingProjects = path.startsWith("/projects?");
+      if (listingProjects && response.status === 400) {
+        const error = neonRecord(
+          await boundedJson(response.body, signal, 4096).catch(() => undefined),
+        );
+        if (error?.message === "org_id is required") {
+          throw new NeonAccessError("organization-required");
+        }
+      } else {
+        discardBody(response.body);
+      }
       if (
         response.status === 401 ||
-        (path.startsWith("/projects?") &&
-          (response.status === 400 || response.status === 403))
+        (listingProjects && response.status === 403)
       ) {
         throw new NeonAccessError("credential-rejected");
       }
       if (response.status === 403 || response.status === 404) {
         throw new NeonAccessError("target-inaccessible");
       }
-      throw Error("Neon read unavailable");
+      throw new Error("Neon read unavailable");
     }
     const value = neonRecord(
       await boundedJson(response.body, signal, 512 * 1024),
     );
-    if (!value) throw Error("Invalid Neon response");
+    if (!value) {
+      throw new Error("Invalid Neon response");
+    }
     return value;
   }
 
@@ -67,6 +81,7 @@ export function neonProvider(
     const path = projectId ? `/projects/${projectId}/branches` : "/projects";
     const query = new URLSearchParams({ limit: "100" });
     const resources = new Map<string, NeonResource>();
+    const cursors = new Set<string>();
     for (let page = 0; page < 10; page++) {
       const value = await get(`${path}?${query}`);
       const items = value[projectId ? "branches" : "projects"];
@@ -77,7 +92,7 @@ export function neonProvider(
           (!Array.isArray(value.unavailable_project_ids) ||
             value.unavailable_project_ids.length))
       ) {
-        throw Error("Incomplete Neon resource list");
+        throw new Error("Incomplete Neon resource list");
       }
       for (const item of items) {
         const resource = neonResource(item);
@@ -85,23 +100,30 @@ export function neonProvider(
           !resource ||
           (projectId && neonRecord(item)?.project_id !== projectId)
         ) {
-          throw Error("Invalid Neon resource");
+          throw new Error("Invalid Neon resource");
         }
         resources.set(resource.id, resource);
       }
-      const cursor = neonRecord(value.pagination)?.next;
-      if (cursor === undefined || cursor === null || cursor === "")
+      if (value.pagination === undefined) {
         return [...resources.values()];
+      }
+      const pagination = neonRecord(value.pagination);
+      const cursor = pagination?.[projectId ? "next" : "cursor"];
+      if (projectId && pagination && cursor === undefined) {
+        return [...resources.values()];
+      }
       if (
         typeof cursor !== "string" ||
+        cursor.length === 0 ||
         cursor.length > 1024 ||
-        query.get("cursor") === cursor
+        cursors.has(cursor)
       ) {
-        throw Error("Invalid Neon cursor");
+        throw new Error("Invalid Neon cursor");
       }
+      cursors.add(cursor);
       query.set("cursor", cursor);
     }
-    throw Error("Neon resource list exceeded page limit");
+    throw new Error("Neon resource list exceeded page limit");
   }
 
   /** Check both saved identities with exact resource reads before reporting access. */

@@ -44,7 +44,7 @@ function resources(value: unknown): NeonResource[] {
   if (items?.every((item) => item !== undefined)) {
     return items;
   }
-  throw Error("Invalid Neon resource list");
+  throw new Error("Invalid Neon resource list");
 }
 
 /** Decode the Neon step state without retaining unexpected response fields. */
@@ -68,8 +68,10 @@ function state(value: Record<string, unknown> | undefined): NeonSetup {
       }
       break;
     }
+    default:
+      break;
   }
-  throw Error("Invalid Neon Setup response");
+  throw new Error("Invalid Neon Setup response");
 }
 
 /** Restore the saved target or current authorized project options. */

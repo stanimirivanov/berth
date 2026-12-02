@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   inject,
   type OnInit,
   ViewEncapsulation,
@@ -20,6 +21,33 @@ import { SetupNeonStore } from "./setup-neon-store";
 })
 export class SetupNeonPanel implements OnInit {
   protected readonly store = inject(SetupNeonStore);
+
+  protected readonly target = computed(() => {
+    const connection = this.store.connection();
+    return connection && "target" in connection ? connection.target : null;
+  });
+
+  protected readonly projects = computed(() => {
+    const connection = this.store.connection();
+    return connection?.state === "choose" ? connection.projects : [];
+  });
+
+  protected readonly saveDisabled = computed(
+    () => this.store.pending() || !this.store.branchId(),
+  );
+
+  protected readonly showEmptyBranches = computed(
+    () =>
+      this.store.projectId() !== "" &&
+      !this.store.pending() &&
+      this.store.error() === "",
+  );
+
+  protected readonly showReload = computed(
+    () =>
+      this.store.error() !== "" ||
+      this.store.connection()?.state === "unavailable",
+  );
 
   /** Verify the current Neon connection when the panel opens. */
   ngOnInit() {

@@ -71,11 +71,18 @@ pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/se
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-neon.sql
 ```
 
-In Setup, connect with a project-scoped Neon API key, then select and save the
-project and branch by name. When access is revoked or the key is replaced,
-reconnect using a key that can access the saved project and branch. Berth
-verifies both saved IDs before replacing the key.
-[Neon API keys](https://neon.com/docs/manage/api-keys)
+In the Neon Console, open the organization that owns the project. Under
+**Settings > API keys**, create a project-scoped API key for the project. Neon
+grants the key Editor access to that project. Berth uses read-only Management
+API requests to verify the resources the supplied key can reach. Neon requires
+an organization ID to list an organization's projects with a personal key.
+Berth Setup expects a key whose organization Neon can infer.
+[Create project-scoped Neon API keys](https://neon.com/docs/manage/api-keys#create-project-scoped-organization-api-keys)
+
+In Setup, connect with the project-scoped key, then select and save the project
+and branch by name. When access is revoked or the key is replaced, reconnect
+using a key that can access the saved project and branch. Berth verifies both
+saved IDs before replacing the key.
 
 ## Publish and verify
 
@@ -95,6 +102,12 @@ verifies both saved IDs before replacing the key.
    sign in as the owner, open `/setup` directly and confirm the draft loads.
    Open `/setup` in a signed-out browser and confirm Access denies it. Confirm
    History and Inventory still load from their existing read-only site.
+4. On the first hosted rollout with Neon Setup, confirm the owner sees the
+   Neon API key field. Connect with the project-scoped key, choose the intended
+   project and branch, and save. Reload `/setup` and confirm that the same names
+   appear with verified access. This exercises the Neon migration and
+   credential encryption configured above. Record only the outcome without
+   copying the key into the release notes or logs.
 
 The Actions deployment step logs an `upload-intent` before each upload. It records
 the release revision, a unique attempt marker and the verified rollback

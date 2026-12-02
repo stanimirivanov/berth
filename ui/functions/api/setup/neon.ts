@@ -1,8 +1,4 @@
 import {
-  boundedJson,
-  requestBodySignal,
-} from "../../../../src/http/bounded-json.js";
-import {
   isNeonId,
   type NeonSetup,
   neonRecord,
@@ -22,19 +18,16 @@ import {
   saveNeonCredential,
   saveNeonTarget,
 } from "../../../edge/setup-neon-storage.js";
+import {
+  hasSetupRequestOrigin,
+  readSetupRequestJson,
+  setupJsonResponse as reply,
+} from "../../../edge/setup-request.js";
 
 /** Bind the reused owner Access boundary and Neon Setup storage. */
 interface NeonBindings extends SetupAccessBindings {
   BERTH_SETUP_DB?: NeonSetupDatabase;
   BERTH_SETUP_CREDENTIAL_KEY?: string;
-}
-
-/** Keep credentials, provider errors and private state out of caches. */
-function reply(value: unknown, status = 200, headers?: HeadersInit): Response {
-  const responseHeaders = new Headers(headers);
-  responseHeaders.set("cache-control", "no-store");
-  responseHeaders.set("x-content-type-options", "nosniff");
-  return Response.json(value, { status, headers: responseHeaders });
 }
 
 /** Allow only same-origin requests by the verified Setup owner. */
@@ -43,22 +36,18 @@ export async function onRequest(
   upstream: typeof fetch = fetch,
 ): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/setup/neon")
+  if (url.pathname !== "/api/setup/neon") {
     return reply({ error: "not-found" }, 404);
+  }
   const { method } = request;
   if (method !== "GET" && method !== "POST" && method !== "PUT") {
     return reply({ error: "method-not-allowed" }, 405, {
       allow: "GET, POST, PUT",
     });
   }
-  const origin = request.headers.get("origin");
-  const site = request.headers.get("sec-fetch-site");
-  if (
-    (origin !== null && origin !== url.origin) ||
-    (method !== "GET" && origin !== url.origin) ||
-    (site !== null && site !== "same-origin" && site !== "none")
-  )
+  if (!hasSetupRequestOrigin(request, url.origin, method !== "GET")) {
     return reply({ error: "forbidden" }, 403);
+  }
   const access = await setupOwner(request, env, upstream);
   if (access === "unauthorized") return reply({ error: access }, 401);
   const db = env.BERTH_SETUP_DB;
@@ -75,20 +64,11 @@ export async function onRequest(
   }
   let input: ReturnType<typeof neonRecord>;
   if (method !== "GET") {
-    if (
-      !/^application\/json(?:\s*;|$)/i.test(
-        request.headers.get("content-type") ?? "",
-      )
-    ) {
-      return reply({ error: "invalid-request" }, 415);
+    const body = await readSetupRequestJson(request, 1024);
+    if ("errorStatus" in body) {
+      return reply({ error: "invalid-request" }, body.errorStatus);
     }
-    try {
-      input = neonRecord(
-        await boundedJson(request.body, requestBodySignal(request, 1000), 1024),
-      );
-    } catch {
-      return reply({ error: "invalid-request" }, 400);
-    }
+    input = neonRecord(body.value);
   }
 
   try {
@@ -98,6 +78,7 @@ export async function onRequest(
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
     const provider = (credential: string) =>
       neonProvider(credential, signal, upstream);
+    /** Verify the saved identities, or load choices before a target has been saved. */
     const status = async (
       client: ReturnType<typeof provider>,
     ): Promise<NeonSetup> =>
@@ -128,8 +109,9 @@ export async function onRequest(
     if (method === "PUT" || requestedProject) {
       if (target || !ciphertext) return reply({ error: "setup-changed" }, 409);
       const client = provider(await vault.open(ciphertext));
-      if (requestedProject)
+      if (requestedProject) {
         return reply({ branches: await client.list(requestedProject) });
+      }
       const projectId = input?.projectId;
       const branchId = input?.branchId;
       if (
@@ -146,11 +128,13 @@ export async function onRequest(
         : reply({ error: "setup-changed" }, 409);
     }
 
-    if (!ciphertext && !target)
+    if (!ciphertext && !target) {
       return reply({ state: "unconnected" } satisfies NeonSetup);
+    }
     try {
-      if (!ciphertext)
+      if (!ciphertext) {
         return reply({ state: "reconnect", target } satisfies NeonSetup);
+      }
       let credential: string;
       try {
         credential = await vault.open(ciphertext);

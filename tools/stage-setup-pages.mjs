@@ -28,6 +28,7 @@ function stage() {
     "ui/edge/setup-neon-credential.ts",
     "ui/edge/setup-neon-provider.ts",
     "ui/edge/setup-neon-storage.ts",
+    "ui/edge/setup-request.ts",
     "ui/functions/api/setup.ts",
     "ui/functions/api/setup/neon.ts",
     "ui/functions/setup.ts",
