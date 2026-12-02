@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { revisionMarker } from "./rollout-owner-release.mjs";
+import {
+  heldOciMarker,
+  heldOciVersion,
+  maintenanceHeader,
+  revisionMarker,
+} from "./rollout-owner-release.mjs";
 
 /** Pinned compiler and uploader shared by release and ordinary verification. */
 export const wrangler = "wrangler@4.168.0";
@@ -104,7 +115,7 @@ function packageOwnerRelease(/** @type {string} */ revision) {
     htmlPath,
     html.replace(
       "</head>",
-      `<meta name="${revisionMarker}" content="${revision}"></head>`,
+      `<meta name="${revisionMarker}" content="${revision}"><meta name="${heldOciMarker}" content="${heldOciVersion}"></head>`,
     ),
   );
   const scratch = mkdtempSync(join(tmpdir(), "berth-owner-pages-"));
@@ -159,9 +170,31 @@ function packageOwnerRelease(/** @type {string} */ revision) {
   }
 }
 
+/** Stage a provider-free rollback worker in an existing scratch directory. */
+export function stageOwnerMaintenance(/** @type {string} */ directory) {
+  const browser = join(directory, "browser");
+  mkdirSync(browser);
+  writeFileSync(
+    join(browser, "_worker.js"),
+    `export default {
+  fetch() {
+    return new Response("Berth Setup temporarily unavailable.", {
+      status: 503,
+      headers: { "cache-control": "no-store", "${maintenanceHeader}": "1" },
+    });
+  },
+};
+`,
+  );
+}
+
 if (import.meta.main) {
   const mode = process.argv[2];
   if (mode === "release") packageOwnerRelease(checkedOutReleaseRevision());
   else if (mode === "fixture") packageOwnerRelease(gitCommit("HEAD"));
-  else throw Error("Use release or fixture packaging mode.");
+  else if (mode === "maintenance") {
+    const scratch = mkdtempSync(join(tmpdir(), "berth-owner-maintenance-"));
+    stageOwnerMaintenance(scratch);
+    console.log(join(scratch, "browser"));
+  } else throw Error("Use release, fixture, or maintenance packaging mode.");
 }

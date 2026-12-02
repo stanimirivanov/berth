@@ -42,17 +42,11 @@ export function matchesSetupTargetIdentity(
   );
 }
 
-/** Read and publish revisions through the same authoritative managed ledger. */
-export function setupTargetActivation<T>(
-  db: SetupProviderDatabase,
+/** Send opaque revisions and verified coordinates over the pinned managed origin. */
+export function setupTargetTransport(
   env: SetupTargetBindings,
-  provider: SetupTargetProvider,
   signal: AbortSignal,
   upstream: typeof fetch,
-  targets: {
-    decode: (value: unknown) => T | undefined;
-    identity: (target: T) => Record<string, string>;
-  },
 ) {
   const origin = env.BERTH_SETUP_TARGET_ORIGIN;
   const token = env.BERTH_SETUP_TARGET_TOKEN;
@@ -65,45 +59,104 @@ export function setupTargetActivation<T>(
     typeof token === "string" &&
     /^[A-Za-z0-9_-]{32,128}$/.test(token);
 
-  /** Send provider slots, opaque revisions and verified coordinates on the private bridge. No credentials enter the request body. */
-  async function send(method: "GET" | "PUT" | "POST", payload?: object) {
-    if (!configured) throw new SetupTargetUnavailable();
-    const url = new URL(
-      method === "POST" ? setupRuntimeReadinessPath : setupTargetPath,
-      site,
-    );
-    if (method === "GET") url.searchParams.set("provider", provider);
-    try {
-      const response = await fetchUntilAborted(signal, () =>
-        upstream(url, {
-          method,
-          headers: {
-            accept: "application/json",
-            authorization: `Bearer ${token}`,
-            ...(payload && { "content-type": "application/json" }),
-          },
-          ...(payload && { body: JSON.stringify(payload) }),
-          signal,
-          cache: "no-store",
-          redirect: "error",
-        }),
-      );
-      if (
-        !response.ok ||
-        !/^application\/json(?:\s*;|$)/i.test(
-          response.headers.get("content-type") ?? "",
-        )
-      ) {
-        discardBody(response.body);
+  return {
+    configured,
+    origin,
+    /** Complete the bounded private response before exposing any decision to Pages. */
+    async send(path: string, method: "GET" | "PUT" | "POST", payload?: object) {
+      if (!configured) throw new SetupTargetUnavailable();
+      const url = new URL(path, site);
+      try {
+        const response = await fetchUntilAborted(signal, () =>
+          upstream(url, {
+            method,
+            headers: {
+              accept: "application/json",
+              authorization: `Bearer ${token}`,
+              ...(payload && { "content-type": "application/json" }),
+            },
+            ...(payload && { body: JSON.stringify(payload) }),
+            signal,
+            cache: "no-store",
+            redirect: "error",
+          }),
+        );
+        if (
+          !response.ok ||
+          !/^application\/json(?:\s*;|$)/i.test(
+            response.headers.get("content-type") ?? "",
+          )
+        ) {
+          discardBody(response.body);
+          throw new SetupTargetUnavailable();
+        }
+        const body = await boundedJson(response.body, signal, 4096);
+        if (!body || typeof body !== "object" || Array.isArray(body))
+          throw new SetupTargetUnavailable();
+        return body as Record<string, unknown>;
+      } catch {
         throw new SetupTargetUnavailable();
       }
-      return (await boundedJson(response.body, signal, 512)) as Record<
-        string,
-        unknown
-      > | null;
-    } catch {
-      throw new SetupTargetUnavailable();
-    }
+    },
+  };
+}
+
+/** Pin the first verified managed authority and refuse later origin or identity changes. */
+export async function pinSetupTargetAuthority(
+  db: SetupProviderDatabase,
+  origin: string | undefined,
+  authority: string,
+) {
+  if (!origin) throw new SetupTargetUnavailable();
+  const verified = `${origin}/${authority}`;
+  const pinned = await db
+    .prepare(
+      "SELECT authority FROM berth_setup_target_authority WHERE slot = 1",
+    )
+    .first<{ authority: string }>();
+  if (pinned) {
+    if (pinned.authority !== verified) throw new SetupTargetUnavailable();
+    return verified;
+  }
+  const saved = await db
+    .prepare(`
+      INSERT INTO berth_setup_target_authority (slot, authority) VALUES (1, ?)
+      ON CONFLICT(slot) DO UPDATE SET authority = excluded.authority
+      WHERE berth_setup_target_authority.authority = excluded.authority
+    `)
+    .bind(verified)
+    .run();
+  if (!saved.success || saved.meta.changes !== 1)
+    throw new SetupTargetUnavailable();
+  return verified;
+}
+
+/** Read and publish revisions through the same authoritative managed ledger. */
+export function setupTargetActivation<T>(
+  db: SetupProviderDatabase,
+  env: SetupTargetBindings,
+  provider: SetupTargetProvider,
+  signal: AbortSignal,
+  upstream: typeof fetch,
+  targets: {
+    decode: (value: unknown) => T | undefined;
+    identity: (target: T) => Record<string, string>;
+  },
+) {
+  const transport = setupTargetTransport(env, signal, upstream);
+  const { origin, configured } = transport;
+
+  /** Select the fixed target or runtime-confirmation endpoint. */
+  function send(method: "GET" | "PUT" | "POST", payload?: object) {
+    return transport.send(
+      method === "GET"
+        ? `${setupTargetPath}?provider=${provider}`
+        : method === "POST"
+          ? setupRuntimeReadinessPath
+          : setupTargetPath,
+      method,
+      payload,
+    );
   }
 
   let authority: string | undefined;
@@ -128,7 +181,11 @@ export function setupTargetActivation<T>(
         )
         .first<{ authority: string }>();
       if (!configured) {
-        if (!binding && origin === undefined && token === undefined)
+        if (
+          !binding &&
+          origin === undefined &&
+          env.BERTH_SETUP_TARGET_TOKEN === undefined
+        )
           return null;
         throw new SetupTargetUnavailable();
       }
@@ -141,20 +198,11 @@ export function setupTargetActivation<T>(
       ) {
         throw new SetupTargetUnavailable();
       }
-      const verified = `${origin}/${value.authority}`;
       if (binding) {
-        if (binding.authority !== verified) throw new SetupTargetUnavailable();
-      } else {
-        const saved = await db
-          .prepare(`
-          INSERT INTO berth_setup_target_authority (slot, authority) VALUES (1, ?)
-          ON CONFLICT(slot) DO UPDATE SET authority = excluded.authority
-          WHERE berth_setup_target_authority.authority = excluded.authority
-        `)
-          .bind(verified)
-          .run();
-        if (!saved.success || saved.meta.changes !== 1)
+        if (binding.authority !== `${origin}/${value.authority}`)
           throw new SetupTargetUnavailable();
+      } else {
+        await pinSetupTargetAuthority(db, origin, value.authority);
       }
       authority = value.authority;
       return value.revision;

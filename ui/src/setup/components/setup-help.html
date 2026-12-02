@@ -54,7 +54,7 @@
   <ol>
     <li>In the OCI Console, open <strong>Tenancy Details</strong>. Copy the tenancy OCID and enter its home region identifier.</li>
     <li>Copy the signing user's OCID. Under that user's <strong>API Keys</strong>, copy the fingerprint of the registered public key.</li>
-    <li>Choose the matching unencrypted RSA private key in PEM format and select <strong>Connect OCI</strong>.</li>
+    <li>Choose the matching unencrypted RSA private key in PEM format and select <strong>Save OCI draft</strong>.</li>
   </ol>
   <p>Use a commercial OCI tenancy and a signing user with access to inspect the tenancy, the intended compartment and its buckets.</p>
   <p><a href="https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm" target="_blank" rel="noopener noreferrer">Oracle’s guide to API signing keys and OCIDs</a></p>
@@ -69,17 +69,19 @@
 
   <h3 id="help-select-oci" tabindex="-1">Choose an OCI compartment</h3>
   <ol>
+    <li>Authorize a held verification window for the draft, refresh OCI status and select <strong>Discover OCI compartments</strong>.</li>
     <li>Select the existing, active compartment where Berth should manage buckets. If multiple options share a name, compare the displayed OCID with the intended compartment in OCI.</li>
     <li>If Setup reaches its result limit, enter the exact compartment name and select <strong>Find OCI compartment</strong>. If a compartment is missing, verify the signing user's access.</li>
-    <li>Select <strong>Save OCI compartment</strong>. Setup verifies access to that compartment and makes a read-only request to list its buckets.</li>
+    <li>Select <strong>Verify and stage OCI target</strong>. Setup verifies exact compartment access with a scoped bucket list.</li>
+    <li>Complete owner drain and re-attestation, refresh status and select <strong>Activate OCI draft</strong> before proof expires.</li>
   </ol>
   @if (draftSaved()) {
     <p><a href="/setup#setup-oci">Back to OCI connection</a></p>
   }
 
   <h3 id="help-reconnect-oci" tabindex="-1">Reconnect OCI</h3>
-  <p>With the saved tenancy and home region selected, supply the signing user's OCID, the new API key fingerprint and the matching PEM file, then select <strong>Reconnect OCI</strong>. To replace a working key, select <strong>Rotate OCI key</strong> first.</p>
-  <p>Berth verifies the saved compartment before replacing the key. If OCI rejects authentication, compare the key and fingerprint in the OCI Console and confirm the tenancy home region.</p>
+  <p>Select <strong>Reconnect OCI</strong> or <strong>Rotate OCI key</strong>. Supply the signing user's OCID, the replacement fingerprint and the matching PEM file, then select <strong>Save OCI draft</strong>.</p>
+  <p>Authorize the held window and select <strong>Verify and stage OCI key</strong>. Complete owner drain and re-attestation before activating the key. If OCI rejects authentication, compare the key and fingerprint in the OCI Console and confirm the tenancy home region.</p>
   <p>If credential storage is unavailable, restore the original <code>BERTH_SETUP_CREDENTIAL_KEY</code> in the owner Pages project, then reload the OCI connection.</p>
   <p><a href="/setup#help-connect-oci">Find the OCI signing details</a></p>
   @if (draftSaved()) {
@@ -89,7 +91,7 @@
   <h3 id="help-change-target" tabindex="-1">Change a saved target</h3>
   <ol>
     <li>Select <strong>Change Neon target</strong> or <strong>Change OCI target</strong> and verify credentials for the replacement.</li>
-    <li>Choose the new branch or compartment and select <strong>Activate Neon branch</strong> or <strong>Activate OCI compartment</strong>.</li>
+    <li>Choose the new branch or compartment and select <strong>Activate Neon branch</strong> or <strong>Activate OCI draft</strong> after OCI drain and re-attestation.</li>
     <li>If activation is blocked by an active operation or an unresolved provider write, open <strong>Operation history</strong> to check its status. Keep or reconnect the current target until the work finishes or is reconciled, then retry activation.</li>
     <li>If Setup could not confirm the outcome, reload Setup and check which target is active before trying again.</li>
   </ol>

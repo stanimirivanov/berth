@@ -35,9 +35,10 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
 4. Create a dedicated D1 database once, apply the
    [Setup draft schema](../../sql/setup-draft.sql),
    [Neon Setup migration](../../sql/setup-neon.sql) and
-   [OCI Setup migration](../../sql/setup-oci.sql) and
-   [target activation migration](../../sql/setup-target.sql), and bind it as
-   `BERTH_SETUP_DB` in production. Apply new Setup migrations to the existing
+   [OCI Setup migration](../../sql/setup-oci.sql),
+   [target activation migration](../../sql/setup-target.sql), and
+   [held OCI custody migration](../../sql/setup-oci-verification.sql).
+   Bind it as `BERTH_SETUP_DB` in production. Apply new Setup migrations to the existing
    database before publishing a release that uses them. These SQL
    files can be applied again and preserve existing rows. Keep the database ID and
    binding across releases and rollbacks. The release checks that binding and
@@ -76,42 +77,29 @@ pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/se
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-neon.sql
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-oci.sql
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-target.sql
+pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-oci-verification.sql
 ```
 
-To allow changing an existing target, configure the [managed operation ledger
-bridge](managed-bucket-hosting.md#setup-target-activation) first. Set the Pages
-production variable `BERTH_SETUP_TARGET_ORIGIN` to that managed Neon Function's
-canonical HTTPS origin and set `BERTH_SETUP_TARGET_TOKEN` as a secret matching
-the managed Function binding. Keep the origin and ledger identity across releases.
-The first selection enrolls a target in Setup independently of the managed
-runtime. Current-target reconnect works without the bridge before a ledger is
-bound. When bound, Setup uses the ledger to find the active target on every
-request and fails closed if the ledger is unavailable or changes identity.
+Configure the [managed operation ledger bridge](managed-bucket-hosting.md#setup-target-activation).
+Set the Pages production variable `BERTH_SETUP_TARGET_ORIGIN` to the managed
+Neon Function's canonical HTTPS origin and set `BERTH_SETUP_TARGET_TOKEN` to
+the matching managed Function secret. Keep the origin, ledger identity and
+D1 database together across releases. OCI provider access requires the pinned
+bridge even for the first selection.
 
-Use **Change Neon target** or **Change OCI target** to verify separate credentials
-and select a replacement. If an operation is active or a provider write still
-needs reconciliation, the current target stays available for reconnect or key
-rotation. Retry activation after the work settles. On an uncertain activation
-response, reload Setup to see which target the ledger published. Keep both stores
-when rolling back. After publishing a target revision, use a rollback release
-that can resolve the ledger's revision pointer.
+Use **Change Neon target** to verify separate credentials and select a
+replacement Neon branch. Setup checks the target displayed in the submitting
+tab against the current saved target. One editable Neon draft stages an
+encrypted revision on the first activation attempt. Retry the same selection
+to reuse that revision.
 
-Setup checks the target displayed in the submitting tab before verifying a
-reconnect, key rotation, or replacement. Reload the provider connection if
-another tab has changed the target.
-
-D1 keeps one editable draft per provider. The first activation attempt stages
-one encrypted revision for that draft and selection. Retry the same selection
-to reuse the staged revision. To select a different target after staging, open
-a new draft. Successful activation, a reload that finds the revision published,
-or a verified same-target rotation removes the exact draft used.
-
-Staged revisions survive blocked and uncertain responses because a concurrent
-request may still publish the same revision. Keep active and retained provider
-configuration available to the releases and recovery procedures that reference
-it. Treat D1 exports and backups as sensitive credential material and keep them
-with the matching ledger state. Remove a staged revision only when publication
-is ruled out and retained operations and rollback procedures no longer need it.
+OCI drafts and results are immutable. Preparing a draft encrypts the submitted
+key and displays its opaque candidate ID, credential version and expected
+revision for the owner authorization. PostgreSQL retains the window and
+request evidence and publishes the exact D1 candidate. Each published
+credential or target remains available to the release and recovery
+procedures that reference it. Treat D1 exports and backups as sensitive
+credential material and retain the matching PostgreSQL evidence.
 
 ### Operation readiness
 
@@ -142,19 +130,37 @@ saved IDs before replacing the key.
 
 In Setup, enter the OCI tenancy and user OCIDs, the tenancy's home region and
 the signing key fingerprint. Choose the unencrypted RSA PEM for the registered
-API key in the commercial OCI realm. Setup verifies tenancy and region
-subscriptions through Identity, reads the signing tenancy's Object Storage
-namespace and lists accessible compartments. Select and save the intended
-existing compartment by name. If Setup reaches its list limit, search by exact
-compartment name. Saving and reconnecting verify the exact active
-compartment and a read-only bucket list scoped to it. The signing identity
-needs access to inspect the tenancy, the compartment and its buckets.
-[OCI signing keys](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm)
+API key in the commercial OCI realm and select **Save OCI draft**. Setup keeps
+the candidate separate from **Saved** and shows **Last verified** for the exact
+saved target and key. Legacy connections show **Unknown** until verified.
 
-If OCI cannot authenticate the request, check the signing key details and
-confirm the tenancy's home region. If Setup reports that credential storage
-is unavailable, restore the original `BERTH_SETUP_CREDENTIAL_KEY` in Pages and
-reload Setup. [OCI API error guidance](https://docs.oracle.com/en-us/iaas/Content/API/References/apierrors.htm#NotAuthenticated)
+Hold and drain existing dispatch using the
+[verification procedure](held-oci-setup-verification.md). Authorize the exact
+intent, candidate, credential version and expected revision shown on the draft.
+For a first selection or replacement, the compartment can remain null until
+the final read. For saved-key verification, reconnect and rotation, use the
+saved compartment OCID. Refresh status to see the authorized window and cutoff.
+
+For a first selection or replacement, select **Discover OCI compartments**,
+choose the intended active compartment and select **Verify and stage OCI
+target**. When the discovery list reaches its limit, **Find OCI compartment**
+runs one exact-name search in the same window. For a replacement API key,
+select **Reconnect OCI** or **Rotate OCI key**, save the draft and use
+**Verify and stage OCI key** once authorized. Use **Prepare saved-key
+verification** and **Verify saved OCI key** to refresh the verified time for
+the current saved key.
+
+After successful staging, drain and re-attest through the owner procedure.
+Refresh OCI status and select **Activate OCI draft** before proof expires.
+The saved connection stays available while a target activation waits for
+active operations or unresolved writes. Retry before proof expires once the
+blocker clears. On a lost response, refresh status and replay the same
+activation. A changed or expired candidate needs a new held verification.
+A compartment change requires matching runtime confirmation and a new review.
+Same-target key changes update Setup custody without changing the executor
+signer or the confirmed runtime target.
+
+[OCI signing keys and OCIDs](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm)
 
 ## Setup Help
 
@@ -163,6 +169,63 @@ Links beside fields and blocked actions open the matching step in the same page.
 The steps cover connecting Neon and OCI, choosing resources, reconnecting,
 changing targets and checking operation readiness. The owner Setup artifact
 includes both redacted examples.
+
+## Coordinate the OCI cutover
+
+Use the [held OCI verification procedure](held-oci-setup-verification.md) for
+the pinned managed tenancy. Keep the owner release workflow paused while
+preparing the bridge and owner artifact. Cancel queued legacy jobs and keep
+older tags and workflow runs away from deployment credentials through the
+protected environment approval.
+
+1. Commit the managed admission hold and stop the managed and independent
+   dispatch paths. Seal and drain any Setup window, drain committed requests,
+   and account for possible sends. Defer new verification windows until the
+   cutover is re-attested. Keep the same D1 binding and custody key and the
+   same PostgreSQL authority.
+2. Inventory the canonical owner hostname, the project’s `pages.dev` hostname,
+   all other custom domains, branch previews, and immutable deployment URLs.
+   Identify the deployment each URL can serve, including before and after a
+   rollback. Remove access to any legacy OCI-capable deployment. Delete obsolete
+   deployments or use an ingress deny that applies even to signed-in owners
+   and service tokens. A signed-out Access redirect alone is insufficient.
+   Verify the exact deployment and effective deny privately at each legacy
+   entry point. Use deployment and ingress evidence instead of requesting the
+   old signed-in OCI endpoint, which can dispatch a provider read.
+3. Establish an exact rollback anchor. Use a held-OCI release or the provider-free
+   maintenance artifact already supported by the owner rollout. For an existing
+   legacy production release, keep the canonical OCI route denied until
+   maintenance is active. Stage the provider-free artifact with
+   `node scripts/package-owner-release.mjs maintenance` from the reviewed
+   checkout. It prints a temporary browser directory. For the separately
+   authorized owner project, use this Direct Upload command with the printed
+   directory and configured project name. Use the reviewed commit SHA as the
+   revision. Use the same private Cloudflare credential as the release job.
+
+   ```bash
+   WRANGLER_SEND_METRICS=false pnpm dlx wrangler@4.168.0 pages deploy \
+     "$maintenance_browser" --project-name "$owner_project" --branch main \
+     --commit-hash "$reviewed_revision" --commit-message "Berth owner maintenance" \
+     --commit-dirty=false
+   ```
+
+   Verify the exact canonical maintenance deployment before restoring canonical
+   Access. Keep the legacy preview, alternate and immutable URLs denied.
+   The rollout refuses to use a legacy release as the anchor. An empty project
+   establishes maintenance as its first production deployment.
+4. Set `BERTH_OWNER_OCI_CUTOVER_REVISION` in the protected
+   `owner-setup-production` environment to the exact reviewed release commit
+   after the hold, drain and legacy fencing checks. This variable records owner
+   approval for that release. Retain the supporting topology and policy evidence
+   privately. Remove the variable after the rollout. The workflow verifies the
+   guarded artifact before probing the signed-in OCI status.
+5. Check the post-rollout production, preview and rollback paths against the
+   inventory again. Keep the hold if any older deployment can dispatch or if
+   the rollback deployment cannot be verified. Confirm the pinned tenancy and
+   bridge through the provider-free OCI status. If the bound authority is
+   unavailable, keep the hold. Re-attest through the PostgreSQL owner procedure
+   to reopen admission. A rollback uses the same hold and drain sequence and
+   preserves D1 custody, PostgreSQL receipts and retained History.
 
 ## Publish and verify
 
@@ -175,11 +238,12 @@ includes both redacted examples.
 2. Publish the release from the reviewed tag. If the owner project is empty,
    the workflow installs and verifies a maintenance deployment with no Setup or
    storage access. This gives the first rollout a production rollback target.
-   Later rollouts verify the current owner deployment before uploading.
+   Later rollouts verify the current guarded owner or maintenance deployment
+   before uploading. Complete the OCI cutover checks before every rollout.
 3. Check that the run verified the exact deployment ID and tagged revision,
-   including the direct Setup shell, its same-origin JavaScript module and the
-   saved draft read. At the first hosted rollout,
-   sign in as the owner, open `/setup` directly and confirm the draft loads.
+   including the direct Setup shell, its same-origin JavaScript module, the
+   saved draft read and the guarded provider-free OCI status. At the first
+   hosted rollout, open `/setup` as the owner and confirm the draft loads.
    Open `/setup` in a signed-out browser and confirm Access denies it. Confirm
    History and Inventory still load from their existing read-only site.
 4. On the first hosted rollout with Neon Setup, confirm the owner sees the

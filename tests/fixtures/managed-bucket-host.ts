@@ -42,7 +42,7 @@ export const managedFixtureScope = fixtureBucketScope;
 const scope = managedFixtureScope;
 const password = "berth-test-only";
 const importerRole = "berth_request_importer";
-const setupVerificationRole = "berth_setup_verification";
+const setupVerificationRole = managedBucketRoles.setupVerification;
 const cutoverChecks = {
   hostedTriggersStopped: true,
   queuedDeliveriesDrained: true,
@@ -341,7 +341,7 @@ export async function managedHostingFixture(includeLegacy = false) {
       "DROP SCHEMA berth_setup_control, berth_request_activity, berth_bucket, berth_oci_allowances CASCADE",
     );
     await admin.query(
-      `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles, importerRole, setupVerificationRole].join(", ")}`,
+      `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles, importerRole].join(", ")}`,
     );
     if (includeLegacy) {
       await admin.query(
@@ -425,14 +425,11 @@ export async function managedHostingFixture(includeLegacy = false) {
       "029_bucket_execution_start",
       "030_setup_operation_readiness",
       "031_held_oci_setup_verification",
+      "032_oci_setup_activation",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }
-    for (const role of [
-      ...Object.values(managedBucketRoles),
-      importerRole,
-      setupVerificationRole,
-    ])
+    for (const role of [...Object.values(managedBucketRoles), importerRole])
       await admin.query(`ALTER ROLE ${role} LOGIN PASSWORD '${password}'`);
   } catch (error) {
     await admin.end();
@@ -505,6 +502,7 @@ export async function managedHostingFixture(includeLegacy = false) {
     BERTH_SETUP_TARGET_TOKEN: managedFixtureSetupTarget,
     BERTH_SETUP_OPERATION_READINESS: undefined as string | undefined,
     BERTH_SETUP_TARGET_DATABASE_URL: url(managedBucketRoles.activation),
+    BERTH_SETUP_VERIFICATION_DATABASE_URL: url(setupVerificationRole),
     BERTH_MANAGED_READ_DATABASE_URL: url(managedBucketRoles.read),
     BERTH_MANAGED_WRITE_DATABASE_URL: url(managedBucketRoles.write),
     BERTH_MANAGED_SETTLEMENT_DATABASE_URL: url(managedBucketRoles.settlement),

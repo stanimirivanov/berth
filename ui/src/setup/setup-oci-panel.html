@@ -5,60 +5,33 @@
     <dd>{{ connection.pages.accountId }}</dd>
     <dt>Pages origin</dt>
     <dd>{{ connection.pages.origin }}</dd>
-    @if (scope(); as verified) {
+    <dt>Saved</dt>
+    <dd>{{ connection.target?.compartment?.name ?? 'None' }}</dd>
+    <dt>Last verified</dt>
+    <dd>@if (connection.lastVerified; as verified) { <time [attr.datetime]="verified">{{ verified }}</time> } @else { Unknown }</dd>
+    @if (connection.target; as target) {
       <dt>OCI tenancy</dt>
-      <dd>{{ verified.tenancy.name }}</dd>
+      <dd>{{ target.tenancy.name }}</dd>
       <dt>OCI home region</dt>
-      <dd>{{ verified.region }}</dd>
+      <dd>{{ target.region }}</dd>
       <dt>Object Storage namespace</dt>
-      <dd>{{ verified.namespace }}</dd>
-    }
-    @if (target(); as savedTarget) {
-      <dt>Saved compartment</dt>
-      <dd>{{ savedTarget.compartment.name }}</dd>
+      <dd>{{ target.namespace }}</dd>
     }
   </dl>
-  <div role="status">
-    @switch (connection.state) {
-      @case ("connected") { <p>OCI compartment saved and access verified.</p> }
-      @case ("reconnect") {
-        <p>{{ verificationMessage() }}</p>
-        <p><a href="{{ target() ? '/setup#help-reconnect-oci' : '/setup#help-connect-oci' }}">Help reconnecting OCI</a></p>
-      }
-      @case ("unavailable") {
-        <p>{{ verificationMessage() }}</p>
-        <p><a href="{{ target() || connection.reason === 'custody-unavailable' ? '/setup#help-reconnect-oci' : '/setup#help-connect-oci' }}">Help restoring OCI access</a></p>
-      }
-      @case ("choose") {
-        @if (connection.moreCompartments) {
-          @if (store.searchName()) {
-            <p>Setup reached its result limit. OCI may have more compartments with this name.</p>
-          } @else {
-            <p>Setup reached its result limit. Search by exact compartment name to find more.</p>
-          }
-        } @else if (compartments().length === 0) {
-          @if (store.searchName()) {
-            <p>No accessible active compartments match that name.</p>
-          } @else {
-            <p>No active compartments are available to this OCI API key.</p>
-            <p><a href="/setup#help-select-oci">Check OCI compartment access</a></p>
-          }
-        }
-      }
-    }
-  </div>
-  @if (showTargetActions()) {
-    @if (store.mode() === "current") {
-      <button mat-button type="button" (click)="store.chooseMode('change')" [disabled]="store.pending()">Change OCI target</button>
-      @if (connection.state === "connected") {
-        <button mat-button type="button" (click)="store.chooseMode('rotate')" [disabled]="store.pending()">Rotate OCI key</button>
-      }
-    } @else {
-      <button mat-button type="button" (click)="store.chooseMode('current')" [disabled]="store.pending()">Keep current OCI target</button>
-    }
-    <p><a href="/setup#help-change-target">Help changing the OCI target</a></p>
+  @if (connection.managed === "unavailable") {
+    <p role="status">Managed OCI verification is unavailable.</p>
   }
-  @if (showCredentialForm()) {
+  <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">Refresh OCI status</button>
+  @if (connection.target) {
+    <button mat-button type="button" (click)="store.prepare('saved-target')" [disabled]="store.pending()">Prepare saved-key verification</button>
+    <button mat-button type="button" (click)="store.chooseMode('reconnect')" [disabled]="store.pending()">Reconnect OCI</button>
+    <button mat-button type="button" (click)="store.chooseMode('rotate-key')" [disabled]="store.pending()">Rotate OCI key</button>
+    <button mat-button type="button" (click)="store.chooseMode('replace-target')" [disabled]="store.pending()">Change OCI target</button>
+    <p><a href="/setup#help-change-target">Help changing the OCI target</a></p>
+  } @else if (connection.draft) {
+    <button mat-button type="button" (click)="store.chooseMode('first-selection')" [disabled]="store.pending()">Prepare another OCI draft</button>
+  }
+  @if (credentialMode()) {
     <form (submit)="submitCredential($event, tenancy, region, user, fingerprint, key)">
       <label for="setup-oci-tenancy">OCI tenancy OCID</label>
       <p id="setup-oci-tenancy-help">
@@ -97,83 +70,84 @@
       </p>
       <input #key id="setup-oci-key" type="file" accept=".pem" required
         aria-describedby="setup-oci-key-help" [disabled]="store.pending()">
-      <button mat-flat-button type="submit" [disabled]="store.pending()">
-        {{ store.mode() === 'change' ? 'Find OCI targets' : connection.state === 'unconnected' ? 'Connect OCI' : 'Reconnect OCI' }}
-      </button>
+      <button mat-flat-button type="submit" [disabled]="store.pending()">Save OCI draft</button>
     </form>
   }
-  @if (store.candidate(); as candidate) {
-    <dl>
-      <dt>Candidate OCI tenancy</dt>
-      <dd>{{ candidate.scope.tenancy.name }}</dd>
-      <dt>Candidate OCI home region</dt>
-      <dd>{{ candidate.scope.region }}</dd>
-      <dt>Candidate Object Storage namespace</dt>
-      <dd>{{ candidate.scope.namespace }}</dd>
-    </dl>
-    @if (!candidate.moreCompartments && compartments().length === 0) {
-      <p role="status">No active compartments match the candidate selection.</p>
-      <p><a href="/setup#help-select-oci">Check candidate OCI compartment access</a></p>
-    }
-  }
-  @if (compartments().length) {
-    <div class="oci-compartment-fields">
-      <label for="setup-oci-compartment">OCI compartment</label>
-      <p id="setup-oci-compartment-help">
-        Select the existing compartment where Berth should manage buckets.
-        <a href="/setup#help-select-oci">Help choosing an OCI compartment</a>
-      </p>
-      <select #compartment id="setup-oci-compartment" aria-describedby="setup-oci-compartment-help" [value]="store.compartmentId()"
-        [disabled]="store.pending()" (change)="store.selectCompartment(compartment.value)">
-        <option value="">Choose a compartment</option>
-        @for (option of compartments(); track option.id) {
-          <option [value]="option.id">{{ option.label }}</option>
+  @if (draft(); as candidate) {
+    <section aria-labelledby="setup-oci-draft">
+      <h3 id="setup-oci-draft">OCI verification draft</h3>
+      <p role="status">{{ windowMessage() }}</p>
+      <dl>
+        <dt>Intent</dt><dd>{{ candidate.intent }}</dd>
+        <dt>Candidate</dt><dd>{{ candidate.candidate }}</dd>
+        <dt>Credential version</dt><dd>{{ candidate.credentialVersion }}</dd>
+        <dt>Expected revision</dt><dd>{{ candidate.expectedRevision ?? 'None' }}</dd>
+        <dt>Saved compartment OCID</dt><dd>{{ candidate.previousCompartment ?? 'None' }}</dd>
+        <dt>Tenancy OCID</dt><dd>{{ candidate.tenancy }}</dd>
+        @if (candidate.authority; as authority) {
+          <dt>Managed authority</dt><dd>{{ authority }}</dd>
         }
-      </select>
-      <button mat-flat-button type="button" (click)="save()"
-        [disabled]="store.pending() || !store.compartmentId()">
-        {{ store.mode() === 'change' ? 'Activate OCI compartment' : 'Save OCI compartment' }}
-      </button>
-    </div>
-  }
-  @if (showCompartmentSearch()) {
-    <form (submit)="searchCompartments($event, compartmentName.value)">
-      <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
-      <p id="setup-oci-compartment-name-help">
-        Enter the exact compartment name shown in the OCI Console.
-        <a href="/setup#help-select-oci">Help finding an OCI compartment</a>
-      </p>
-      <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-compartment-name-help" maxlength="100" required
-        autocomplete="off" spellcheck="false" [value]="store.searchName()" [disabled]="store.pending()">
-      <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
-      @if (store.searchName()) {
-        <button mat-button type="button" (click)="store.search('')" [disabled]="store.pending()">
-          Show initial compartments
-        </button>
+        @if (candidate.verifiedTarget; as verified) {
+          <dt>Verified compartment</dt><dd>{{ verified.compartment.name }}</dd>
+        }
+      </dl>
+      @if (candidate.window; as window) {
+        <dl>
+          <dt>Window</dt><dd>{{ window.id }}</dd>
+          <dt>Attempt</dt><dd>{{ window.attempt }}</dd>
+          <dt>Dispatch cutoff</dt><dd><time [attr.datetime]="window.deadline">{{ window.deadline }}</time></dd>
+          @if (window.proofExpiresAt; as expires) {
+            <dt>Proof expires</dt><dd><time [attr.datetime]="expires">{{ expires }}</time></dd>
+          }
+        </dl>
+        @if (window.state === "open") {
+          @if (canSelect()) {
+            @if (window.reads["discovery-namespace"] === undefined) {
+              <button mat-flat-button type="button" (click)="store.act('discover')" [disabled]="store.pending()">Discover OCI compartments</button>
+            } @else if (candidate.scope) {
+              @if (candidate.moreCompartments && window.reads["search-namespace"] === undefined) {
+                <form (submit)="searchCompartments($event, compartmentName.value)">
+                  <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
+                  <p id="setup-oci-search-help">Enter one exact compartment name to search within this window.</p>
+                  <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-search-help" required maxlength="100">
+                  <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
+                </form>
+              }
+              @if (candidate.compartments.length) {
+                <div class="oci-compartment-fields">
+                  <label for="setup-oci-compartment">OCI compartment</label>
+                  <p id="setup-oci-compartment-help"><a href="/setup#help-select-oci">Help choosing an OCI compartment</a></p>
+                  <select #compartment id="setup-oci-compartment" aria-describedby="setup-oci-compartment-help"
+                    [value]="store.compartmentId()" [disabled]="store.pending()" (change)="store.selectCompartment(compartment.value)">
+                    <option value="">Choose a compartment</option>
+                    @for (option of candidate.compartments; track option.id) {
+                      <option [value]="option.id">{{ option.name }} ({{ option.id }})</option>
+                    }
+                  </select>
+                  <button mat-flat-button type="button" (click)="store.act('verify', { compartment: store.compartmentId() })"
+                    [disabled]="store.pending() || !store.compartmentId()">Verify and stage OCI target</button>
+                </div>
+              } @else {
+                <p>No accessible active compartments match the selection.</p>
+              }
+            }
+          } @else {
+            <button mat-flat-button type="button" (click)="store.act('verify')" [disabled]="store.pending()">
+              {{ candidate.intent === 'saved-target' ? 'Verify saved OCI key' : 'Verify and stage OCI key' }}
+            </button>
+          }
+          <button mat-button type="button" (click)="store.act('seal')" [disabled]="store.pending()">Seal OCI window</button>
+        }
+        @if (canRetrySavedProof()) {
+          <button mat-flat-button type="button" (click)="store.act('verify')" [disabled]="store.pending()">Apply saved-key verification</button>
+        } @else if (window.state === "ready") {
+          <button mat-flat-button type="button" (click)="activate()" [disabled]="store.pending()">Activate OCI draft</button>
+        }
       }
-    </form>
+    </section>
   }
-}
-@if (store.pending()) {
-  <p role="status">Checking OCI access…</p>
 }
 @if (store.error(); as error) {
-  <p role="alert">{{ error.message }}</p>
-  @switch (error.help) {
-    @case ("activation") {
-      <p><a href="/setup#help-change-target">Help with blocked OCI activation</a></p>
-    }
-    @case ("selection") {
-      <p><a href="/setup#help-select-oci">Help with OCI compartment access</a></p>
-    }
-    @case ("custody") {
-      <p><a href="/setup#help-reconnect-oci">Help restoring OCI credential storage</a></p>
-    }
-    @default {
-      <p><a href="{{ ociCredentialHelp() }}">Help with these OCI key details</a></p>
-    }
-  }
-}
-@if (showReload()) {
-  <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">Reload OCI connection</button>
+  <p role="alert">{{ error }}</p>
+  <p><a href="{{ ociCredentialHelp() }}">Help restoring OCI access</a></p>
 }

@@ -1,12 +1,10 @@
 import { spawnSync } from "node:child_process";
 import {
   closeSync,
-  mkdirSync,
   mkdtempSync,
   openSync,
   readSync,
   rmSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,11 +13,11 @@ import {
   checkedOutReleaseRevision,
   ownerPages,
   pagesCompatibilityDate,
+  stageOwnerMaintenance,
   wrangler,
 } from "./package-owner-release.mjs";
 import {
   checkOwnerDeployment,
-  maintenanceHeader,
   readOwnerBody,
   rollOutOwnerRelease,
 } from "./rollout-owner-release.mjs";
@@ -323,20 +321,7 @@ function publish(config, intent) {
   const cwd = maintenance ? scratch : ownerPages;
   const output = join(scratch, "wrangler.jsonl");
   try {
-    if (maintenance) {
-      mkdirSync(join(cwd, "browser"));
-      writeFileSync(
-        join(cwd, "browser", "_worker.js"),
-        `export default {
-  fetch() {
-    return new Response("Berth Setup temporarily unavailable.", {
-      status: 503,
-      headers: { "cache-control": "no-store", "${maintenanceHeader}": "1" },
-    });
-  },
-};\n`,
-      );
-    }
+    if (maintenance) stageOwnerMaintenance(cwd);
     const { BERTH_OWNER_ACCESS_SESSION: _, ...environment } = process.env;
     // Wrangler's exit status cannot prove that Pages did or did not activate.
     spawnSync(
@@ -379,6 +364,10 @@ function publish(config, intent) {
 /** Validate production inputs before making any authorized network request. */
 async function deployOwnerRelease() {
   const revision = checkedOutReleaseRevision();
+  if (process.env.BERTH_OWNER_OCI_CUTOVER_REVISION !== revision)
+    throw Error(
+      "This revision requires the owner OCI cutover check before rollout.",
+    );
   const {
     CLOUDFLARE_ACCOUNT_ID: accountId = "",
     CLOUDFLARE_API_TOKEN: token = "",
@@ -432,7 +421,10 @@ async function deployOwnerRelease() {
     },
     /** Exercise the configured owner Access boundary and candidate before accepting it. */
     check(deployment) {
-      return checkOwnerDeployment({ site, issuer, cookie }, deployment);
+      return checkOwnerDeployment(
+        { site, issuer, cookie, requireHeldOci: true },
+        deployment,
+      );
     },
   });
   console.log(`Verified owner release ${revision}.`);
