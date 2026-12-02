@@ -7,14 +7,20 @@ import {
   setupDatabase,
   setupPublicKeys,
 } from "../../../tests/fixtures/setup.ts";
-import { onRequest as setupApi } from "../../functions/api/setup";
-import { onRequest as setupPage } from "../../functions/setup";
 
-const browser = new URL("../../dist/owner-setup/ui/browser/", import.meta.url);
-const migration = new URL("../../../sql/setup-draft.sql", import.meta.url);
+const artifact = new URL("../../dist/owner-setup/", import.meta.url);
+const browser = new URL("ui/browser/", artifact);
+const migration = new URL("sql/setup-draft.sql", artifact);
 
 /** Mount the staged routes against a synthetic Access application and local SQLite. */
 async function serveSetup(seeded: boolean) {
+  const [{ onRequest: setupPage }, { onRequest: setupApi }]: [
+    typeof import("../../functions/setup"),
+    typeof import("../../functions/api/setup"),
+  ] = await Promise.all([
+    import(new URL("ui/functions/setup.ts", artifact).href),
+    import(new URL("ui/functions/api/setup.ts", artifact).href),
+  ]);
   const { db, binding } = setupDatabase(
     ":memory:",
     await readFile(migration, "utf8"),
@@ -53,13 +59,24 @@ async function serveSetup(seeded: boolean) {
         ...(chunks.length ? { body: Buffer.concat(chunks).toString() } : {}),
       });
       if (url.pathname === "/setup" || url.pathname === "/api/setup") {
-        const fetchSetupAsset = async () =>
-          new Response(await readFile(new URL("setup.html", browser), "utf8"), {
-            headers: {
-              "content-type": "text/html",
-              "content-security-policy": policy,
+        const fetchSetupAsset = async (assetRequest: Request) => {
+          const assetUrl = new URL(assetRequest.url);
+          if (
+            assetUrl.origin !== url.origin ||
+            assetUrl.pathname !== "/setup"
+          ) {
+            return new Response(null, { status: 404 });
+          }
+          return new Response(
+            await readFile(new URL("setup.html", browser), "utf8"),
+            {
+              headers: {
+                "content-type": "text/html",
+                "content-security-policy": policy,
+              },
             },
-          });
+          );
+        };
         const response =
           url.pathname === "/setup"
             ? await setupPage(
@@ -177,7 +194,6 @@ test("a signed-out browser cannot open Setup or access its saved draft", async (
 });
 
 test("the Setup artifact stages its browser route, API, and migration", async () => {
-  const artifact = new URL("../../dist/owner-setup/", import.meta.url);
   const routes = await readFile(
     new URL("ui/browser/_routes.json", artifact),
     "utf8",

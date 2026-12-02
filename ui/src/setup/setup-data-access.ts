@@ -1,14 +1,14 @@
 import { setupDraft } from "../../contracts/setup";
 
 /** Read or start the draft through the Cloudflare Access-protected endpoint. */
-export async function requestSetupDraft(save: boolean) {
+export async function requestSetupDraft(method: "GET" | "PUT") {
   const response = await fetch("/api/setup", {
     credentials: "same-origin",
     cache: "no-store",
     redirect: "error",
-    ...(save
+    method,
+    ...(method === "PUT"
       ? {
-          method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ stage: "started" }),
         }
@@ -25,7 +25,7 @@ export async function requestSetupDraft(save: boolean) {
     if (setupDraft(value.draft)) {
       return "saved";
     }
-    if (!save && value.draft === null) {
+    if (method === "GET" && value.draft === null) {
       return "empty";
     }
   }

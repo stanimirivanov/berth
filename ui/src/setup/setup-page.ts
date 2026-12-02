@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   inject,
   type OnInit,
   ViewEncapsulation,
@@ -21,7 +22,15 @@ import { SetupStore } from "./setup-store";
 export class SetupPage implements OnInit {
   protected readonly store = inject(SetupStore);
 
+  protected readonly showStartSetup = computed(() => {
+    const status = this.store.status();
+    return (
+      status === "empty" || status === "saving" || status === "save-failed"
+    );
+  });
+
+  /** Restore the saved checkpoint on each entry before offering to start Setup. */
   ngOnInit() {
-    void this.store.sync();
+    void this.store.loadDraft();
   }
 }

@@ -1,6 +1,6 @@
 <h1>Setup</h1>
 <div role="status">
-  @switch (store.state()) {
+  @switch (store.status()) {
     @case ("loading") { <p>Loading Setup…</p> }
     @case ("empty") { <p>No setup draft saved.</p> }
     @case ("saving") { <p>Saving your setup draft…</p> }
@@ -13,11 +13,11 @@
     @case ("save-failed") { <p>Could not save your setup draft.</p> }
   }
 </div>
-@if (store.state() === "empty" || store.state() === "saving" || store.state() === "save-failed") {
-  <button mat-flat-button type="button" (click)="store.sync(true)" [disabled]="store.state() === 'saving'">
+@if (showStartSetup()) {
+  <button mat-flat-button type="button" (click)="store.startSetup()" [disabled]="store.status() === 'saving'">
     Start setup
   </button>
 }
-@if (store.state() === "load-failed") {
-  <button mat-flat-button type="button" (click)="store.sync()">Try again</button>
+@if (store.status() === "load-failed") {
+  <button mat-flat-button type="button" (click)="store.loadDraft()">Try again</button>
 }

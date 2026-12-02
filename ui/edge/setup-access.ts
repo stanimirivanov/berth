@@ -7,6 +7,7 @@ export interface SetupAccessBindings {
   BERTH_SETUP_OWNER_EMAIL?: string;
 }
 
+/** Distinguish a verified owner from denial or unavailable verification. */
 type Authorization = "owner" | "unauthorized" | "unavailable";
 
 const accessTeam = /^https:\/\/[a-z\d][a-z\d-]{0,62}\.cloudflareaccess\.com$/;
