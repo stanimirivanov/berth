@@ -14,6 +14,7 @@
 </div>
 @if (store.status() === "saved") {
   <berth-setup-neon-panel />
+  <berth-setup-oci-panel />
 }
 @if (showStartSetup()) {
   <button mat-flat-button type="button" (click)="store.startSetup()" [disabled]="store.status() === 'saving'">

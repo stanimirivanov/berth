@@ -21,16 +21,22 @@ function stage() {
   for (const file of [
     "sql/setup-draft.sql",
     "sql/setup-neon.sql",
+    "sql/setup-oci.sql",
     "src/http/bounded-json.ts",
     "ui/contracts/setup.ts",
     "ui/contracts/setup-neon.ts",
+    "ui/contracts/setup-oci.ts",
     "ui/edge/setup-access.ts",
-    "ui/edge/setup-neon-credential.ts",
+    "ui/edge/setup-credential.ts",
     "ui/edge/setup-neon-provider.ts",
     "ui/edge/setup-neon-storage.ts",
+    "ui/edge/setup-oci-provider.ts",
+    "ui/edge/setup-oci-signing.ts",
+    "ui/edge/setup-oci-storage.ts",
     "ui/edge/setup-request.ts",
     "ui/functions/api/setup.ts",
     "ui/functions/api/setup/neon.ts",
+    "ui/functions/api/setup/oci.ts",
     "ui/functions/setup.ts",
   ]) {
     const destination = resolve(output, file);
@@ -41,7 +47,7 @@ function stage() {
   writeFileSync(resolve(browser, "_redirects"), "/ /setup 302\n");
   const routes = {
     version: 1,
-    include: ["/setup", "/api/setup", "/api/setup/neon"],
+    include: ["/setup", "/api/setup", "/api/setup/neon", "/api/setup/oci"],
     exclude: [],
   };
   writeFileSync(

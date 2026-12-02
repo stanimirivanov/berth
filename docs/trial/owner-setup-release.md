@@ -26,14 +26,19 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
    policy limited to the owner's identity. Protect any other hostnames that
    reach the project, including the production `pages.dev` hostname and preview
    URLs. Set `BERTH_SETUP_ACCESS_ISSUER`, `BERTH_SETUP_ACCESS_AUDIENCE` and
-   `BERTH_SETUP_OWNER_EMAIL` in the owner project's production settings.
+   `BERTH_SETUP_OWNER_EMAIL` in the owner project's production settings. Add
+   the plain-text production variables `BERTH_SETUP_PAGES_ACCOUNT_ID` and
+   `BERTH_SETUP_PAGES_ORIGIN`, matching `CLOUDFLARE_ACCOUNT_ID` and
+   `BERTH_OWNER_ORIGIN` below. The release verifies both against the pinned
+   production destination, and Setup reads them from those bindings.
    [Pages Access settings](https://developers.cloudflare.com/pages/platform/known-issues/#enable-access-on-your-pagesdev-domain)
 4. Create a dedicated D1 database once, apply the
-   [Setup draft schema](../../sql/setup-draft.sql) and
-   [Neon Setup migration](../../sql/setup-neon.sql), and bind it as
-   `BERTH_SETUP_DB` in production. Apply the Neon migration to an existing Setup
-   database before publishing the first release with Neon setup. Both SQL files
-   can be applied again and preserve existing rows. Keep the database ID and
+   [Setup draft schema](../../sql/setup-draft.sql),
+   [Neon Setup migration](../../sql/setup-neon.sql) and
+   [OCI Setup migration](../../sql/setup-oci.sql), and bind it as
+   `BERTH_SETUP_DB` in production. Apply the OCI migration to an existing Setup
+   database before publishing the first release with OCI Setup. These SQL
+   files can be applied again and preserve existing rows. Keep the database ID and
    binding across releases and rollbacks. The release checks that binding and
    reads the saved draft through the authenticated Setup API. The release
    credentials only need Pages access.
@@ -41,10 +46,10 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
 5. In the owner project's production settings, add an encrypted Pages secret
    named `BERTH_SETUP_CREDENTIAL_KEY` containing a base64-encoded random 32-byte
    key. Generate it once, save a copy in the owner's private secret manager and
-   keep the same key across deployments. Berth uses it to encrypt Neon keys with
-   AES-256-GCM and stores the ciphertext in D1 separately from the saved project
-   and branch. If the encryption key is lost, install a new one and reconnect
-   the saved branch with a valid Neon key.
+   keep the same key across deployments. Berth uses AES-256-GCM with separate
+   Neon and OCI contexts and stores each credential separately from its
+   selected scope. If the encryption key is lost, install a new one and
+   reconnect each provider with a valid credential for the saved scope.
    [Pages secrets](https://developers.cloudflare.com/pages/functions/bindings/#secrets)
 6. Set **Deployment branches and tags** to **Selected branches and tags** for
    the GitHub environment `owner-setup-production`. Add one **Tag** rule with
@@ -69,6 +74,7 @@ Setup database. Substitute its name for `OWNER_SETUP_DATABASE`.
 ```bash
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-draft.sql
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-neon.sql
+pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-oci.sql
 ```
 
 In the Neon Console, open the organization that owns the project. Under
@@ -83,6 +89,16 @@ In Setup, connect with the project-scoped key, then select and save the project
 and branch by name. When access is revoked or the key is replaced, reconnect
 using a key that can access the saved project and branch. Berth verifies both
 saved IDs before replacing the key.
+
+In Setup, enter the OCI tenancy and user OCIDs, the tenancy's home region and
+the signing key fingerprint. Choose the unencrypted RSA PEM for the registered
+API key in the commercial OCI realm. Setup verifies tenancy and region
+subscriptions through Identity, reads the signing tenancy's Object Storage
+namespace and lists accessible compartments. Select and save the intended
+existing compartment by name. Saving and reconnecting verify the exact active
+compartment and a read-only bucket list scoped to it. The signing identity
+needs access to inspect the tenancy, the compartment and its buckets.
+[OCI signing keys](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm)
 
 ## Publish and verify
 

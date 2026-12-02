@@ -1,11 +1,14 @@
 const encoder = new TextEncoder();
-const context = encoder.encode("berth/setup/neon/v1");
 const nonceBytes = 12;
 
 /** Open AES-256-GCM credential custody using the separate Pages secret. */
-export async function neonCredentialVault(binding: string | undefined) {
+export async function setupCredentialVault(
+  binding: string | undefined,
+  provider: "neon" | "oci",
+) {
+  const context = encoder.encode(`berth/setup/${provider}/v1`);
   if (!binding || !/^[A-Za-z0-9+/]{43}=$/.test(binding)) {
-    throw new Error("Neon credential custody unavailable");
+    throw new Error("Setup credential custody unavailable");
   }
   const key = await crypto.subtle.importKey(
     "raw",

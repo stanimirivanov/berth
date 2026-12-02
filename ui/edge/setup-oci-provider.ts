@@ -1,0 +1,169 @@
+import {
+  boundedJson,
+  discardBody,
+  fetchUntilAborted,
+} from "../../src/http/bounded-json.js";
+import {
+  isSetupOciNamespace,
+  type OciAccessReason,
+  type OciCredential,
+  type OciResource,
+  type OciScope,
+  type OciTarget,
+  ociRecord,
+  ociResource,
+} from "../contracts/setup-oci.js";
+import { setupOciSigner } from "./setup-oci-signing.js";
+
+type VerificationFailure = Exclude<
+  OciAccessReason,
+  "credential-unavailable" | "provider-unavailable"
+>;
+
+/** Carry a safe category for failed OCI access without retaining response details. */
+export class OciAccessError extends Error {
+  constructor(readonly reason: VerificationFailure) {
+    super(reason);
+  }
+}
+
+/** Read the verified commercial OCI scope using only fixed, signed API calls. */
+export async function ociProvider(
+  credential: OciCredential,
+  signal: AbortSignal,
+  upstream: typeof fetch,
+) {
+  const { tenancyId, region } = credential;
+  const sign = await setupOciSigner(credential).catch(() => {
+    throw new OciAccessError("credential-rejected");
+  });
+  const identity = `https://identity.${region}.oci.oraclecloud.com/20160918`;
+  const storage = `https://objectstorage.${region}.oraclecloud.com`;
+
+  /** Bound each response and share the deadline for the entire verification. */
+  async function get(url: URL, denied: VerificationFailure) {
+    const headers = await sign(url);
+    const response = await fetchUntilAborted(signal, () =>
+      upstream(url, {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      }),
+    );
+    if (!response.ok) {
+      discardBody(response.body);
+      if (response.status === 401)
+        throw new OciAccessError("credential-rejected");
+      if (response.status === 403 || response.status === 404)
+        throw new OciAccessError(denied);
+      throw new Error("OCI read unavailable");
+    }
+    return {
+      value: await boundedJson(response.body, signal, 512 * 1024),
+      next: response.headers.get("opc-next-page"),
+    };
+  }
+
+  /** Verify the exact tenancy, its ready home subscription and the signer's namespace. */
+  async function scope(): Promise<OciScope> {
+    const tenancyUrl = `${identity}/tenancies/${tenancyId}`;
+    const tenancy = ociResource(
+      (await get(new URL(tenancyUrl), "tenancy-inaccessible")).value,
+      "tenancy",
+    );
+    if (tenancy?.id !== tenancyId)
+      throw new OciAccessError("tenancy-inaccessible");
+    const { value: subscriptions } = await get(
+      new URL(`${tenancyUrl}/regionSubscriptions`),
+      "tenancy-inaccessible",
+    );
+    if (!Array.isArray(subscriptions))
+      throw new Error("Invalid OCI region subscriptions");
+    const home = subscriptions
+      .map(ociRecord)
+      .filter((entry) => entry?.isHomeRegion === true);
+    if (
+      home.length !== 1 ||
+      home[0]?.regionName !== region ||
+      home[0].status !== "READY"
+    ) {
+      throw new OciAccessError("home-region-mismatch");
+    }
+    // Without compartmentId, GetNamespace is bound to the signing tenancy by OCI.
+    const { value: namespace } = await get(
+      new URL(`${storage}/n`),
+      "namespace-mismatch",
+    );
+    if (!isSetupOciNamespace(namespace))
+      throw new Error("Invalid OCI namespace");
+    return { tenancy, region, namespace };
+  }
+
+  /** List accessible active compartments beneath the verified tenancy, including nested compartments. */
+  async function compartments(): Promise<OciResource[]> {
+    const url = new URL(`${identity}/compartments`);
+    url.search = new URLSearchParams({
+      compartmentId: tenancyId,
+      accessLevel: "ACCESSIBLE",
+      compartmentIdInSubtree: "true",
+      lifecycleState: "ACTIVE",
+      limit: "100",
+    }).toString();
+    const resources = new Map<string, OciResource>();
+    const cursors = new Set<string>();
+    for (let page = 0; page < 10; page++) {
+      const { value, next } = await get(url, "target-inaccessible");
+      if (!Array.isArray(value))
+        throw new Error("Invalid OCI compartment list");
+      for (const item of value) {
+        const resource = ociResource(item, "compartment");
+        const lifecycle = ociRecord(item)?.lifecycleState;
+        if (!resource || (lifecycle !== undefined && lifecycle !== "ACTIVE")) {
+          throw new Error("Invalid OCI compartment");
+        }
+        resources.set(resource.id, resource);
+      }
+      if (next === null) {
+        return [...resources.values()].sort(
+          (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+        );
+      }
+      if (!next || next.length > 1024 || cursors.has(next))
+        throw new Error("Invalid OCI cursor");
+      cursors.add(next);
+      url.searchParams.set("page", next);
+    }
+    throw new Error("OCI compartment list exceeded page limit");
+  }
+
+  /** Confirm the exact active compartment and prove Object Storage access within it. */
+  async function target(
+    verified: OciScope,
+    compartmentId: string,
+  ): Promise<OciTarget> {
+    const { value } = await get(
+      new URL(`${identity}/compartments/${compartmentId}`),
+      "target-inaccessible",
+    );
+    const compartment = ociResource(value, "compartment");
+    if (
+      compartment?.id !== compartmentId ||
+      ociRecord(value)?.lifecycleState !== "ACTIVE"
+    ) {
+      throw new OciAccessError("target-inaccessible");
+    }
+    const buckets = new URL(`${storage}/n/${verified.namespace}/b`);
+    buckets.search = new URLSearchParams({
+      compartmentId,
+      limit: "1",
+    }).toString();
+    const { value: listed } = await get(buckets, "target-inaccessible");
+    if (!Array.isArray(listed) || listed.length > 1)
+      throw new Error("Invalid OCI bucket list");
+    return { ...verified, compartment };
+  }
+
+  return { scope, compartments, target };
+}

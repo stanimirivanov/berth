@@ -1,0 +1,85 @@
+<h2>OCI connection</h2>
+@if (store.connection(); as connection) {
+  <dl>
+    <dt>Pages account ID</dt>
+    <dd>{{ connection.pages.accountId }}</dd>
+    <dt>Pages origin</dt>
+    <dd>{{ connection.pages.origin }}</dd>
+    @if (scope(); as verified) {
+      <dt>OCI tenancy</dt>
+      <dd>{{ verified.tenancy.name }}</dd>
+      <dt>OCI home region</dt>
+      <dd>{{ verified.region }}</dd>
+      <dt>Object Storage namespace</dt>
+      <dd>{{ verified.namespace }}</dd>
+    }
+    @if (target(); as savedTarget) {
+      <dt>Saved compartment</dt>
+      <dd>{{ savedTarget.compartment.name }}</dd>
+    }
+  </dl>
+  <div role="status">
+    @switch (connection.state) {
+      @case ("connected") { <p>OCI compartment saved and access verified.</p> }
+      @case ("reconnect") { <p>{{ verificationMessage() }}</p> }
+      @case ("unavailable") { <p>{{ verificationMessage() }}</p> }
+      @case ("choose") {
+        @if (compartments().length === 0) {
+          <p>No active compartments are available to this OCI API key.</p>
+        }
+      }
+    }
+  </div>
+  @if (connection.state !== "connected") {
+    <form (submit)="submitCredential($event, tenancy, region, user, fingerprint, key)">
+      <label for="setup-oci-tenancy">OCI tenancy OCID</label>
+      <input #tenancy id="setup-oci-tenancy" maxlength="255" required autocomplete="off"
+        spellcheck="false" [value]="target()?.tenancy?.id ?? ''"
+        [readOnly]="target() !== null" [disabled]="store.pending()">
+      <label for="setup-oci-region">OCI home region</label>
+      <input #region id="setup-oci-region" maxlength="32" required autocomplete="off"
+        spellcheck="false" [value]="target()?.region ?? ''"
+        [readOnly]="target() !== null" [disabled]="store.pending()">
+      <label for="setup-oci-user">OCI user OCID</label>
+      <input #user id="setup-oci-user" maxlength="255" required autocomplete="off"
+        spellcheck="false" [disabled]="store.pending()">
+      <label for="setup-oci-fingerprint">OCI API key fingerprint</label>
+      <input #fingerprint id="setup-oci-fingerprint" maxlength="47" required autocomplete="off"
+        spellcheck="false" [disabled]="store.pending()">
+      <label for="setup-oci-key">OCI RSA private key</label>
+      <p id="setup-oci-key-help">
+        Choose the unencrypted PEM file for your
+        <a href="https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm"
+          target="_blank" rel="noopener noreferrer">OCI API signing key</a>.
+      </p>
+      <input #key id="setup-oci-key" type="file" accept=".pem" required
+        aria-describedby="setup-oci-key-help" [disabled]="store.pending()">
+      <button mat-flat-button type="submit" [disabled]="store.pending()">
+        {{ connection.state === 'unconnected' ? 'Connect OCI' : 'Reconnect OCI' }}
+      </button>
+    </form>
+  }
+  @if (compartments().length) {
+    <div class="oci-compartment-fields">
+      <label for="setup-oci-compartment">OCI compartment</label>
+      <select #compartment id="setup-oci-compartment" [value]="store.compartmentId()"
+        [disabled]="store.pending()" (change)="store.selectCompartment(compartment.value)">
+        <option value="">Choose a compartment</option>
+        @for (option of compartments(); track option.id) {
+          <option [value]="option.id">{{ option.label }}</option>
+        }
+      </select>
+      <button mat-flat-button type="button" (click)="store.save()"
+        [disabled]="store.pending() || !store.compartmentId()">Save OCI compartment</button>
+    </div>
+  }
+}
+@if (store.pending()) {
+  <p role="status">Checking OCI access…</p>
+}
+@if (store.error(); as error) {
+  <p role="alert">{{ error }}</p>
+}
+@if (showReload()) {
+  <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">Reload OCI connection</button>
+}

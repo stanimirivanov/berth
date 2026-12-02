@@ -7,7 +7,7 @@ import {
   type SetupAccessBindings,
   setupOwner,
 } from "../../../edge/setup-access.js";
-import { neonCredentialVault } from "../../../edge/setup-neon-credential.js";
+import { setupCredentialVault } from "../../../edge/setup-credential.js";
 import {
   NeonAccessError,
   neonProvider,
@@ -72,7 +72,10 @@ export async function onRequest(
   }
 
   try {
-    const vault = await neonCredentialVault(env.BERTH_SETUP_CREDENTIAL_KEY);
+    const vault = await setupCredentialVault(
+      env.BERTH_SETUP_CREDENTIAL_KEY,
+      "neon",
+    );
     const snapshot = await readNeonSetup(db);
     const { ciphertext, target } = snapshot;
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
