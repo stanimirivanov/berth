@@ -2,15 +2,14 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
-  type OnInit,
-  signal,
+  input,
+  output,
   ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
-import {
-  decodeSetupReadiness,
-  type SetupCreationReadiness,
-  type SetupReadiness,
+import type {
+  SetupCreationReadiness,
+  SetupReadiness,
 } from "../../contracts/setup-readiness";
 
 /** Owner-facing next steps for new creation without gating History on provider evidence. */
@@ -21,14 +20,12 @@ const messages: Record<SetupCreationReadiness, string> = {
   "oci-target-required": "Select and save an OCI compartment in Setup.",
   "neon-access-unverified":
     "Reconnect to the saved Neon branch and verify its read-write compute endpoint.",
-  "oci-access-unverified":
-    "Reconnect to the saved OCI compartment and check Object Storage access.",
   "managed-target-mismatch":
     "Configure the managed runtime for the saved Neon branch and OCI compartment, then check again.",
   "managed-unavailable":
     "Could not verify the managed runtime. Check its Setup connection and try again.",
   "review-available":
-    "The managed runtime matches the saved targets. Open a bucket review to check fresh OCI evidence and choose an execution window.",
+    "The managed runtime matches the saved targets. Open a bucket review to check OCI name and allowance evidence and see approval and execution timing.",
 };
 
 /** Display retained History access and the exact-target check as separate actions. */
@@ -40,10 +37,12 @@ const messages: Record<SetupCreationReadiness, string> = {
   changeDetection: ChangeDetectionStrategy.OnPush,
   encapsulation: ViewEncapsulation.None,
 })
-export class SetupReadinessPanel implements OnInit {
-  protected readonly readiness = signal<SetupReadiness | null>(null);
-  protected readonly pending = signal(false);
-  protected readonly error = signal("");
+export class SetupReadinessPanel {
+  readonly readiness = input.required<SetupReadiness | null>();
+  readonly pending = input.required<boolean>();
+  readonly checkDisabled = input.required<boolean>();
+  readonly error = input.required<string>();
+  readonly check = output<void>();
   protected readonly message = computed(() => {
     const state = this.readiness();
     return state ? messages[state.creation] : "";
@@ -58,49 +57,4 @@ export class SetupReadinessPanel implements OnInit {
       ? new URL("/#bucket-review-title", state.operationsOrigin).href
       : null;
   });
-
-  /** Load navigation before running any provider checks. */
-  ngOnInit() {
-    void this.load("GET");
-  }
-
-  /** Check only on owner submission. Keep History usable during independent failures. */
-  protected async load(method: "GET" | "POST") {
-    if (this.pending()) {
-      return;
-    }
-    this.pending.set(true);
-    this.error.set("");
-    const previous = this.readiness();
-    if (previous && method === "POST") {
-      this.readiness.set({ ...previous, creation: "check-required" });
-    }
-    try {
-      const response = await fetch("/api/setup/readiness", {
-        method,
-        credentials: "same-origin",
-        cache: "no-store",
-        redirect: "manual",
-      });
-      if (
-        response.status === 401 ||
-        response.status === 403 ||
-        response.type === "opaqueredirect"
-      ) {
-        this.readiness.set(null);
-        this.error.set(
-          "Owner sign-in required. Reload Setup to sign in again.",
-        );
-        return;
-      }
-      if (!response.ok) {
-        throw new Error("Unavailable operation readiness");
-      }
-      this.readiness.set(decodeSetupReadiness(await response.json()));
-    } catch {
-      this.error.set("Could not check operation readiness. Try again.");
-    } finally {
-      this.pending.set(false);
-    }
-  }
 }

@@ -148,10 +148,13 @@ Keep the control connection pinned to the same managed ledger when preparing a
 new Neon branch or OCI compartment. Apply migration
 `030_setup_operation_readiness.sql` before updating the managed binaries. Set
 `BERTH_SETUP_OPERATION_READINESS=required` for installations using owner Setup.
-Setup confirms the resolved Neon writer and OCI compartment against the managed
-runtime and records the result for 15 minutes. A successful replacement holds
-new provisioning until Setup confirms a matching runtime for the current
-revisions. Saved offers from previous revisions require another review.
+Setup confirms the resolved Neon writer and verified saved OCI compartment
+against the managed runtime and records the result for 15 minutes. The
+readiness check uses the saved OCI selection. Review, approval and dispatch
+use retained OCI operation evidence subject to their own freshness and request
+accounting gates. A successful replacement holds new provisioning until Setup
+confirms a matching runtime for the current revisions. Saved offers from previous
+revisions require another review.
 History, Retry and teardown retain their original bindings. Independent legacy
 writers remain subject to the existing cutover procedure.
 

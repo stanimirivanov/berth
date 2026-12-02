@@ -200,31 +200,52 @@ test("the owner reviews and approves one scheduled window and can see it in Hist
     const panel = page.getByRole("region", {
       name: "Review a private OCI bucket",
     });
-    await panel
-      .getByRole("textbox", { name: "Bucket name" })
-      .fill("Fixture.BrowserScheduled");
+    const bucket = panel.getByRole("textbox", { name: "Bucket name" });
+    const name = `Fixture.${"a".repeat(248)}`;
+    await bucket.fill(name);
     const start = panel.getByLabel("Scheduled start (UTC)");
+    const review = panel.getByRole("button", { name: "Review plan" });
+    const approve = panel.getByRole("button", { name: "Approve bucket plan" });
+    const plan = panel.getByRole("region", { name: "Bucket plan review" });
+    await expect(start).toHaveCount(0);
+    await review.click();
+    await expect(approve).toBeEnabled();
+    await expect(start).toBeVisible();
+    await expect(
+      plan.getByText("After approval", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      plan.getByText("Approval deadline", { exact: true }).locator("+ dd time"),
+    ).toHaveAttribute("datetime", /Z$/);
+    await expect(
+      plan
+        .getByText("Execution deadline", { exact: true })
+        .locator("+ dd time"),
+    ).toHaveAttribute("datetime", /Z$/);
+    await bucket.fill("Fixture.OtherName");
+    await expect(start).toHaveCount(0);
+    await bucket.fill(name);
+    await review.click();
+    await expect(start).toBeVisible();
     const outside = new Date(Date.now() + 30 * 60_000)
       .toISOString()
       .slice(0, 16);
     await start.fill(outside);
-    await panel.getByRole("button", { name: "Review plan" }).click();
+    await expect(approve).toHaveCount(0);
+    await review.click();
     await expect(
       panel.getByText(
         "The requested start falls outside this review’s valid window.",
       ),
     ).toBeVisible();
-    await expect(
-      panel.getByRole("button", { name: "Approve bucket plan" }),
-    ).toHaveCount(0);
+    await expect(approve).toHaveCount(0);
 
     const proposed = new Date(Date.now() + 3 * 60_000)
       .toISOString()
       .slice(0, 16);
     const scheduled = `${proposed}:00.000Z`;
     await start.fill(proposed);
-    await panel.getByRole("button", { name: "Review plan" }).click();
-    const plan = panel.getByRole("region", { name: "Bucket plan review" });
+    await review.click();
     await expect(
       plan.getByText("Execution start", { exact: true }).locator("+ dd time"),
     ).toHaveAttribute("datetime", scheduled);

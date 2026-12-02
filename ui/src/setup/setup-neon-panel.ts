@@ -4,6 +4,7 @@ import {
   computed,
   inject,
   type OnInit,
+  output,
   ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
@@ -49,6 +50,26 @@ export class SetupNeonPanel implements OnInit {
       this.store.connection()?.state === "unavailable",
   );
 
+  readonly targetWrite = output<boolean>();
+
+  /** Retire an earlier readiness check while a saved provider target may change. */
+  private async write(action: () => Promise<void>) {
+    if (this.store.pending()) {
+      return;
+    }
+    this.targetWrite.emit(true);
+    try {
+      await action();
+    } finally {
+      this.targetWrite.emit(false);
+    }
+  }
+
+  /** Save a verified provider selection. */
+  protected save() {
+    return this.write(() => this.store.save());
+  }
+
   /** Verify the current Neon connection when the panel opens. */
   ngOnInit() {
     void this.store.load();
@@ -60,7 +81,7 @@ export class SetupNeonPanel implements OnInit {
     const credential = field.value.trim();
     field.value = "";
     if (credential) {
-      void this.store.connect(credential);
+      void this.write(() => this.store.connect(credential));
     }
   }
 }

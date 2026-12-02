@@ -76,7 +76,7 @@ export class BucketReviewPanel {
     ? inject(BucketNameRefreshStore).pending
     : () => false;
   protected readonly refreshEnabled = refreshEnabled;
-  protected readonly scheduleEnabled = bucketApprovalPath !== null;
+  protected readonly scheduleAvailable = signal(false);
   protected readonly name = signal("");
   protected readonly start = signal("");
   protected readonly invalidName = signal(false);
@@ -109,6 +109,8 @@ export class BucketReviewPanel {
   /** Invalidate a plan when the exact entered name changes. */
   protected update(value: string) {
     this.name.set(value);
+    this.start.set("");
+    this.scheduleAvailable.set(false);
     this.invalidName.set(false);
     this.store.reset();
     this.matchedInstance.emit(null);
@@ -135,6 +137,15 @@ export class BucketReviewPanel {
       }
       const result = await this.store.review(name, scheduled?.toISOString());
       if (result && this.store.result() === result) {
+        const displayed = this.store.display();
+        if (
+          bucketApprovalPath !== null &&
+          displayed?.kind === "plan" &&
+          displayed.approval &&
+          !displayed.expired
+        ) {
+          this.scheduleAvailable.set(true);
+        }
         this.matchedInstance.emit(
           result.kind === "inventory" ? result.instance : null,
         );

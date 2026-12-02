@@ -120,12 +120,12 @@ managed Pages artifact. Configure the managed host with
 `BERTH_SETUP_OPERATION_READINESS=required` and the readiness ledger migration.
 The operations link opens retained History independently of provider readiness.
 For new provisioning, use **Check operation readiness** in Setup after choosing
-both targets. The check verifies the saved Neon branch's direct read-write
-compute endpoint and the selected OCI compartment through read-only provider
-calls. The managed host matches these to its actual database and signer scope,
+both targets. The check looks up the direct read-write compute endpoint of the
+saved Neon branch and uses the exact OCI scope verified when the selection was
+saved. The managed host matches these to its actual database and signer scope,
 then confirms the current revision pair for 15 minutes. A changed target needs
-a new check. Open the bucket review for the exact name, current OCI allowance
-evidence and approval timing. [Neon branch endpoints](https://neon.com/docs/reference/api/branches/list-project-branch-endpoints)
+a new check. Open the bucket review to check retained OCI name and allowance
+evidence and see the approval and execution deadlines. [Neon branch endpoints](https://neon.com/docs/reference/api/branches/list-project-branch-endpoints)
 
 In the Neon Console, open the organization that owns the project. Under
 **Settings > API keys**, create a project-scoped API key for the project. Neon

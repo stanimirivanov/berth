@@ -1,3 +1,4 @@
+import { setupRuntimeConfirmationWindowMs } from "../../../../contracts/setup-readiness.js";
 import {
   neonTarget,
   neonTargetIdentity,
@@ -15,8 +16,6 @@ import {
 import { setupCredentialVault } from "../../../edge/setup-credential.js";
 import { neonProvider } from "../../../edge/setup-neon-provider.js";
 import { readNeonSetup } from "../../../edge/setup-neon-storage.js";
-import { ociProvider } from "../../../edge/setup-oci-provider.js";
-import { ociCredential } from "../../../edge/setup-oci-signing.js";
 import { readOciSetup } from "../../../edge/setup-oci-storage.js";
 import type { SetupProviderDatabase } from "../../../edge/setup-provider-storage.js";
 import {
@@ -35,7 +34,7 @@ interface ReadinessBindings extends SetupAccessBindings, SetupTargetBindings {
   BERTH_SETUP_OPERATIONS_ORIGIN?: string;
 }
 
-/** Verify the exact selected provider coordinates before enabling new managed reviews. */
+/** Resolve the Neon writer and match it and the verified OCI selection to the managed runtime. */
 async function verifyRuntime(
   db: SetupProviderDatabase,
   env: ReadinessBindings,
@@ -89,30 +88,6 @@ async function verifyRuntime(
   }
 
   const saved = ociSelection.target;
-  const confirmed = await (async () => {
-    if (!ociSelection.ciphertext) return false;
-    const vault = await setupCredentialVault(
-      env.BERTH_SETUP_CREDENTIAL_KEY,
-      "oci",
-    );
-    const key = ociCredential(
-      JSON.parse(await vault.open(ociSelection.ciphertext)),
-    );
-    if (
-      !key ||
-      key.tenancyId !== saved.tenancy.id ||
-      key.region !== saved.region
-    )
-      return false;
-    const provider = await ociProvider(key, signal, upstream);
-    const scope = await provider.scope();
-    if (scope.namespace !== saved.namespace) return false;
-    await provider.target(scope, saved.compartment.id);
-    return true;
-  })().catch(() => false);
-  if (!confirmed) {
-    return "oci-access-unverified";
-  }
   const status = await oci.confirmRuntime({
     neonRevision,
     ociRevision,
@@ -124,11 +99,14 @@ async function verifyRuntime(
       compartment: saved.compartment.id,
     },
   });
-  return status === "confirmed"
-    ? "review-available"
-    : status === "target-mismatch"
-      ? "managed-target-mismatch"
-      : "managed-unavailable";
+  switch (status) {
+    case "confirmed":
+      return "review-available";
+    case "target-mismatch":
+      return "managed-target-mismatch";
+    case "setup-changed":
+      return "check-required";
+  }
 }
 
 /** Keep retained History navigation independent of the owner-initiated runtime check. */
@@ -152,13 +130,26 @@ export async function onRequest(
   const operationsOrigin = setupOperationsOrigin(
     env.BERTH_SETUP_OPERATIONS_ORIGIN,
   );
+  if (!check || !env.BERTH_SETUP_DB || !operationsOrigin) {
+    return reply({
+      operationsOrigin,
+      creation: check ? "managed-unavailable" : "check-required",
+    } satisfies SetupReadiness);
+  }
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
-  const creation = !check
-    ? "check-required"
-    : env.BERTH_SETUP_DB && operationsOrigin
-      ? await verifyRuntime(env.BERTH_SETUP_DB, env, signal, upstream).catch(
-          () => "managed-unavailable" as const,
-        )
-      : "managed-unavailable";
-  return reply({ operationsOrigin, creation } satisfies SetupReadiness);
+  const creation = await verifyRuntime(
+    env.BERTH_SETUP_DB,
+    env,
+    signal,
+    upstream,
+  ).catch(() => "managed-unavailable" as const);
+  const result: SetupReadiness =
+    creation === "review-available"
+      ? {
+          operationsOrigin,
+          creation,
+          validForMs: setupRuntimeConfirmationWindowMs,
+        }
+      : { operationsOrigin, creation };
+  return reply(result);
 }

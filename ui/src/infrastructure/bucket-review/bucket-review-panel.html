@@ -14,7 +14,7 @@
           [attr.aria-describedby]="invalidName() ? 'bucket-name-error' : null"
           (input)="update(bucketName.value)" />
       </mat-form-field>
-      @if (scheduleEnabled) {
+      @if (scheduleAvailable()) {
         <mat-form-field appearance="outline" subscriptSizing="dynamic">
           <mat-label>Scheduled start (UTC)</mat-label>
           <input #scheduledStart matInput type="datetime-local" [disabled]="store.approving()"

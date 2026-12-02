@@ -4,6 +4,7 @@ import {
   computed,
   inject,
   type OnInit,
+  output,
   ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
@@ -64,6 +65,26 @@ export class SetupOciPanel implements OnInit {
       this.store.connection()?.state === "unavailable",
   );
 
+  readonly targetWrite = output<boolean>();
+
+  /** Retire an earlier readiness check while a saved provider target may change. */
+  private async write(action: () => Promise<void>) {
+    if (this.store.pending()) {
+      return;
+    }
+    this.targetWrite.emit(true);
+    try {
+      await action();
+    } finally {
+      this.targetWrite.emit(false);
+    }
+  }
+
+  /** Save a verified provider selection. */
+  protected save() {
+    return this.write(() => this.store.save());
+  }
+
   /** Verify the current OCI scope when the panel opens. */
   ngOnInit() {
     void this.store.load();
@@ -90,12 +111,14 @@ export class SetupOciPanel implements OnInit {
     if (!file) {
       return;
     }
-    await this.store.connect(async () => ({
-      tenancyId: tenancy.value.trim(),
-      region: region.value.trim(),
-      userId: user.value.trim(),
-      fingerprint: fingerprint.value.trim(),
-      privateKey: file.size <= 8192 ? await file.text().catch(() => "") : "",
-    }));
+    await this.write(() =>
+      this.store.connect(async () => ({
+        tenancyId: tenancy.value.trim(),
+        region: region.value.trim(),
+        userId: user.value.trim(),
+        fingerprint: fingerprint.value.trim(),
+        privateKey: file.size <= 8192 ? await file.text().catch(() => "") : "",
+      })),
+    );
   }
 }

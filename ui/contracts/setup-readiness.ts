@@ -1,9 +1,10 @@
+import { setupRuntimeConfirmationWindowMs } from "../../contracts/setup-readiness.js";
+
 const creationStatuses = [
   "check-required",
   "neon-target-required",
   "oci-target-required",
   "neon-access-unverified",
-  "oci-access-unverified",
   "managed-target-mismatch",
   "managed-unavailable",
   "review-available",
@@ -13,10 +14,16 @@ const creationStatuses = [
 export type SetupCreationReadiness = (typeof creationStatuses)[number];
 
 /** Only Setup's configured public operations site can be opened from this panel. */
-export interface SetupReadiness {
-  operationsOrigin: string | null;
-  creation: SetupCreationReadiness;
-}
+export type SetupReadiness =
+  | {
+      operationsOrigin: string;
+      creation: "review-available";
+      validForMs: number;
+    }
+  | {
+      operationsOrigin: string | null;
+      creation: Exclude<SetupCreationReadiness, "review-available">;
+    };
 
 /** Recognize a canonical HTTPS origin without user info, paths or query strings. */
 export function setupOperationsOrigin(value: unknown): string | null {
@@ -40,7 +47,18 @@ export function decodeSetupReadiness(value: unknown): SetupReadiness {
     const creation = creationStatuses.find(
       (status) => status === value.creation,
     );
-    if ((origin || value.operationsOrigin === null) && creation) {
+    if (creation === "review-available") {
+      const validForMs = "validForMs" in value ? value.validForMs : undefined;
+      if (
+        origin &&
+        typeof validForMs === "number" &&
+        Number.isSafeInteger(validForMs) &&
+        validForMs > 0 &&
+        validForMs <= setupRuntimeConfirmationWindowMs
+      ) {
+        return { operationsOrigin: origin, creation, validForMs };
+      }
+    } else if (creation && (origin || value.operationsOrigin === null)) {
       return { operationsOrigin: origin, creation };
     }
   }

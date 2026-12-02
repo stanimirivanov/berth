@@ -62,7 +62,7 @@
             <option [value]="option.id">{{ option.name }}</option>
           }
         </select>
-        <button mat-flat-button type="button" (click)="store.save()"
+        <button mat-flat-button type="button" (click)="save()"
           [disabled]="saveDisabled()">{{ store.changing() ? 'Activate Neon branch' : 'Save Neon branch' }}</button>
       } @else if (showEmptyBranches()) {
         <p>No branches are available in this project.</p>

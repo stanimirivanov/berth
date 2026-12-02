@@ -6,6 +6,9 @@ import {
 /** Private managed endpoint for confirming the exact saved operation targets. */
 export const setupRuntimeReadinessPath = "/api/setup-target/readiness";
 
+/** Match the ledger confirmation window in migration 030. */
+export const setupRuntimeConfirmationWindowMs = 15 * 60_000;
+
 /** Check the selected Neon branch and complete OCI scope against the managed runtime. */
 export interface SetupRuntimeEvidence {
   authority: string;

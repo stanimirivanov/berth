@@ -65,7 +65,7 @@ export function setupTargetActivation<T>(
     typeof token === "string" &&
     /^[A-Za-z0-9_-]{32,128}$/.test(token);
 
-  /** Send only the provider slot and opaque revisions on the private bridge. */
+  /** Send provider slots, opaque revisions and verified coordinates on the private bridge. No credentials enter the request body. */
   async function send(method: "GET" | "PUT" | "POST", payload?: object) {
     if (!configured) throw new SetupTargetUnavailable();
     const url = new URL(

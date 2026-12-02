@@ -26,7 +26,8 @@ export function isExecutionStart(value: unknown): value is string {
 export function readBucketReviewInput(
   url: URL,
 ): { name: string; startsAt?: string } | null {
-  if (url.pathname !== bucketReviewPath || url.search.length > 299) return null;
+  // The longest encoded query includes a 256-character name and two escaped colons.
+  if (url.pathname !== bucketReviewPath || url.search.length > 300) return null;
   const name = url.searchParams.get("name");
   const startsAt = url.searchParams.get("startsAt");
   if (!isBucketName(name)) return null;

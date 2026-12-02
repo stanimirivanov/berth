@@ -12,7 +12,7 @@
     }
   </div>
   @if (error(); as failure) { <p role="alert">{{ failure }}</p> }
-  <button mat-stroked-button type="button" (click)="load('POST')" [disabled]="pending()">
+  <button mat-stroked-button type="button" (click)="check.emit()" [disabled]="checkDisabled()">
     Check operation readiness
   </button>
   @if (reviewUrl(); as url) {
