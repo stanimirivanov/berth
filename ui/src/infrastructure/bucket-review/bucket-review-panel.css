@@ -46,6 +46,12 @@ berth-bucket-review-panel dd span {
   display: block;
 }
 
-berth-bucket-review-panel p {
+berth-bucket-review-panel mat-card > p,
+berth-bucket-review-panel mat-card > section > p {
   overflow-wrap: anywhere;
+}
+
+berth-bucket-review-panel mat-card > [role="alert"],
+berth-bucket-review-panel mat-card > section > [role="alert"] {
+  color: var(--error);
 }

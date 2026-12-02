@@ -4,7 +4,6 @@ import {
   Component,
   computed,
   input,
-  ViewEncapsulation,
 } from "@angular/core";
 import { RouterLink } from "@angular/router";
 import type { InventoryInstance as RetainedInstance } from "../../inventory-model";
@@ -14,9 +13,7 @@ import type { InventoryInstance as RetainedInstance } from "../../inventory-mode
   selector: "berth-inventory-instance",
   imports: [DatePipe, RouterLink],
   templateUrl: "./inventory-instance.html",
-  styleUrl: "./inventory-instance.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
 })
 export class InventoryInstance {
   readonly instance = input.required<RetainedInstance>();

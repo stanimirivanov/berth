@@ -6,13 +6,12 @@ import {
   computed,
   inject,
   type OnInit,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
 import { SetupHelp } from "./components/setup-help";
+import { SetupReadinessPanel } from "./components/setup-readiness-panel";
 import { SetupNeonPanel } from "./setup-neon-panel";
 import { SetupOciPanel } from "./setup-oci-panel";
-import { SetupReadinessPanel } from "./setup-readiness-panel";
 import { SetupReadinessStore } from "./setup-readiness-store";
 import { SetupStore } from "./setup-store";
 
@@ -28,11 +27,10 @@ import { SetupStore } from "./setup-store";
   ],
   providers: [SetupStore, SetupReadinessStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
   templateUrl: "./setup-page.html",
-  styleUrl: "./setup-page.css",
 })
 export class SetupPage implements OnInit {
+  private readonly document = inject(DOCUMENT);
   protected readonly store = inject(SetupStore);
   protected readonly readiness = inject(SetupReadinessStore);
 
@@ -44,12 +42,11 @@ export class SetupPage implements OnInit {
   });
 
   constructor() {
-    const document = inject(DOCUMENT);
     // The lazy component is rendered after the browser first looks for its fragment.
     afterNextRender(() => {
-      const fragment = document.location.hash.slice(1);
+      const fragment = this.document.location.hash.slice(1);
       if (fragment === "setup-help" || fragment.startsWith("help-")) {
-        document.getElementById(fragment)?.focus();
+        this.document.getElementById(fragment)?.focus();
       }
     });
   }

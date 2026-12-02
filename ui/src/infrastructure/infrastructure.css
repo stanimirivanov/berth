@@ -25,7 +25,7 @@ berth-infrastructure {
     align-items: baseline;
     justify-content: space-between;
   }
-  h2,
+  .offering-header h2,
   .offering-header p {
     margin: 0;
   }
@@ -44,7 +44,8 @@ berth-infrastructure {
     background: var(--warn);
     padding: 0.5rem 0.75rem;
   }
-  [role="alert"] {
+  .inventory-access > [role="alert"],
+  .inventory-offering > [role="alert"] {
     color: var(--error);
   }
   .inventory-instances {

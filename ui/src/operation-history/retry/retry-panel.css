@@ -30,6 +30,21 @@ berth-retry-panel mat-form-field {
   min-inline-size: 0;
 }
 
+berth-retry-panel dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.5rem 1rem;
+}
+
+berth-retry-panel dt {
+  color: var(--muted);
+}
+
+berth-retry-panel dd {
+  margin: 0;
+  font-weight: 600;
+}
+
 berth-retry-panel .identifier,
 berth-retry-panel dd {
   overflow-wrap: anywhere;
@@ -37,4 +52,14 @@ berth-retry-panel dd {
 
 berth-retry-panel .retry-actions {
   margin-block-start: 0.75rem;
+}
+
+@media (max-width: 480px) {
+  berth-retry-panel dl {
+    grid-template-columns: 1fr;
+  }
+
+  berth-retry-panel dd {
+    margin-bottom: 0.5rem;
+  }
 }

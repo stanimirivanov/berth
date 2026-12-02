@@ -4,7 +4,6 @@ import {
   Component,
   inject,
   input,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButtonModule } from "@angular/material/button";
 import { RouterLink } from "@angular/router";
@@ -18,9 +17,7 @@ import { BucketTeardownStore } from "./bucket-teardown-store";
   imports: [DatePipe, MatButtonModule, RouterLink],
   providers: [BucketTeardownStore],
   templateUrl: "./bucket-teardown-panel.html",
-  styleUrl: "./bucket-teardown-panel.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
 })
 export class BucketTeardownPanel {
   protected readonly store = inject(BucketTeardownStore);

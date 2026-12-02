@@ -2,7 +2,14 @@ import angular from "@angular-eslint/eslint-plugin";
 import template from "@angular-eslint/eslint-plugin-template";
 import templateParser from "@angular-eslint/template-parser";
 import parser from "@babel/eslint-parser";
-import { componentFiles } from "../tools/angular-layout.mjs";
+import { componentFiles, memberOrder } from "../tools/angular-layout.mjs";
+
+const cssVariableNamespace = {
+  name: "@angular/platform-browser",
+  importNames: ["provideCssVarNamespacing"],
+  message:
+    "Build-time CSP hashes require Angular's default CSS variable namespace.",
+};
 
 export default [
   {
@@ -20,23 +27,17 @@ export default [
     },
     plugins: {
       "@angular-eslint": angular,
-      berth: { rules: { "component-files": componentFiles } },
+      berth: {
+        rules: {
+          "component-files": componentFiles,
+          "member-order": memberOrder,
+        },
+      },
     },
     rules: {
       "berth/component-files": "error",
-      "no-restricted-imports": [
-        "error",
-        {
-          paths: [
-            {
-              name: "@angular/platform-browser",
-              importNames: ["provideCssVarNamespacing"],
-              message:
-                "Build-time CSP hashes require Angular's default CSS variable namespace.",
-            },
-          ],
-        },
-      ],
+      "berth/member-order": "error",
+      "no-restricted-imports": ["error", { paths: [cssVariableNamespace] }],
       "@angular-eslint/use-component-selector": "error",
       "@angular-eslint/component-selector": [
         "error",
@@ -59,12 +60,33 @@ export default [
     },
   },
   {
+    files: ["ui/src/**/*.ts"],
+    ignores: ["ui/src/main.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            cssVariableNamespace,
+            {
+              name: "@angular/platform-browser",
+              importNames: ["bootstrapApplication"],
+              message: "Bootstrap the browser application in ui/src/main.ts.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ["ui/src/**/*.html"],
     languageOptions: { parser: templateParser },
     plugins: { "@angular-eslint/template": template },
     rules: {
       "@angular-eslint/template/no-any": "error",
+      "@angular-eslint/template/prefer-class-binding": "error",
       "@angular-eslint/template/prefer-control-flow": "error",
+      "@angular-eslint/template/prefer-style-binding": "error",
       "@angular-eslint/template/eqeqeq": "error",
     },
   },

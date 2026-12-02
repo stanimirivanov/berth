@@ -3,7 +3,6 @@ import {
   Component,
   input,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButtonModule } from "@angular/material/button";
 
@@ -13,8 +12,6 @@ import { MatButtonModule } from "@angular/material/button";
   imports: [MatButtonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./verify-bucket-button.html",
-  styleUrl: "./verify-bucket-button.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class VerifyBucketButton {
   readonly name = input.required<string>();

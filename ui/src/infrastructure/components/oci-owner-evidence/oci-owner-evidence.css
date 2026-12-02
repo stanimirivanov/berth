@@ -20,4 +20,21 @@ berth-oci-owner-evidence {
     display: block;
     max-inline-size: 100%;
   }
+
+  dt {
+    font-weight: 600;
+  }
+
+  dd {
+    margin: 0 0 0.25rem;
+  }
+
+  .oci-storage-warning {
+    background: var(--warn);
+    padding: 0.5rem 0.75rem;
+  }
+
+  [role="alert"] {
+    color: var(--error);
+  }
 }

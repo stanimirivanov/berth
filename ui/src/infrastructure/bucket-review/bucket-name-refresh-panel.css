@@ -7,3 +7,11 @@ berth-bucket-name-refresh-panel .name-refresh-actions {
   flex-wrap: wrap;
   gap: 0.5rem;
 }
+
+berth-bucket-name-refresh-panel p {
+  overflow-wrap: anywhere;
+}
+
+berth-bucket-name-refresh-panel [role="alert"] {
+  color: var(--error);
+}

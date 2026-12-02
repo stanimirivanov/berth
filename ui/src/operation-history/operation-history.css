@@ -147,16 +147,16 @@ berth-operation-history {
     font-family: monospace;
     overflow-wrap: anywhere;
   }
-  dl {
+  .detail-panel > dl {
     align-self: stretch;
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 0.5rem 1rem;
   }
-  dt {
+  .detail-panel > dl > dt {
     color: var(--muted);
   }
-  dd {
+  .detail-panel > dl > dd {
     margin: 0;
     overflow-wrap: anywhere;
     font-weight: 600;
@@ -175,10 +175,10 @@ berth-operation-history {
     .access-row {
       flex-direction: column;
     }
-    dl {
+    .detail-panel > dl {
       grid-template-columns: 1fr;
     }
-    dd {
+    .detail-panel > dl > dd {
       margin-bottom: 0.5rem;
     }
   }

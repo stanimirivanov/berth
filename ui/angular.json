@@ -14,7 +14,12 @@
             "index": "src/index.html",
             "tsConfig": "tsconfig.json",
             "outputPath": "dist/history",
-            "styles": ["src/styles.css", "src/material-theme.scss"],
+            "styles": [
+              "src/styles.css",
+              "src/history-infrastructure.css",
+              "src/owner-actions.css",
+              "src/material-theme.scss"
+            ],
             "assets": [
               {
                 "glob": "*",
@@ -44,6 +49,11 @@
             },
             "owner-setup": {
               "outputPath": "dist/owner-setup-build",
+              "styles": [
+                "src/styles.css",
+                "src/setup/setup.css",
+                "src/material-theme.scss"
+              ],
               "assets": [
                 {
                   "glob": "*",
@@ -74,6 +84,11 @@
             },
             "read-only": {
               "outputPath": "dist/read-only",
+              "styles": [
+                "src/styles.css",
+                "src/history-infrastructure.css",
+                "src/material-theme.scss"
+              ],
               "fileReplacements": [
                 {
                   "replace": "src/app-capabilities.ts",
@@ -111,6 +126,12 @@
             },
             "d1-fixture": {
               "outputPath": "dist/d1-fixture-build",
+              "styles": [
+                "src/styles.css",
+                "src/history-infrastructure.css",
+                "src/d1-fixture/fixture/d1-fixture-panel.css",
+                "src/material-theme.scss"
+              ],
               "fileReplacements": [
                 {
                   "replace": "src/app-capabilities.ts",

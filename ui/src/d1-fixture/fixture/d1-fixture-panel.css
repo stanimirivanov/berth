@@ -7,6 +7,14 @@ berth-d1-fixture-panel mat-card {
   overflow-wrap: anywhere;
 }
 
+berth-d1-fixture-panel h2 {
+  margin: 0;
+}
+
+berth-d1-fixture-panel [role="alert"] {
+  color: var(--error);
+}
+
 berth-d1-fixture-panel dl {
   display: grid;
   gap: 0.75rem;

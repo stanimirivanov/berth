@@ -38,6 +38,9 @@ berth-hosting-usage {
     background: var(--warn);
     padding: 0.5rem 0.75rem;
   }
+  [role="alert"] {
+    color: var(--error);
+  }
   .hosting-usage-note {
     color: var(--muted);
   }

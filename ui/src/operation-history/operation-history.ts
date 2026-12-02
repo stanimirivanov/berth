@@ -10,7 +10,6 @@ import {
   inject,
   signal,
   untracked,
-  ViewEncapsulation,
   viewChild,
   viewChildren,
 } from "@angular/core";
@@ -60,14 +59,22 @@ import { RetryPanel } from "./retry/retry-panel";
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./operation-history.html",
-  styleUrl: "./operation-history.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class OperationHistory {
   private readonly route = inject(ActivatedRoute);
   private readonly destroyRef = inject(DestroyRef);
   protected readonly store = inject(HistoryStore);
   protected readonly owner = inject(OWNER_SESSION);
+  private readonly invalidHeading =
+    viewChild<ElementRef<HTMLElement>>("invalidHeading");
+  private readonly inboxHeading =
+    viewChild<ElementRef<HTMLElement>>("inboxHeading");
+  private readonly detailHeading =
+    viewChild<ElementRef<HTMLElement>>("detailHeading");
+  private readonly rows = viewChildren("operationRow", {
+    read: ElementRef<HTMLAnchorElement>,
+  });
+
   private readonly segments = toSignal(this.route.url, { requireSync: true });
   protected readonly operation = computed(
     () => this.segments()[1]?.path ?? null,
@@ -108,15 +115,6 @@ export class OperationHistory {
       : message;
   });
   protected readonly showDetail = computed(() => this.operation() !== null);
-  private readonly invalidHeading =
-    viewChild<ElementRef<HTMLElement>>("invalidHeading");
-  private readonly inboxHeading =
-    viewChild<ElementRef<HTMLElement>>("inboxHeading");
-  private readonly detailHeading =
-    viewChild<ElementRef<HTMLElement>>("detailHeading");
-  private readonly rows = viewChildren("operationRow", {
-    read: ElementRef<HTMLAnchorElement>,
-  });
   private previousFocusRoute: string | null | undefined;
   private restoredRow: HTMLAnchorElement | undefined;
   private readonly now = signal(Date.now());
