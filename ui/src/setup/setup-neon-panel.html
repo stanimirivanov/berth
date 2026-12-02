@@ -1,0 +1,75 @@
+<h2>Neon connection</h2>
+@if (store.connection(); as connection) {
+  @if (target(); as savedTarget) {
+    <dl>
+      <dt>Saved project</dt>
+      <dd>{{ savedTarget.project.name }}</dd>
+      <dt>Saved branch</dt>
+      <dd>{{ savedTarget.branch.name }}</dd>
+    </dl>
+  }
+  <div role="status">
+    @switch (connection.state) {
+      @case ("connected") { <p>Neon branch saved and access verified.</p> }
+      @case ("reconnect") {
+        @if (connection.target) {
+          <p>Reconnect to verify access to the saved Neon branch.</p>
+        } @else {
+          <p>Reconnect to view the projects available to this Neon API key.</p>
+        }
+      }
+      @case ("unavailable") { <p>Could not verify Neon access. Try again.</p> }
+      @case ("choose") {
+        @if (connection.projects.length === 0) { <p>No Neon projects are available to this API key.</p> }
+      }
+    }
+  </div>
+  <form (submit)="submitCredential($event, credential)">
+    <label for="setup-neon-key">Neon API key</label>
+    <p id="setup-neon-key-help">
+      <a href="https://neon.com/docs/manage/api-keys#create-project-scoped-organization-api-keys"
+        target="_blank" rel="noopener noreferrer">Create a project-scoped API key</a>
+      in your Neon organization. Berth uses read-only requests to verify which projects and branches the key can access.
+    </p>
+    <input #credential id="setup-neon-key" type="password" maxlength="512" required
+      aria-describedby="setup-neon-key-help" autocomplete="off" [disabled]="store.pending()">
+    <button mat-flat-button type="submit" [disabled]="store.pending()">
+      {{ connection.state === 'unconnected' ? 'Connect Neon' : 'Reconnect Neon' }}
+    </button>
+  </form>
+  @if (projects().length) {
+    <div class="neon-resource-fields">
+      <label for="setup-neon-project">Neon project</label>
+      <select #project id="setup-neon-project" [value]="store.projectId()" [disabled]="store.pending()"
+        (change)="store.selectProject(project.value)">
+        <option value="">Choose a project</option>
+        @for (option of projects(); track option.id) {
+          <option [value]="option.id">{{ option.name }}</option>
+        }
+      </select>
+      @if (store.branches().length) {
+        <label for="setup-neon-branch">Neon branch</label>
+        <select #branch id="setup-neon-branch" [value]="store.branchId()" [disabled]="store.pending()"
+          (change)="store.selectBranch(branch.value)">
+          <option value="">Choose a branch</option>
+          @for (option of store.branches(); track option.id) {
+            <option [value]="option.id">{{ option.name }}</option>
+          }
+        </select>
+        <button mat-flat-button type="button" (click)="store.save()"
+          [disabled]="saveDisabled()">Save Neon branch</button>
+      } @else if (showEmptyBranches()) {
+        <p>No branches are available in this project.</p>
+      }
+    </div>
+  }
+}
+@if (store.pending()) {
+  <p role="status">Checking Neon access…</p>
+}
+@if (store.error(); as error) {
+  <p role="alert">{{ error }}</p>
+}
+@if (showReload()) {
+  <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">Reload Neon connection</button>
+}

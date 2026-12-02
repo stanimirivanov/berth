@@ -60,6 +60,14 @@ export function setupDatabase(path: string, migration?: string) {
             statement.run();
             return { success: true };
           },
+          bind(...values: (string | null)[]) {
+            return {
+              async run() {
+                const { changes } = statement.run(...values);
+                return { success: true, meta: { changes: Number(changes) } };
+              },
+            };
+          },
         };
       },
     },

@@ -143,7 +143,7 @@ function packageOwnerRelease(/** @type {string} */ revision) {
         { version, include: include.toSorted(), exclude },
         {
           version: 1,
-          include: ["/api/setup", "/setup"],
+          include: ["/api/setup", "/api/setup/neon", "/setup"],
           exclude: [],
         },
       );

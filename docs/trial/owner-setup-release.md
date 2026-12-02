@@ -29,12 +29,24 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
    `BERTH_SETUP_OWNER_EMAIL` in the owner project's production settings.
    [Pages Access settings](https://developers.cloudflare.com/pages/platform/known-issues/#enable-access-on-your-pagesdev-domain)
 4. Create a dedicated D1 database once, apply the
-   [idempotent Setup schema](../../sql/setup-draft.sql), and bind it as
-   `BERTH_SETUP_DB` in production. Keep its ID and binding across releases and
-   rollbacks. The release checks that binding and reads the saved draft through
-   the authenticated Setup API. The release credentials only need Pages access.
+   [Setup draft schema](../../sql/setup-draft.sql) and
+   [Neon Setup migration](../../sql/setup-neon.sql), and bind it as
+   `BERTH_SETUP_DB` in production. Apply the Neon migration to an existing Setup
+   database before publishing the first release with Neon setup. Both SQL files
+   can be applied again and preserve existing rows. Keep the database ID and
+   binding across releases and rollbacks. The release checks that binding and
+   reads the saved draft through the authenticated Setup API. The release
+   credentials only need Pages access.
    [Pages D1 bindings](https://developers.cloudflare.com/pages/functions/bindings/#d1-databases)
-5. Set **Deployment branches and tags** to **Selected branches and tags** for
+5. In the owner project's production settings, add an encrypted Pages secret
+   named `BERTH_SETUP_CREDENTIAL_KEY` containing a base64-encoded random 32-byte
+   key. Generate it once, save a copy in the owner's private secret manager and
+   keep the same key across deployments. Berth uses it to encrypt Neon keys with
+   AES-256-GCM and stores the ciphertext in D1 separately from the saved project
+   and branch. If the encryption key is lost, install a new one and reconnect
+   the saved branch with a valid Neon key.
+   [Pages secrets](https://developers.cloudflare.com/pages/functions/bindings/#secrets)
+6. Set **Deployment branches and tags** to **Selected branches and tags** for
    the GitHub environment `owner-setup-production`. Add one **Tag** rule with
    pattern `v*` and leave branch rules empty. Publishing an approved version
    is the deployment authorization. Add the environment variables and secrets
@@ -50,6 +62,27 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
 | `BERTH_SETUP_D1_ID` | UUID of the persistent owner Setup database |
 | Secret `CLOUDFLARE_API_TOKEN` | Account-scoped Pages Write API token |
 | Secret `BERTH_OWNER_ACCESS_SESSION` | Fresh application's `CF_Authorization` cookie value from the actual owner sign-in |
+
+Use an authorized D1 administrator session to apply the SQL to the dedicated
+Setup database. Substitute its name for `OWNER_SETUP_DATABASE`.
+
+```bash
+pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-draft.sql
+pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-neon.sql
+```
+
+In the Neon Console, open the organization that owns the project. Under
+**Settings > API keys**, create a project-scoped API key for the project. Neon
+grants the key Editor access to that project. Berth uses read-only Management
+API requests to verify the resources the supplied key can reach. Neon requires
+an organization ID to list an organization's projects with a personal key.
+Berth Setup expects a key whose organization Neon can infer.
+[Create project-scoped Neon API keys](https://neon.com/docs/manage/api-keys#create-project-scoped-organization-api-keys)
+
+In Setup, connect with the project-scoped key, then select and save the project
+and branch by name. When access is revoked or the key is replaced, reconnect
+using a key that can access the saved project and branch. Berth verifies both
+saved IDs before replacing the key.
 
 ## Publish and verify
 
@@ -69,6 +102,12 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
    sign in as the owner, open `/setup` directly and confirm the draft loads.
    Open `/setup` in a signed-out browser and confirm Access denies it. Confirm
    History and Inventory still load from their existing read-only site.
+4. On the first hosted rollout with Neon Setup, confirm the owner sees the
+   Neon API key field. Connect with the project-scoped key, choose the intended
+   project and branch, and save. Reload `/setup` and confirm that the same names
+   appear with verified access. This exercises the Neon migration and
+   credential encryption configured above. Record only the outcome without
+   copying the key into the release notes or logs.
 
 The Actions deployment step logs an `upload-intent` before each upload. It records
 the release revision, a unique attempt marker and the verified rollback

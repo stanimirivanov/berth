@@ -6,13 +6,15 @@
     @case ("saving") { <p>Saving your setup draft…</p> }
     @case ("saved") {
       <p>Setup draft saved.</p>
-      <p>Provider connections are the next step.</p>
     }
     @case ("denied") { <p>Owner sign-in required. Reload Setup to sign in again.</p> }
     @case ("load-failed") { <p>Could not load your setup draft.</p> }
     @case ("save-failed") { <p>Could not save your setup draft.</p> }
   }
 </div>
+@if (store.status() === "saved") {
+  <berth-setup-neon-panel />
+}
 @if (showStartSetup()) {
   <button mat-flat-button type="button" (click)="store.startSetup()" [disabled]="store.status() === 'saving'">
     Start setup
