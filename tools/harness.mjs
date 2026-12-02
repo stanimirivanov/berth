@@ -160,6 +160,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "contracts/bucket-name-refresh.ts",
     "contracts/bucket-review-path.ts",
     "contracts/bucket-teardown.ts",
+    "contracts/setup-readiness.ts",
     "contracts/setup-target.ts",
     "src/application/bucket-name-refresh/refresh.ts",
     "src/application/bucket-provisioning/provisioning.ts",
@@ -184,10 +185,12 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/storage/postgres/setup-target.ts",
   ],
   "src/managed-bucket/setup-target.ts": [
+    "contracts/setup-readiness.ts",
     "contracts/setup-target.ts",
     "src/http/bounded-json.ts",
   ],
   "src/storage/postgres/setup-target.ts": [
+    "contracts/setup-readiness.ts",
     "contracts/setup-target.ts",
     "src/storage/postgres/managed-bucket-database.ts",
   ],
@@ -499,6 +502,7 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
   "contracts/oci-storage.ts": [],
   "contracts/retry-timing.ts": ["contracts/history-fields.js"],
   "contracts/setup-target.ts": [],
+  "contracts/setup-readiness.ts": ["contracts/setup-target.js"],
   "ui/contracts/d1-fixture.ts": [
     "contracts/history-fields.js",
     "ui/contracts/history-fields.js",
@@ -514,7 +518,7 @@ const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-name-refresh|bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing|setup-target)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-name-refresh|bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing|setup-(?:target|readiness))\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions|tests\/fixture-pages))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;

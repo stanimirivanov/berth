@@ -1,4 +1,9 @@
 import {
+  isSetupRuntimeStatus,
+  type SetupRuntimeEvidence,
+  setupRuntimeReadinessPath,
+} from "../../contracts/setup-readiness.js";
+import {
   isSetupTargetActivationKind,
   isSetupTargetAuthority,
   isSetupTargetRevision,
@@ -60,10 +65,13 @@ export function setupTargetActivation<T>(
     typeof token === "string" &&
     /^[A-Za-z0-9_-]{32,128}$/.test(token);
 
-  /** Send only the provider slot and opaque revisions on the private bridge. */
-  async function send(method: "GET" | "PUT", payload?: object) {
+  /** Send provider slots, opaque revisions and verified coordinates on the private bridge. No credentials enter the request body. */
+  async function send(method: "GET" | "PUT" | "POST", payload?: object) {
     if (!configured) throw new SetupTargetUnavailable();
-    const url = new URL(setupTargetPath, site);
+    const url = new URL(
+      method === "POST" ? setupRuntimeReadinessPath : setupTargetPath,
+      site,
+    );
     if (method === "GET") url.searchParams.set("provider", provider);
     try {
       const response = await fetchUntilAborted(signal, () =>
@@ -150,6 +158,17 @@ export function setupTargetActivation<T>(
       }
       authority = value.authority;
       return value.revision;
+    },
+    /** Confirm exact provider evidence against the same coordinator used for activation. */
+    async confirmRuntime(evidence: Omit<SetupRuntimeEvidence, "authority">) {
+      if (!authority) {
+        throw new SetupTargetUnavailable();
+      }
+      const value = await send("POST", { ...evidence, authority });
+      if (!isSetupRuntimeStatus(value?.status)) {
+        throw new SetupTargetUnavailable();
+      }
+      return value.status;
     },
     /** Stage the verified configuration first so a lost publication response can be recovered. */
     async activate(

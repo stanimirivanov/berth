@@ -421,6 +421,8 @@ export async function managedHostingFixture(includeLegacy = false) {
       "026_managed_name_refresh_eligibility",
       "027_managed_request_activity",
       "028_setup_target_activation",
+      "029_bucket_execution_start",
+      "030_setup_operation_readiness",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }
@@ -495,6 +497,7 @@ export async function managedHostingFixture(includeLegacy = false) {
     BERTH_MANAGED_RETRY_OWNER_CREDENTIAL: fixtureRetryOwner,
     BERTH_MANAGED_TRIGGER_ID: managedFixtureTrigger,
     BERTH_SETUP_TARGET_TOKEN: managedFixtureSetupTarget,
+    BERTH_SETUP_OPERATION_READINESS: undefined as string | undefined,
     BERTH_SETUP_TARGET_DATABASE_URL: url(managedBucketRoles.activation),
     BERTH_MANAGED_READ_DATABASE_URL: url(managedBucketRoles.read),
     BERTH_MANAGED_WRITE_DATABASE_URL: url(managedBucketRoles.write),

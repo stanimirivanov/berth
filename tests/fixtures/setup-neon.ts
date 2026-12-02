@@ -4,6 +4,7 @@ import { setupAccessBindings, setupPublicKeys } from "./setup.ts";
 /** Synthetic credentials and named targets for the Neon Setup journeys. */
 export const neonFixture = {
   initial: "synthetic-fixture-key",
+  writerHost: "ep-fixture.us-east-2.aws.neon.tech",
   replacement: "synthetic-replacement-key",
   wrongProject: "synthetic-other-project-key",
   rejected: "synthetic-rejected-key",
@@ -93,6 +94,18 @@ export function setupNeonProvider() {
               });
         case `${projectPath}/branches/${main.id}`:
           return Response.json({ branch: { ...main, project_id: project.id } });
+        case `${branchPath}/endpoints`:
+          return Response.json({
+            endpoints: [
+              {
+                host: neonFixture.writerHost,
+                project_id: project.id,
+                branch_id: branch.id,
+                type: "read_write",
+                disabled: false,
+              },
+            ],
+          });
         case branchPath:
           await fixture.pauseBranch?.();
           return fixture.branchAvailable

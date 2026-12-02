@@ -229,8 +229,12 @@
               }
               <h3>Execution window (UTC)</h3>
               <dl>
-                <dt>Started</dt>
+                <dt>{{ selected.scheduledStartAt ? "Approved" : "Started" }}</dt>
                 <dd><time [attr.datetime]="selected.startedAt">{{ selected.startedAt | date: 'medium' : 'UTC' }} UTC</time></dd>
+                @if (selected.scheduledStartAt; as startsAt) {
+                  <dt>Scheduled start</dt>
+                  <dd><time [attr.datetime]="startsAt">{{ startsAt | date: 'medium' : 'UTC' }} UTC</time></dd>
+                }
                 <dt>Expires</dt>
                 <dd><time [attr.datetime]="selected.expiresAt">{{ selected.expiresAt | date: 'medium' : 'UTC' }} UTC</time></dd>
               </dl>

@@ -186,6 +186,98 @@ test("the owner approves in Infrastructure and returns to verified presence and 
   }
 });
 
+test("the owner reviews and approves one scheduled window and can see it in History", async ({
+  page,
+}) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  try {
+    const { api, schedule } = fixture.restart();
+    await bindOwnerRoutes(page, api);
+    await page.goto("/");
+    await page.getByLabel("Owner access token").fill(fixtureOwner);
+    await page.getByRole("button", { name: "Connect" }).click();
+    const panel = page.getByRole("region", {
+      name: "Review a private OCI bucket",
+    });
+    const bucket = panel.getByRole("textbox", { name: "Bucket name" });
+    const name = `Fixture.${"a".repeat(248)}`;
+    await bucket.fill(name);
+    const start = panel.getByLabel("Scheduled start (UTC)");
+    const review = panel.getByRole("button", { name: "Review plan" });
+    const approve = panel.getByRole("button", { name: "Approve bucket plan" });
+    const plan = panel.getByRole("region", { name: "Bucket plan review" });
+    await expect(start).toHaveCount(0);
+    await review.click();
+    await expect(approve).toBeEnabled();
+    await expect(start).toBeVisible();
+    await expect(
+      plan.getByText("After approval", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      plan.getByText("Approval deadline", { exact: true }).locator("+ dd time"),
+    ).toHaveAttribute("datetime", /Z$/);
+    await expect(
+      plan
+        .getByText("Execution deadline", { exact: true })
+        .locator("+ dd time"),
+    ).toHaveAttribute("datetime", /Z$/);
+    await bucket.fill("Fixture.OtherName");
+    await expect(start).toHaveCount(0);
+    await bucket.fill(name);
+    await review.click();
+    await expect(start).toBeVisible();
+    const outside = new Date(Date.now() + 30 * 60_000)
+      .toISOString()
+      .slice(0, 16);
+    await start.fill(outside);
+    await expect(approve).toHaveCount(0);
+    await review.click();
+    await expect(
+      panel.getByText(
+        "The requested start falls outside this review’s valid window.",
+      ),
+    ).toBeVisible();
+    await expect(approve).toHaveCount(0);
+
+    const proposed = new Date(Date.now() + 3 * 60_000)
+      .toISOString()
+      .slice(0, 16);
+    const scheduled = `${proposed}:00.000Z`;
+    await start.fill(proposed);
+    await review.click();
+    await expect(
+      plan.getByText("Execution start", { exact: true }).locator("+ dd time"),
+    ).toHaveAttribute("datetime", scheduled);
+    await expect(
+      plan.getByText("Approval deadline", { exact: true }).locator("+ dd time"),
+    ).toHaveAttribute("datetime", scheduled);
+    await expect(plan.getByText("Compartment", { exact: true })).toBeVisible();
+    await expectNoAxeViolations(page);
+    await plan.getByRole("button", { name: "Approve bucket plan" }).click();
+    await expect(
+      plan.getByText("Bucket provisioning scheduled."),
+    ).toBeVisible();
+    await plan
+      .getByRole("link", { name: "Open provisioning in Operation history" })
+      .click();
+    const history = page.getByRole("region", { name: "Selected operation" });
+    await expect(
+      history
+        .getByText("Scheduled start", { exact: true })
+        .locator("+ dd time"),
+    ).toHaveAttribute("datetime", scheduled);
+    expect(fake.calls).toEqual([]);
+    fixture.advanceClock(Date.parse(scheduled) - fixture.now() + 100);
+    expect(
+      await (await schedule.fetch(bucketScheduleRequest())).json(),
+    ).toEqual({ phase: "created" });
+    expect(fake.calls.map(({ action }) => action)).toEqual(["create"]);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("the owner sees waiting headroom in History and cancels before create", async ({
   page,
 }) => {

@@ -80,6 +80,7 @@ interface OperationRow {
   namespace: string;
   compartment: string;
   approved_at: Date;
+  scheduled_start_at: Date | null;
   expires_at: Date;
   changed_at: Date;
   last_verified_at: Date | null;
@@ -99,7 +100,7 @@ interface OperationRow {
 const { operation: normalLimit, cleanup: cleanupLimit } = bucketRequestLimits;
 const operationProjection = `
   SELECT o.*, p.region, p.namespace, p.compartment, p.execution_expires_at AS expires_at,
-    r.spent, r.unresolved, r.mutations, (${spentBucketCleanup}) AS cleanup_spent,
+    p.execution_starts_at AS scheduled_start_at, r.spent, r.unresolved, r.mutations, (${spentBucketCleanup}) AS cleanup_spent,
     evidence.last_verified_at,
     failed.started_at AS verification_failed_at,
     COALESCE(failed.result, 'verification-unavailable') AS verification_failure,
@@ -135,15 +136,20 @@ const operationProjection = `
   ) teardown ON true
 `;
 const savedPlanProjection = `p.id, p.name, p.evidence, p.reviewed_activity AS "reviewedActivity",
-  p.reviewed_at, p.expires_at, p.execution_expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
+  p.reviewed_at, p.expires_at, p.execution_starts_at, p.execution_expires_at, p.tenancy, p.namespace, p.region, p.compartment`;
 /** Raw plan fields read only from the configured scope. PostgreSQL returns timestamps as Dates. */
 type SavedPlanRow = Omit<
   SavedBucketPlan,
-  "reviewedAt" | "expiresAt" | "executionExpiresAt" | "scope"
+  | "reviewedAt"
+  | "expiresAt"
+  | "executionStartsAt"
+  | "executionExpiresAt"
+  | "scope"
 > &
   BucketScope & {
     reviewed_at: Date;
     expires_at: Date;
+    execution_starts_at: Date | null;
     execution_expires_at: Date;
   };
 
@@ -162,6 +168,7 @@ function savedPlan(row: SavedPlanRow): SavedBucketPlan {
     reviewedActivity: row.reviewedActivity,
     reviewedAt: row.reviewed_at.toISOString(),
     expiresAt: row.expires_at.toISOString(),
+    executionStartsAt: row.execution_starts_at?.toISOString() ?? null,
     executionExpiresAt: row.execution_expires_at.toISOString(),
   };
 }
@@ -189,6 +196,9 @@ function history(row: OperationRow, detail = false): HistoryDetail {
       ? { bucketVerifiedAt: row.verification_resolved_at.toISOString() }
       : {}),
     startedAt: row.approved_at.toISOString(),
+    ...(row.scheduled_start_at
+      ? { scheduledStartAt: row.scheduled_start_at.toISOString() }
+      : {}),
     expiresAt: row.expires_at.toISOString(),
     outcome:
       state === "succeeded"
@@ -422,7 +432,11 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs: number | undefined,
-  options: { nameRefresh: true; requestActivity?: true },
+  options: {
+    nameRefresh: true;
+    requestActivity?: true;
+    setupReadiness?: { binding: string; required: boolean };
+  },
 ): ProvisioningStore & {
   nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
 };
@@ -432,7 +446,11 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
-  options?: { nameRefresh: true; requestActivity?: true },
+  options?: {
+    nameRefresh: true;
+    requestActivity?: true;
+    setupReadiness?: { binding: string; required: boolean };
+  },
 ): ProvisioningStore & {
   nameRefresh?: ReturnType<typeof postgresBucketNameRefresh>;
 } {
@@ -702,6 +720,19 @@ export function postgresBucketProvisioning(
         await expire(sql);
         await retry.expire(sql);
         await expireBucketTeardown(sql, tenancy);
+        const setup = options?.setupReadiness;
+        let setupBinding: string | null = null;
+        if (setup) {
+          await sql.query(
+            "SELECT set_config('berth.setup_runtime', $1, true), set_config('berth.setup_required', $2, true)",
+            [setup.binding, setup.required ? "on" : "off"],
+          );
+          const binding = await sql.query<{ binding: string | null }>(
+            "SELECT berth_setup_control.runtime_binding($1, $2, $3) AS binding",
+            [tenancy, setup.binding, setup.required],
+          );
+          setupBinding = binding.rows[0]?.binding ?? null;
+        }
         const time = await sql.query<{ now: Date }>(
           "SELECT clock_timestamp() AS now",
         );
@@ -709,6 +740,7 @@ export function postgresBucketProvisioning(
         if (now === undefined) throw Error("Missing database timestamp");
         return project({
           now,
+          setupTargetReady: !setup || setupBinding !== null,
           activity: await managedActivity(sql, now),
           /** Preserve the link to an active operation or the most recent verified presence. */
           async existing(name) {
@@ -730,8 +762,8 @@ export function postgresBucketProvisioning(
             if (!sameBucketScope(plan.scope, scope))
               throw Error("Unexpected saved plan target");
             await sql.query(
-              `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+              `INSERT INTO berth_bucket.plan (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_starts_at, execution_expires_at, evidence, reviewed_activity)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
               [
                 plan.id,
                 plan.scope.tenancy,
@@ -741,6 +773,7 @@ export function postgresBucketProvisioning(
                 plan.name,
                 plan.reviewedAt,
                 plan.expiresAt,
+                plan.executionStartsAt,
                 plan.executionExpiresAt,
                 plan.evidence,
                 plan.reviewedActivity,
@@ -751,8 +784,11 @@ export function postgresBucketProvisioning(
           async plan(id) {
             const result = await sql.query<SavedPlanRow>(
               `SELECT ${savedPlanProjection} FROM berth_bucket.plan p
-                 WHERE id = $1 AND tenancy = $2 AND namespace = $3 AND region = $4 AND compartment = $5`,
-              [id, tenancy, namespace, region, compartment],
+                 WHERE id = $1 AND tenancy = $2 AND namespace = $3 AND region = $4 AND compartment = $5
+                  ${setup ? "AND p.setup_runtime_binding IS NOT DISTINCT FROM $6" : ""}`,
+              setup
+                ? [id, tenancy, namespace, region, compartment, setupBinding]
+                : [id, tenancy, namespace, region, compartment],
             );
             const row = result.rows[0];
             return row ? savedPlan(row) : null;
@@ -836,6 +872,7 @@ export function postgresBucketProvisioning(
             FROM berth_bucket.plan p WHERE p.id = o.plan
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($1,$2,$3,$4)
               AND (o.lease IS NULL OR o.lease_until <= clock_timestamp())
+              AND (p.execution_starts_at IS NULL OR p.execution_starts_at <= clock_timestamp())
               AND p.execution_expires_at > clock_timestamp()
               AND (o.state = 'created' OR
                 ($7 AND o.state IN ${preDispatch} AND o.evidence_checks < $6
@@ -871,6 +908,7 @@ export function postgresBucketProvisioning(
             FROM berth_bucket.operation o JOIN berth_bucket.plan p ON p.id = o.plan
             WHERE o.id = $1 AND o.lease = $2 AND o.lease_until > clock_timestamp()
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($3,$4,$5,$6)
+              AND (p.execution_starts_at IS NULL OR p.execution_starts_at <= clock_timestamp())
               AND o.state IN ${preDispatch}`,
           [
             claim.operation,
@@ -912,6 +950,7 @@ export function postgresBucketProvisioning(
               AND (p.tenancy, p.namespace, p.region, p.compartment) = ($3,$4,$5,$6)
               AND (o.state = 'created' OR (o.state IN ${preDispatch} AND $7::timestamptz IS NOT NULL))
               AND o.lease_until > clock_timestamp()
+              AND (p.execution_starts_at IS NULL OR p.execution_starts_at <= clock_timestamp())
               AND LEAST(p.execution_expires_at, $7::timestamptz) > clock_timestamp()
               AND (SELECT count(*) FROM berth_bucket.request WHERE operation = o.id) < p.normal_limit
               AND NOT EXISTS (SELECT FROM berth_bucket.request WHERE operation = o.id AND charged_at IS NULL)

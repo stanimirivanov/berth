@@ -35,6 +35,11 @@ function record(value: unknown): Operation {
         !validTimestamp(item.bucketVerifiedAt))) ||
     !validTimestamp(item.startedAt) ||
     !validTimestamp(item.expiresAt) ||
+    (item.scheduledStartAt !== undefined &&
+      (item.kind !== "bucket-provisioning" ||
+        !validTimestamp(item.scheduledStartAt) ||
+        Date.parse(item.scheduledStartAt) <= Date.parse(item.startedAt) ||
+        Date.parse(item.scheduledStartAt) >= Date.parse(item.expiresAt))) ||
     [item.pendingUpload, item.cleanupRequested, item.objectRemoved].some(
       (flag) => typeof flag !== "boolean",
     )

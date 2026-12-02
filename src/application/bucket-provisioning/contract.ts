@@ -118,6 +118,7 @@ export interface SavedBucketPlan {
   scope: BucketScope;
   reviewedAt: string;
   expiresAt: string;
+  executionStartsAt: string | null;
   executionExpiresAt: string;
   evidence: ScopedBucketReviewEvidence;
   reviewedActivity: RequestActivity;
@@ -143,6 +144,7 @@ export type QualifyCreation = (
 
 /** One atomic view of the configured tenancy plus its current reservations. */
 export interface ProvisioningAdmission {
+  setupTargetReady?: boolean;
   now: number;
   activity: RequestActivity;
   existing(

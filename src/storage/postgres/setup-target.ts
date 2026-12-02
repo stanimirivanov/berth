@@ -1,3 +1,4 @@
+import type { SetupRuntimeEvidence } from "../../../contracts/setup-readiness.ts";
 import {
   isSetupTargetActivationKind,
   isSetupTargetAuthority,
@@ -32,6 +33,19 @@ export function postgresSetupTarget(
           throw new Error("Invalid saved Setup revision");
         }
         return { authority: state.authority, revision: state.revision };
+      });
+    },
+    /** Confirm a runtime only while its previously read revision pair is current. */
+    confirm(
+      { authority, neonRevision, ociRevision }: SetupRuntimeEvidence,
+      binding: string,
+    ) {
+      return connect(async (sql) => {
+        const { rows } = await sql.query<{ confirmed: boolean }>(
+          "SELECT berth_setup_control.confirm_runtime($1, $2, $3, $4, $5) AS confirmed",
+          [tenancy, authority, neonRevision, ociRevision, binding],
+        );
+        return rows[0]?.confirmed === true;
       });
     },
     /** Check blockers and compare-and-publish within the same ledger transaction. */

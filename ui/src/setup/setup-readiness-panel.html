@@ -1,0 +1,21 @@
+<section aria-labelledby="setup-operation-readiness">
+  <h2 id="setup-operation-readiness">Operation readiness</h2>
+  @if (historyUrl(); as url) {
+    <a mat-button href="{{ url }}">Open operation history</a>
+  }
+  <h3>New bucket creation</h3>
+  <div role="status">
+    @if (pending()) {
+      <p>Checking operation readiness…</p>
+    } @else if (message()) {
+      <p>{{ message() }}</p>
+    }
+  </div>
+  @if (error(); as failure) { <p role="alert">{{ failure }}</p> }
+  <button mat-stroked-button type="button" (click)="check.emit()" [disabled]="checkDisabled()">
+    Check operation readiness
+  </button>
+  @if (reviewUrl(); as url) {
+    <a mat-button href="{{ url }}">Review a new bucket</a>
+  }
+</section>

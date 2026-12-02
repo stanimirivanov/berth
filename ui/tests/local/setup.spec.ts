@@ -55,16 +55,19 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
     { onRequest: setupApi },
     { onRequest: neonApi },
     { onRequest: ociApi },
+    { onRequest: readinessApi },
   ]: [
     typeof import("../../functions/setup"),
     typeof import("../../functions/api/setup"),
     typeof import("../../functions/api/setup/neon"),
     typeof import("../../functions/api/setup/oci"),
+    typeof import("../../functions/api/setup/readiness"),
   ] = await Promise.all([
     import(new URL("ui/functions/setup.ts", artifact).href),
     import(new URL("ui/functions/api/setup.ts", artifact).href),
     import(new URL("ui/functions/api/setup/neon.ts", artifact).href),
     import(new URL("ui/functions/api/setup/oci.ts", artifact).href),
+    import(new URL("ui/functions/api/setup/readiness.ts", artifact).href),
   ]);
   const { db, binding } = setupDatabase(
     ":memory:",
@@ -84,6 +87,7 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
     BERTH_SETUP_CREDENTIAL_KEY: setupCredentialKey(),
     BERTH_SETUP_PAGES_ACCOUNT_ID: ociFixture.pages.accountId,
     BERTH_SETUP_PAGES_ORIGIN: ociFixture.pages.origin,
+    BERTH_SETUP_OPERATIONS_ORIGIN: "https://managed.berth.example",
     ...(activation && {
       BERTH_SETUP_TARGET_ORIGIN: "https://managed.compute.example.neon.tech",
       BERTH_SETUP_TARGET_TOKEN: "t".repeat(40),
@@ -97,12 +101,21 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
     (target, options) => {
       if (
         activation &&
-        new URL(String(target)).pathname === "/api/setup-target"
+        ["/api/setup-target", "/api/setup-target/readiness"].includes(
+          new URL(String(target)).pathname,
+        )
       ) {
         return activation(target, options);
       }
       return provider(target, options);
     };
+  /** Direct each readiness read to its existing synthetic provider. */
+  const readinessUpstream: typeof fetch = withActivation((target, options) => {
+    const host = new URL(String(target)).hostname;
+    return host.endsWith(".oraclecloud.com")
+      ? oci.fetch(target, options)
+      : neon.fetch(target, options);
+  });
   const policyFile = await readFile(new URL("_headers", browser), "utf8");
   const policy = /^ {2}Content-Security-Policy: (.+)$/m.exec(policyFile)?.[1];
   if (!policy) {
@@ -127,6 +140,7 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
       }
       // The loopback server stands in for the verified HTTPS Pages origin.
       const ociRoute = url.pathname === "/api/setup/oci";
+      const readinessRoute = url.pathname === "/api/setup/readiness";
       const requestUrl = ociRoute
         ? new URL(url.pathname + url.search, ociFixture.pages.origin)
         : url;
@@ -142,7 +156,8 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
         url.pathname === "/setup" ||
         url.pathname === "/api/setup" ||
         url.pathname === "/api/setup/neon" ||
-        ociRoute
+        ociRoute ||
+        readinessRoute
       ) {
         const fetchSetupAsset = async (assetRequest: Request) => {
           const assetUrl = new URL(assetRequest.url);
@@ -173,9 +188,11 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
               )
             : url.pathname === "/api/setup"
               ? await setupApi({ request, env }, setupPublicKeys)
-              : ociRoute
-                ? await ociApi({ request, env }, withActivation(oci.fetch))
-                : await neonApi({ request, env }, withActivation(neon.fetch));
+              : readinessRoute
+                ? await readinessApi({ request, env }, readinessUpstream)
+                : ociRoute
+                  ? await ociApi({ request, env }, withActivation(oci.fetch))
+                  : await neonApi({ request, env }, withActivation(neon.fetch));
         outgoing.writeHead(
           response.status,
           Object.fromEntries(response.headers),
@@ -291,7 +308,13 @@ test("the Setup artifact stages its browser route, API, and migration", async ()
   );
   expect(JSON.parse(routes)).toEqual({
     version: 1,
-    include: ["/setup", "/api/setup", "/api/setup/neon", "/api/setup/oci"],
+    include: [
+      "/setup",
+      "/api/setup",
+      "/api/setup/neon",
+      "/api/setup/oci",
+      "/api/setup/readiness",
+    ],
     exclude: [],
   });
   for (const file of [
@@ -783,6 +806,176 @@ test("the owner can rotate the active OCI key and activate a separately verified
     expect(app.oci.requests).toHaveLength(previousReads);
     await stale.close();
   } finally {
+    app.stop();
+  }
+});
+
+test("Setup keeps History open when creation requires a saved provider target", async ({
+  page,
+}) => {
+  const app = await serveSetup(false);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    const actions = page.getByRole("region", { name: "Operation readiness" });
+    await expect(
+      actions.getByRole("link", { name: "Open operation history" }),
+    ).toHaveAttribute("href", "https://managed.berth.example/operations", {
+      timeout: 3000,
+    });
+    await expect(page.getByText("No setup draft saved.")).toBeVisible();
+    await page.getByRole("button", { name: "Start setup" }).click();
+    await actions
+      .getByRole("button", { name: "Check operation readiness" })
+      .click();
+    await expect(
+      actions.getByText("Select and save a Neon branch in Setup."),
+    ).toBeVisible();
+    await expect(
+      actions.getByRole("link", { name: "Open operation history" }),
+    ).toBeVisible();
+    await expect(
+      actions.getByRole("link", { name: "Review a new bucket" }),
+    ).toHaveCount(0);
+  } finally {
+    app.stop();
+  }
+});
+
+test("Setup checks the exact saved runtime targets before offering a bucket review", async ({
+  page,
+}) => {
+  const authority = "a".repeat(64);
+  let status = "target-mismatch";
+  let checks = 0;
+  const checking = Promise.withResolvers<void>();
+  const finishCheck = Promise.withResolvers<void>();
+  const { target } = ociFixture;
+  const app = await serveSetup(true, async (input, options) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/setup-target") {
+      return Response.json({ authority, revision: null });
+    }
+    expect(options?.method).toBe("POST");
+    expect(new Headers(options?.headers).get("authorization")).toBe(
+      `Bearer ${"t".repeat(40)}`,
+    );
+    expect(JSON.parse(String(options?.body))).toEqual({
+      authority,
+      neonRevision: null,
+      ociRevision: null,
+      writerHost: neonFixture.writerHost,
+      oci: {
+        tenancy: target.tenancy.id,
+        region: target.region,
+        namespace: target.namespace,
+        compartment: target.compartment.id,
+      },
+    });
+    checks++;
+    if (checks === 3) {
+      checking.resolve();
+      await finishCheck.promise;
+    }
+    return Response.json({ status });
+  });
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.clock.install();
+    await page.goto(`${app.origin}/setup`);
+    await page
+      .getByLabel("Neon API key", { exact: true })
+      .fill(neonFixture.initial);
+    await page.getByRole("button", { name: "Connect Neon" }).click();
+    await page
+      .getByLabel("Neon project", { exact: true })
+      .selectOption({ label: neonFixture.project.name });
+    await page
+      .getByLabel("Neon branch", { exact: true })
+      .selectOption({ label: neonFixture.branch.name });
+    await page.getByRole("button", { name: "Save Neon branch" }).click();
+    await expect(
+      page.getByText("Neon branch saved and access verified."),
+    ).toBeVisible();
+    await enterOciCredential(page);
+    await page.getByRole("button", { name: "Connect OCI" }).click();
+    await page
+      .getByLabel("OCI compartment", { exact: true })
+      .selectOption({ label: target.compartment.name });
+    await page.getByRole("button", { name: "Save OCI compartment" }).click();
+    await expect(
+      page.getByText("OCI compartment saved and access verified."),
+    ).toBeVisible();
+
+    const actions = page.getByRole("region", { name: "Operation readiness" });
+    const check = actions.getByRole("button", {
+      name: "Check operation readiness",
+    });
+    const history = actions.getByRole("link", {
+      name: "Open operation history",
+    });
+    const review = actions.getByRole("link", { name: "Review a new bucket" });
+    const ociRequests = app.oci.requests.length;
+    expect(checks).toBe(0);
+    await check.click();
+    await expect(
+      actions.getByText(
+        "Configure the managed runtime for the saved Neon branch and OCI compartment, then check again.",
+      ),
+    ).toBeVisible();
+    await expect(history).toBeVisible();
+    await expect(review).toHaveCount(0);
+
+    status = "confirmed";
+    app.oci.revoked = true;
+    await check.click();
+    await expect(review).toHaveAttribute(
+      "href",
+      "https://managed.berth.example/#bucket-review-title",
+    );
+    expect(app.oci.requests).toHaveLength(ociRequests);
+    expect(checks).toBe(2);
+
+    await page.clock.fastForward(14 * 60_000);
+    await expect(review).toBeVisible();
+    await page.clock.fastForward(60_000);
+    await expect(review).toHaveCount(0);
+    await expect(history).toBeVisible();
+
+    await check.click();
+    await checking.promise;
+    await page
+      .getByLabel("Neon API key", { exact: true })
+      .fill(neonFixture.replacement);
+    await page.getByRole("button", { name: "Reconnect Neon" }).click();
+    await expect(
+      page.getByRole("button", { name: "Reconnect Neon" }),
+    ).toBeEnabled();
+    const response = page.waitForResponse(
+      (candidate) =>
+        new URL(candidate.url()).pathname === "/api/setup/readiness" &&
+        candidate.request().method() === "POST",
+    );
+    finishCheck.resolve();
+    await response;
+    await expect(review).toHaveCount(0);
+    await expect(history).toBeVisible();
+
+    await check.click();
+    await expect(review).toBeVisible();
+    expect(checks).toBe(4);
+    expect(app.oci.requests).toHaveLength(ociRequests);
+    await page.getByRole("button", { name: "Rotate OCI key" }).click();
+    await enterOciCredential(page, ociFixture.replacement);
+    await page.getByRole("button", { name: "Reconnect OCI" }).click();
+    await expect(review).toHaveCount(0);
+    await expect(history).toBeVisible();
+  } finally {
+    finishCheck.resolve();
     app.stop();
   }
 });

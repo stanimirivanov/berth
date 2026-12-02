@@ -232,7 +232,7 @@ function record(row: InventoryInstance): HistoryDetail {
 
 /** A local fixture can opt in to owner approval while the review-only preview stays separate. */
 interface BucketWorkflow {
-  review(name: string): Promise<BucketPlanReview>;
+  review(name: string, startsAt?: string): Promise<BucketPlanReview>;
   approve(id: string): Promise<BucketApproval | null>;
   cancel(operation: string): Promise<boolean>;
   verify(instance: string): Promise<BucketVerificationResult | null>;

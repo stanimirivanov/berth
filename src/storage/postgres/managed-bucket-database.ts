@@ -65,7 +65,7 @@ const grants: Record<ManagedBucketAccess, Grants> = {
     plan: {
       ...readable,
       insert:
-        "id tenancy namespace region compartment name reviewed_at expires_at execution_expires_at evidence reviewed_activity",
+        "id tenancy namespace region compartment name reviewed_at expires_at execution_starts_at execution_expires_at evidence reviewed_activity",
     },
     operation: {
       ...readable,
@@ -194,13 +194,18 @@ const projection =
 const admission = "berth_request_activity.admission_open(text)";
 const functions: Record<ManagedBucketAccess, string[]> = {
   read: [projection],
-  write: [projection, admission],
+  write: [
+    projection,
+    admission,
+    "berth_setup_control.runtime_binding(text,text,boolean)",
+  ],
   settlement: [],
   removal: [],
   allowance: [snapshot],
   activation: [
     "berth_setup_control.active_revision(text,text)",
     "berth_setup_control.activate(text,text,uuid,uuid,text)",
+    "berth_setup_control.confirm_runtime(text,text,uuid,uuid,text)",
   ],
 };
 const verifyConnection = `WITH expected_functions AS (

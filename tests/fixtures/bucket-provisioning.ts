@@ -214,6 +214,9 @@ export async function bucketProvisioningFixture(
     await installer.query(
       await readFile(`${migrations}/024_bucket_name_refresh.sql`, "utf8"),
     );
+    await installer.query(
+      await readFile(`${migrations}/029_bucket_execution_start.sql`, "utf8"),
+    );
     await installer.query(`BEGIN;
       CREATE ROLE berth_bucket_fixture_reader LOGIN NOINHERIT PASSWORD '${options.password}';
       CREATE ROLE berth_bucket_fixture_writer LOGIN NOINHERIT PASSWORD '${options.password}';
@@ -244,7 +247,7 @@ export async function bucketProvisioningFixture(
       GRANT SELECT ON berth_bucket.verification TO berth_bucket_fixture_reader, berth_bucket_fixture_writer;
       GRANT SELECT (operation, observed_at, provider_id) ON berth_bucket.verification TO
         berth_bucket_fixture_removal, berth_bucket_fixture_settlement;
-      GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_expires_at, evidence, reviewed_activity)
+      GRANT INSERT (id, tenancy, namespace, region, compartment, name, reviewed_at, expires_at, execution_starts_at, execution_expires_at, evidence, reviewed_activity)
         ON berth_bucket.plan TO berth_bucket_fixture_writer;
       GRANT INSERT (plan, tenancy, name) ON berth_bucket.operation TO berth_bucket_fixture_writer;
       GRANT INSERT (tenancy, id) ON berth_bucket.delivery TO berth_bucket_fixture_writer;

@@ -13,8 +13,8 @@
   }
 </div>
 @if (store.status() === "saved") {
-  <berth-setup-neon-panel />
-  <berth-setup-oci-panel />
+  <berth-setup-neon-panel (targetWrite)="readiness.targetWrite($event)" />
+  <berth-setup-oci-panel (targetWrite)="readiness.targetWrite($event)" />
 }
 @if (showStartSetup()) {
   <button mat-flat-button type="button" (click)="store.startSetup()" [disabled]="store.status() === 'saving'">
@@ -24,3 +24,6 @@
 @if (store.status() === "load-failed") {
   <button mat-flat-button type="button" (click)="store.loadDraft()">Try again</button>
 }
+<berth-setup-readiness-panel
+  [readiness]="readiness.result()" [pending]="readiness.pending()"
+  [checkDisabled]="readiness.checkDisabled()" [error]="readiness.error()" (check)="readiness.check()" />

@@ -4,5 +4,5 @@ export {
   bucketReviewPath,
   bucketVerificationPath,
   isBucketName,
-  readBucketReviewName,
+  readBucketReviewInput,
 } from "../../contracts/bucket-review-path.js";

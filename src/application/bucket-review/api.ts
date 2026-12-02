@@ -19,7 +19,7 @@ import {
   bucketCancellationPath,
   bucketReviewPath,
   bucketVerificationPath,
-  readBucketReviewName,
+  readBucketReviewInput,
 } from "../../../contracts/bucket-review-path.ts";
 import {
   type BucketTeardownPlan,
@@ -40,7 +40,7 @@ const tokenShape = /^[A-Za-z0-9_-]{32,128}$/;
 /** Admit a same-origin review and, when composed with the owner action, its explicit approval. */
 export function bucketReviewApi(
   token: string,
-  review: (name: string) => Promise<BucketPlanReview>,
+  review: (name: string, startsAt?: string) => Promise<BucketPlanReview>,
   approve?: (id: string) => Promise<BucketApproval | null>,
   cancel?: (operation: string) => Promise<boolean>,
   verify?: (instance: string) => Promise<BucketVerificationResult | null>,
@@ -209,10 +209,14 @@ export function bucketReviewApi(
           return unavailable();
         }
       }
-      const name = readBucketReviewName(url);
-      if (name === null) return reply({ error: "invalid-bucket-name" }, 400);
+      const input = readBucketReviewInput(url);
+      if (!input || (input.startsAt !== undefined && !approve))
+        return reply({ error: "invalid-bucket-name" }, 400);
+      const { name, startsAt } = input;
       try {
-        return reply(decodeBucketReview(await review(name), name));
+        return reply(
+          decodeBucketReview(await review(name, startsAt), name, startsAt),
+        );
       } catch {
         return unavailable();
       }

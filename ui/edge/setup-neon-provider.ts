@@ -1,3 +1,4 @@
+import { isSetupWriterHost } from "../../contracts/setup-readiness.js";
 import {
   boundedJson,
   discardBody,
@@ -147,5 +148,29 @@ export function neonProvider(
     return { project, branch };
   }
 
-  return { list, target };
+  /** Verify the selected branch's direct read-write endpoint without exposing a connection URL. */
+  async function writerHost(
+    projectId: string,
+    branchId: string,
+  ): Promise<string | null> {
+    const value = await get(
+      `/projects/${projectId}/branches/${branchId}/endpoints`,
+    );
+    if (!Array.isArray(value.endpoints)) {
+      throw new Error("Invalid Neon endpoints response");
+    }
+    const writers = value.endpoints
+      .map(neonRecord)
+      .filter((endpoint) => endpoint?.type === "read_write");
+    const writer = writers[0];
+    return writers.length === 1 &&
+      writer?.project_id === projectId &&
+      writer.branch_id === branchId &&
+      writer.disabled === false &&
+      isSetupWriterHost(writer.host)
+      ? writer.host
+      : null;
+  }
+
+  return { list, target, writerHost };
 }
