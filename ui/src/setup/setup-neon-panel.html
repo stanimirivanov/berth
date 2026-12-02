@@ -24,6 +24,12 @@
       }
     }
   </div>
+  @if (target()) {
+    <button mat-button type="button" (click)="store.changeTarget(!store.changing())"
+      [disabled]="store.pending()">
+      {{ store.changing() ? 'Keep current Neon target' : 'Change Neon target' }}
+    </button>
+  }
   <form (submit)="submitCredential($event, credential)">
     <label for="setup-neon-key">Neon API key</label>
     <p id="setup-neon-key-help">
@@ -34,7 +40,7 @@
     <input #credential id="setup-neon-key" type="password" maxlength="512" required
       aria-describedby="setup-neon-key-help" autocomplete="off" [disabled]="store.pending()">
     <button mat-flat-button type="submit" [disabled]="store.pending()">
-      {{ connection.state === 'unconnected' ? 'Connect Neon' : 'Reconnect Neon' }}
+      {{ store.changing() ? 'Find Neon targets' : connection.state === 'unconnected' ? 'Connect Neon' : 'Reconnect Neon' }}
     </button>
   </form>
   @if (projects().length) {
@@ -57,7 +63,7 @@
           }
         </select>
         <button mat-flat-button type="button" (click)="store.save()"
-          [disabled]="saveDisabled()">Save Neon branch</button>
+          [disabled]="saveDisabled()">{{ store.changing() ? 'Activate Neon branch' : 'Save Neon branch' }}</button>
       } @else if (showEmptyBranches()) {
         <p>No branches are available in this project.</p>
       }

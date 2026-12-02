@@ -40,16 +40,26 @@
       }
     }
   </div>
-  @if (connection.state !== "connected" && (connection.state !== "unavailable" || connection.reason !== "custody-unavailable")) {
+  @if (target() && (connection.state !== "unavailable" || connection.reason !== "custody-unavailable")) {
+    @if (store.mode() === "current") {
+      <button mat-button type="button" (click)="store.chooseMode('change')" [disabled]="store.pending()">Change OCI target</button>
+      @if (connection.state === "connected") {
+        <button mat-button type="button" (click)="store.chooseMode('rotate')" [disabled]="store.pending()">Rotate OCI key</button>
+      }
+    } @else {
+      <button mat-button type="button" (click)="store.chooseMode('current')" [disabled]="store.pending()">Keep current OCI target</button>
+    }
+  }
+  @if ((connection.state !== "connected" || store.mode() !== "current") && (connection.state !== "unavailable" || connection.reason !== "custody-unavailable")) {
     <form (submit)="submitCredential($event, tenancy, region, user, fingerprint, key)">
       <label for="setup-oci-tenancy">OCI tenancy OCID</label>
       <input #tenancy id="setup-oci-tenancy" maxlength="255" required autocomplete="off"
-        spellcheck="false" [value]="target()?.tenancy?.id ?? ''"
-        [readOnly]="target() !== null" [disabled]="store.pending()">
+        spellcheck="false" [value]="store.mode() === 'change' ? '' : target()?.tenancy?.id ?? ''"
+        [readOnly]="target() !== null && store.mode() !== 'change'" [disabled]="store.pending()">
       <label for="setup-oci-region">OCI home region</label>
       <input #region id="setup-oci-region" maxlength="32" required autocomplete="off"
-        spellcheck="false" [value]="target()?.region ?? ''"
-        [readOnly]="target() !== null" [disabled]="store.pending()">
+        spellcheck="false" [value]="store.mode() === 'change' ? '' : target()?.region ?? ''"
+        [readOnly]="target() !== null && store.mode() !== 'change'" [disabled]="store.pending()">
       <label for="setup-oci-user">OCI user OCID</label>
       <input #user id="setup-oci-user" maxlength="255" required autocomplete="off"
         spellcheck="false" [disabled]="store.pending()">
@@ -65,9 +75,22 @@
       <input #key id="setup-oci-key" type="file" accept=".pem" required
         aria-describedby="setup-oci-key-help" [disabled]="store.pending()">
       <button mat-flat-button type="submit" [disabled]="store.pending()">
-        {{ connection.state === 'unconnected' ? 'Connect OCI' : 'Reconnect OCI' }}
+        {{ store.mode() === 'change' ? 'Find OCI targets' : connection.state === 'unconnected' ? 'Connect OCI' : 'Reconnect OCI' }}
       </button>
     </form>
+  }
+  @if (store.candidate(); as candidate) {
+    <dl>
+      <dt>Candidate OCI tenancy</dt>
+      <dd>{{ candidate.scope.tenancy.name }}</dd>
+      <dt>Candidate OCI home region</dt>
+      <dd>{{ candidate.scope.region }}</dd>
+      <dt>Candidate Object Storage namespace</dt>
+      <dd>{{ candidate.scope.namespace }}</dd>
+    </dl>
+    @if (!candidate.moreCompartments && compartments().length === 0) {
+      <p role="status">No active compartments match the candidate selection.</p>
+    }
   }
   @if (compartments().length) {
     <div class="oci-compartment-fields">
@@ -80,21 +103,25 @@
         }
       </select>
       <button mat-flat-button type="button" (click)="store.save()"
-        [disabled]="store.pending() || !store.compartmentId()">Save OCI compartment</button>
+        [disabled]="store.pending() || !store.compartmentId()">
+        {{ store.mode() === 'change' ? 'Activate OCI compartment' : 'Save OCI compartment' }}
+      </button>
     </div>
   }
-  @if (connection.state === "choose" && (connection.moreCompartments || store.searchName())) {
-    <form (submit)="searchCompartments($event, compartmentName.value)">
-      <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
-      <input #compartmentName id="setup-oci-compartment-name" maxlength="100" required
-        autocomplete="off" spellcheck="false" [value]="store.searchName()" [disabled]="store.pending()">
-      <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
-      @if (store.searchName()) {
-        <button mat-button type="button" (click)="store.load()" [disabled]="store.pending()">
-          Show initial compartments
-        </button>
-      }
-    </form>
+  @if (choices(); as selection) {
+    @if (selection.state === "choose" && (selection.moreCompartments || store.searchName())) {
+      <form (submit)="searchCompartments($event, compartmentName.value)">
+        <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
+        <input #compartmentName id="setup-oci-compartment-name" maxlength="100" required
+          autocomplete="off" spellcheck="false" [value]="store.searchName()" [disabled]="store.pending()">
+        <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
+        @if (store.searchName()) {
+          <button mat-button type="button" (click)="store.search('')" [disabled]="store.pending()">
+            Show initial compartments
+          </button>
+        }
+      </form>
+    }
   }
 }
 @if (store.pending()) {

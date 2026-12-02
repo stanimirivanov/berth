@@ -75,3 +75,23 @@ export async function saveOciTarget(
   }
   return result.meta.changes === 1;
 }
+
+/** Retain updated OCI labels while the verified scope and its key stay current. */
+export async function refreshOciTarget(
+  db: SetupProviderDatabase,
+  prior: OciSnapshot,
+  ciphertext: string,
+  target: OciTarget,
+) {
+  const saved = JSON.stringify(target);
+  if (prior.saved === saved) return;
+  const result = await db
+    .prepare(`
+      UPDATE berth_setup_oci_target SET target = ? WHERE slot = 1 AND target = ?
+        AND (SELECT ciphertext FROM berth_setup_oci_credential WHERE slot = 1) = ?
+    `)
+    .bind(saved, prior.saved, ciphertext)
+    .run();
+  if (!result.success)
+    throw new Error("Could not refresh the OCI target label");
+}

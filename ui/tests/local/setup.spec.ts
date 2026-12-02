@@ -24,16 +24,19 @@ const browser = new URL("ui/browser/", artifact);
 const draftMigration = new URL("sql/setup-draft.sql", artifact);
 const neonMigration = new URL("sql/setup-neon.sql", artifact);
 const ociMigration = new URL("sql/setup-oci.sql", artifact);
+const targetMigration = new URL("sql/setup-target.sql", artifact);
 
 /** Enter the synthetic OCI signing key for a fresh connection. */
-async function enterOciCredential(page: Page) {
-  const { initial } = ociFixture;
-  await page
-    .getByLabel("OCI tenancy OCID", { exact: true })
-    .fill(initial.tenancyId);
-  await page
-    .getByLabel("OCI home region", { exact: true })
-    .fill(initial.region);
+async function enterOciCredential(page: Page, initial = ociFixture.initial) {
+  const tenancy = page.getByLabel("OCI tenancy OCID", { exact: true });
+  const region = page.getByLabel("OCI home region", { exact: true });
+  if (await tenancy.isEditable()) {
+    await tenancy.fill(initial.tenancyId);
+    await region.fill(initial.region);
+  } else {
+    await expect(tenancy).toHaveValue(initial.tenancyId);
+    await expect(region).toHaveValue(initial.region);
+  }
   await page.getByLabel("OCI user OCID", { exact: true }).fill(initial.userId);
   await page
     .getByLabel("OCI API key fingerprint", { exact: true })
@@ -46,7 +49,7 @@ async function enterOciCredential(page: Page) {
 }
 
 /** Mount the staged routes against a synthetic Access application and local SQLite. */
-async function serveSetup(seeded: boolean) {
+async function serveSetup(seeded: boolean, activation?: typeof fetch) {
   const [
     { onRequest: setupPage },
     { onRequest: setupApi },
@@ -67,7 +70,8 @@ async function serveSetup(seeded: boolean) {
     ":memory:",
     (await readFile(draftMigration, "utf8")) +
       (await readFile(neonMigration, "utf8")) +
-      (await readFile(ociMigration, "utf8")),
+      (await readFile(ociMigration, "utf8")) +
+      (await readFile(targetMigration, "utf8")),
   );
   if (seeded) {
     db.exec(
@@ -80,9 +84,25 @@ async function serveSetup(seeded: boolean) {
     BERTH_SETUP_CREDENTIAL_KEY: setupCredentialKey(),
     BERTH_SETUP_PAGES_ACCOUNT_ID: ociFixture.pages.accountId,
     BERTH_SETUP_PAGES_ORIGIN: ociFixture.pages.origin,
+    ...(activation && {
+      BERTH_SETUP_TARGET_ORIGIN: "https://managed.compute.example.neon.tech",
+      BERTH_SETUP_TARGET_TOKEN: "t".repeat(40),
+    }),
   };
   const neon = setupNeonProvider();
   const oci = setupOciProvider();
+  /** Intercept only the server-to-server managed activation call. */
+  const withActivation =
+    (provider: typeof fetch): typeof fetch =>
+    (target, options) => {
+      if (
+        activation &&
+        new URL(String(target)).pathname === "/api/setup-target"
+      ) {
+        return activation(target, options);
+      }
+      return provider(target, options);
+    };
   const policyFile = await readFile(new URL("_headers", browser), "utf8");
   const policy = /^ {2}Content-Security-Policy: (.+)$/m.exec(policyFile)?.[1];
   if (!policy) {
@@ -154,8 +174,8 @@ async function serveSetup(seeded: boolean) {
             : url.pathname === "/api/setup"
               ? await setupApi({ request, env }, setupPublicKeys)
               : ociRoute
-                ? await ociApi({ request, env }, oci.fetch)
-                : await neonApi({ request, env }, neon.fetch);
+                ? await ociApi({ request, env }, withActivation(oci.fetch))
+                : await neonApi({ request, env }, withActivation(neon.fetch));
         outgoing.writeHead(
           response.status,
           Object.fromEntries(response.headers),
@@ -280,6 +300,7 @@ test("the Setup artifact stages its browser route, API, and migration", async ()
     "sql/setup-draft.sql",
     "sql/setup-neon.sql",
     "sql/setup-oci.sql",
+    "sql/setup-target.sql",
     "ui/functions/api/setup/neon.ts",
     "ui/functions/api/setup/oci.ts",
   ]) {
@@ -530,6 +551,211 @@ test("the owner can search by exact OCI compartment name when the initial choice
     await expect(
       page.getByText(target.compartment.name, { exact: true }),
     ).toBeVisible();
+  } finally {
+    app.stop();
+  }
+});
+
+test("the owner keeps the current target while queued and unresolved work blocks a verified replacement", async ({
+  page,
+}) => {
+  let blocker: "active-operation" | "unresolved-write" | undefined;
+  let authority = "a".repeat(64);
+  let revision: string | null = null;
+  const app = await serveSetup(true, async (target, options) => {
+    const url = new URL(String(target));
+    expect(url.origin).toBe("https://managed.compute.example.neon.tech");
+    expect(new Headers(options?.headers).get("authorization")).toBe(
+      `Bearer ${"t".repeat(40)}`,
+    );
+    if (options?.method === "GET") {
+      return Response.json({
+        authority,
+        revision: url.searchParams.get("provider") === "neon" ? revision : null,
+      });
+    }
+    expect(options?.method).toBe("PUT");
+    const candidate = JSON.parse(String(options?.body)) as {
+      provider: string;
+      previous: string | null;
+      revision: string;
+    };
+    expect(candidate).toEqual({
+      provider: "neon",
+      authority,
+      previous: revision,
+      revision: expect.any(String),
+    });
+    if (blocker) {
+      return Response.json({ kind: blocker });
+    }
+    revision = candidate.revision;
+    return Response.json({ error: "unavailable" }, { status: 503 });
+  });
+  const neon = page
+    .getByRole("heading", { name: "Neon connection" })
+    .locator("..");
+  const key = page.getByLabel("Neon API key", { exact: true });
+  const selectProject = page.getByLabel("Neon project", { exact: true });
+  const selectBranch = page.getByLabel("Neon branch", { exact: true });
+  const activate = page.getByRole("button", { name: "Activate Neon branch" });
+
+  /** Prepare a branch using the current key supplied to the replacement form. */
+  async function prepare(credential: string) {
+    await page.getByRole("button", { name: "Change Neon target" }).click();
+    await key.fill(credential);
+    await page.getByRole("button", { name: "Find Neon targets" }).click();
+    await selectProject.selectOption({ label: neonFixture.project.name });
+    await selectBranch.selectOption({ label: neonFixture.main.name });
+  }
+
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await key.fill(neonFixture.initial);
+    await page.getByRole("button", { name: "Connect Neon" }).click();
+    await selectProject.selectOption({ label: neonFixture.project.name });
+    await selectBranch.selectOption({ label: neonFixture.branch.name });
+    await page.getByRole("button", { name: "Save Neon branch" }).click();
+    await expect(neon.locator("dd").last()).toHaveText(neonFixture.branch.name);
+
+    blocker = "active-operation";
+    await prepare(neonFixture.initial);
+    await activate.click();
+    await expect(neon.getByRole("alert")).toContainText(
+      "operation is still active",
+    );
+    await expect(neon.locator("dd").last()).toHaveText(neonFixture.branch.name);
+    await page
+      .getByRole("button", { name: "Keep current Neon target" })
+      .click();
+
+    app.neon.branchName = "Renamed trial branch";
+    await page.reload();
+    await expect(neon.locator("dd").last()).toHaveText("Renamed trial branch");
+    app.neon.revoked = true;
+    await page.reload();
+    await expect(neon.locator("dd").last()).toHaveText("Renamed trial branch");
+    await key.fill(neonFixture.replacement);
+    await page.getByRole("button", { name: "Reconnect Neon" }).click();
+    await expect(
+      neon.getByText("Neon branch saved and access verified."),
+    ).toBeVisible();
+    await expect(neon.locator("dd").last()).toHaveText("Renamed trial branch");
+
+    blocker = "unresolved-write";
+    await prepare(neonFixture.replacement);
+    await activate.click();
+    await expect(neon.getByRole("alert")).toContainText(
+      "provider write still needs reconciliation",
+    );
+    await expect(neon.locator("dd").last()).toHaveText("Renamed trial branch");
+
+    blocker = undefined;
+    await activate.click();
+    await expect(neon.getByRole("alert")).toContainText(
+      "could not verify the operation state",
+    );
+    await expect(neon.locator("dd").last()).toHaveText("Renamed trial branch");
+    await page.reload();
+    await expect(
+      neon.getByText(neonFixture.main.name, { exact: true }),
+    ).toBeVisible();
+    await expect(
+      neon.getByText("Renamed trial branch", { exact: true }),
+    ).toHaveCount(0);
+
+    const activeRevision = revision;
+    authority = "b".repeat(64);
+    revision = null;
+    await page.reload();
+    await expect(neon.getByRole("alert")).toContainText(
+      "could not verify the operation state",
+    );
+    await expect(neon.locator("dd")).toHaveCount(0);
+
+    authority = "a".repeat(64);
+    revision = activeRevision;
+    await page.reload();
+    await expect(neon.locator("dd").last()).toHaveText(neonFixture.main.name);
+  } finally {
+    app.stop();
+  }
+});
+
+test("the owner can rotate the active OCI key and activate a separately verified compartment", async ({
+  page,
+}) => {
+  let revision: string | null = null;
+  const authority = "a".repeat(64);
+  const app = await serveSetup(true, async (target, options) => {
+    const url = new URL(String(target));
+    if (options?.method === "GET") {
+      return Response.json({
+        authority,
+        revision: url.searchParams.get("provider") === "oci" ? revision : null,
+      });
+    }
+    expect(options?.method).toBe("PUT");
+    const candidate = JSON.parse(String(options?.body)) as {
+      provider: string;
+      previous: string | null;
+      revision: string;
+    };
+    expect(candidate).toEqual({
+      provider: "oci",
+      authority,
+      previous: revision,
+      revision: expect.any(String),
+    });
+    revision = candidate.revision;
+    return Response.json({ kind: "activated" });
+  });
+  const oci = page
+    .getByRole("heading", { name: "OCI connection" })
+    .locator("..");
+  const currentCompartment = oci.locator("dl").first().locator("dd").last();
+  const { target, otherCompartment, replacement } = ociFixture;
+  const saved = oci.getByText("OCI compartment saved and access verified.");
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await enterOciCredential(page);
+    await page.getByRole("button", { name: "Connect OCI" }).click();
+    await page
+      .getByLabel("OCI compartment", { exact: true })
+      .selectOption({ label: target.compartment.name });
+    await page.getByRole("button", { name: "Save OCI compartment" }).click();
+    await expect(saved).toBeVisible();
+
+    await page.getByRole("button", { name: "Rotate OCI key" }).click();
+    await enterOciCredential(page, replacement);
+    await page.getByRole("button", { name: "Reconnect OCI" }).click();
+    await expect(
+      page.getByRole("button", { name: "Rotate OCI key" }),
+    ).toBeVisible();
+    app.oci.revoked = true;
+    await page.reload();
+    await expect(saved).toBeVisible();
+    await expect(currentCompartment).toHaveText(target.compartment.name);
+
+    await page.getByRole("button", { name: "Change OCI target" }).click();
+    await enterOciCredential(page, replacement);
+    await page.getByRole("button", { name: "Find OCI targets" }).click();
+    await page
+      .getByLabel("OCI compartment", { exact: true })
+      .selectOption({ label: otherCompartment.name });
+    await expect(currentCompartment).toHaveText(target.compartment.name);
+    await page
+      .getByRole("button", { name: "Activate OCI compartment" })
+      .click();
+    await expect(currentCompartment).toHaveText(otherCompartment.name);
+    await page.reload();
+    await expect(currentCompartment).toHaveText(otherCompartment.name);
   } finally {
     app.stop();
   }

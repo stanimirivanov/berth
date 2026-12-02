@@ -33,11 +33,13 @@ const runtimePackages = {
   "src/storage/postgres/bucket-verification.ts": [],
   "src/storage/postgres/bucket-teardown.ts": [],
   "src/storage/postgres/managed-bucket-database.ts": [],
+  "src/storage/postgres/setup-target.ts": [],
   "src/managed-bucket/bindings.ts": [],
   "src/managed-bucket/evidence.ts": [],
   "src/managed-bucket/host.ts": [],
   "src/managed-bucket/index.ts": [],
   "src/managed-bucket/owner-intake.ts": [],
+  "src/managed-bucket/setup-target.ts": ["node:crypto"],
   "src/application/bucket-review/api.ts": ["node:crypto"],
   "src/application/bucket-review/contract.ts": [],
   "src/application/bucket-review/review.ts": [],
@@ -158,6 +160,7 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "contracts/bucket-name-refresh.ts",
     "contracts/bucket-review-path.ts",
     "contracts/bucket-teardown.ts",
+    "contracts/setup-target.ts",
     "src/application/bucket-name-refresh/refresh.ts",
     "src/application/bucket-provisioning/provisioning.ts",
     "src/application/bucket-provisioning/retry.ts",
@@ -170,12 +173,23 @@ const applicationImports = /** @type {Record<string, readonly string[]>} */ ({
     "src/application/retry/api.ts",
     "src/managed-bucket/bindings.ts",
     "src/managed-bucket/evidence.ts",
+    "src/managed-bucket/setup-target.ts",
     "src/providers/oci/bucket-name-refresh.ts",
     "src/providers/oci/client.ts",
     "src/providers/oci/managed-bucket.ts",
     "src/providers/oci/managed-teardown.ts",
     "src/providers/oci/storage-evidence.ts",
     "src/storage/postgres/bucket-provisioning.ts",
+    "src/storage/postgres/managed-bucket-database.ts",
+    "src/storage/postgres/setup-target.ts",
+  ],
+  "src/managed-bucket/setup-target.ts": [
+    "contracts/setup-target.ts",
+    "src/http/bounded-json.ts",
+    "src/storage/postgres/setup-target.ts",
+  ],
+  "src/storage/postgres/setup-target.ts": [
+    "contracts/setup-target.ts",
     "src/storage/postgres/managed-bucket-database.ts",
   ],
   "src/managed-bucket/bindings.ts": [
@@ -485,6 +499,7 @@ const wireDependencies = /** @type {Record<string, readonly string[]>} */ ({
   "contracts/inventory.ts": ["contracts/history-fields.js"],
   "contracts/oci-storage.ts": [],
   "contracts/retry-timing.ts": ["contracts/history-fields.js"],
+  "contracts/setup-target.ts": [],
   "ui/contracts/d1-fixture.ts": [
     "contracts/history-fields.js",
     "ui/contracts/history-fields.js",
@@ -500,7 +515,7 @@ const wireReexports = /** @type {Record<string, string>} */ ({
   "ui/contracts/oci-storage.ts": "contracts/oci-storage.js",
 });
 const webSource =
-  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-name-refresh|bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing)\.ts$)/;
+  /^(?:ui\/(?:src|edge|functions|contracts|tests\/fixture-pages)\/|contracts\/(?:bucket-name-refresh|bucket-review(?:-path)?|bucket-teardown|history-fields|inventory|oci-(?:bucket-identity|storage)|retry-timing|setup-target)\.ts$)/;
 const serverSource =
   /^(?:(?:src|scripts|tools|ui\/(?:edge|functions|tests\/fixture-pages))(?:\/|$)|neon(?:\.[jt]s)?$)/;
 const declarationFile = /\.d\.[cm]?ts$/;

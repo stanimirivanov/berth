@@ -36,6 +36,7 @@ export const managedFixtureOrigin =
   "https://berthbucket241.compute.aws.neon.tech";
 export const managedFixtureRead = "managed-read-fixture-only".repeat(2);
 export const managedFixtureAction = "managed-action-fixture-only".repeat(2);
+export const managedFixtureSetupTarget = "managed-setup-target-fixture-only";
 export const managedFixtureTrigger = "managed-schedule-fixture";
 export const managedFixtureScope = fixtureBucketScope;
 const scope = managedFixtureScope;
@@ -336,7 +337,7 @@ export async function managedHostingFixture(includeLegacy = false) {
   async function clean() {
     await admin.query("RESET ROLE");
     await admin.query(
-      "DROP SCHEMA berth_request_activity, berth_bucket, berth_oci_allowances CASCADE",
+      "DROP SCHEMA berth_setup_control, berth_request_activity, berth_bucket, berth_oci_allowances CASCADE",
     );
     await admin.query(
       `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles, importerRole].join(", ")}`,
@@ -419,6 +420,7 @@ export async function managedHostingFixture(includeLegacy = false) {
       "025_managed_bucket_name_refresh_access",
       "026_managed_name_refresh_eligibility",
       "027_managed_request_activity",
+      "028_setup_target_activation",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }
@@ -492,6 +494,8 @@ export async function managedHostingFixture(includeLegacy = false) {
     BERTH_MANAGED_ACTION_TOKEN: managedFixtureAction,
     BERTH_MANAGED_RETRY_OWNER_CREDENTIAL: fixtureRetryOwner,
     BERTH_MANAGED_TRIGGER_ID: managedFixtureTrigger,
+    BERTH_SETUP_TARGET_TOKEN: managedFixtureSetupTarget,
+    BERTH_SETUP_TARGET_DATABASE_URL: url(managedBucketRoles.activation),
     BERTH_MANAGED_READ_DATABASE_URL: url(managedBucketRoles.read),
     BERTH_MANAGED_WRITE_DATABASE_URL: url(managedBucketRoles.write),
     BERTH_MANAGED_SETTLEMENT_DATABASE_URL: url(managedBucketRoles.settlement),

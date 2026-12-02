@@ -21,7 +21,8 @@ function openSetup() {
   const { db, binding } = setupDatabase(
     ":memory:",
     readFileSync("sql/setup-draft.sql", "utf8") +
-      readFileSync("sql/setup-neon.sql", "utf8"),
+      readFileSync("sql/setup-neon.sql", "utf8") +
+      readFileSync("sql/setup-target.sql", "utf8"),
   );
   const env = {
     ...setupAccessBindings,
@@ -370,5 +371,33 @@ test("Neon Setup denies signed-out and cross-origin credential submissions befor
       upstream,
     );
     assert.equal(response.status, expected);
+  }
+});
+
+test("owner Setup retains the verified Neon label after access to the renamed branch is lost", async () => {
+  const { db, request, provider } = openSetup();
+  try {
+    assert.equal((await request("POST", { credential })).status, 200);
+    assert.equal(
+      (await request("PUT", { projectId: project.id, branchId: branch.id }))
+        .status,
+      200,
+    );
+    provider.branchName = "Renamed trial branch";
+    const target = {
+      project,
+      branch: { ...branch, name: "Renamed trial branch" },
+    };
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "connected", target },
+    });
+    provider.revoked = true;
+    assert.deepEqual(await request(), {
+      status: 200,
+      body: { state: "reconnect", target },
+    });
+  } finally {
+    db.close();
   }
 });

@@ -35,9 +35,10 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
 4. Create a dedicated D1 database once, apply the
    [Setup draft schema](../../sql/setup-draft.sql),
    [Neon Setup migration](../../sql/setup-neon.sql) and
-   [OCI Setup migration](../../sql/setup-oci.sql), and bind it as
-   `BERTH_SETUP_DB` in production. Apply the OCI migration to an existing Setup
-   database before publishing the first release with OCI Setup. These SQL
+   [OCI Setup migration](../../sql/setup-oci.sql) and
+   [target activation migration](../../sql/setup-target.sql), and bind it as
+   `BERTH_SETUP_DB` in production. Apply new Setup migrations to the existing
+   database before publishing a release that uses them. These SQL
    files can be applied again and preserve existing rows. Keep the database ID and
    binding across releases and rollbacks. The release checks that binding and
    reads the saved draft through the authenticated Setup API. The release
@@ -47,8 +48,7 @@ failure and recovery tests. [GitHub release events](https://docs.github.com/en/a
    named `BERTH_SETUP_CREDENTIAL_KEY` containing a base64-encoded random 32-byte
    key. Generate it once, save a copy in the owner's private secret manager and
    keep the same key across deployments. Berth uses AES-256-GCM with separate
-   Neon and OCI contexts and stores each credential separately from its
-   selected scope. If the encryption key is lost, install a new one and
+   Neon and OCI contexts and keeps credential ciphertext on the server. If the encryption key is lost, install a new one and
    reconnect each provider with a valid credential for the saved scope.
    [Pages secrets](https://developers.cloudflare.com/pages/functions/bindings/#secrets)
 6. Set **Deployment branches and tags** to **Selected branches and tags** for
@@ -75,7 +75,27 @@ Setup database. Substitute its name for `OWNER_SETUP_DATABASE`.
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-draft.sql
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-neon.sql
 pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-oci.sql
+pnpm dlx wrangler@4.168.0 d1 execute OWNER_SETUP_DATABASE --remote --file=sql/setup-target.sql
 ```
+
+To allow changing an existing target, configure the [managed operation ledger
+bridge](managed-bucket-hosting.md#setup-target-activation) first. Set the Pages
+production variable `BERTH_SETUP_TARGET_ORIGIN` to that managed Neon Function's
+canonical HTTPS origin and set `BERTH_SETUP_TARGET_TOKEN` as a secret matching
+the managed Function binding. Keep the origin and ledger identity across releases.
+The first selection enrolls a target in Setup independently of the managed
+runtime. Current-target reconnect works without the bridge before a ledger is
+bound. Connecting Setup readiness to managed operation reviews is tracked in
+[#275](https://github.com/stanimirivanov/berth/issues/275). Once bound, Setup uses the ledger to find the active target on every
+request and fails closed if the ledger is unavailable or changes identity.
+
+Use **Change Neon target** or **Change OCI target** to verify separate credentials
+and select a replacement. If an operation is active or a provider write still
+needs reconciliation, the current target stays available for reconnect or key
+rotation. Retry activation after the work settles. On an uncertain activation
+response, reload Setup to see which target the ledger published. Keep both stores
+when rolling back. After publishing a target revision, use a rollback release
+that can resolve the ledger's revision pointer.
 
 In the Neon Console, open the organization that owns the project. Under
 **Settings > API keys**, create a project-scoped API key for the project. Neon

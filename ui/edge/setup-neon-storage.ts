@@ -83,3 +83,36 @@ export async function saveNeonTarget(
   if (!result.success) throw new Error("Could not save Neon target");
   return result.meta.changes === 1;
 }
+
+/** Retain verified names while the selected identities and the encrypted key stay current. */
+export async function refreshNeonTarget(
+  db: SetupProviderDatabase,
+  prior: NeonTarget,
+  ciphertext: string,
+  verified: NeonTarget,
+) {
+  if (
+    prior.project.name === verified.project.name &&
+    prior.branch.name === verified.branch.name
+  )
+    return;
+  const result = await db
+    .prepare(`
+      UPDATE berth_setup_neon_target SET project_name = ?, branch_name = ?
+      WHERE slot = 1 AND project_id = ? AND branch_id = ?
+        AND project_name = ? AND branch_name = ?
+        AND (SELECT ciphertext FROM berth_setup_neon_credential WHERE slot = 1) = ?
+    `)
+    .bind(
+      verified.project.name,
+      verified.branch.name,
+      prior.project.id,
+      prior.branch.id,
+      prior.project.name,
+      prior.branch.name,
+      ciphertext,
+    )
+    .run();
+  if (!result.success)
+    throw new Error("Could not refresh the Neon target label");
+}

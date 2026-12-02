@@ -39,8 +39,12 @@ export class SetupOciPanel implements OnInit {
       : "";
   });
 
+  protected readonly choices = computed(
+    () => this.store.candidate() ?? this.store.connection(),
+  );
+
   protected readonly compartments = computed(() => {
-    const connection = this.store.connection();
+    const connection = this.choices();
     if (connection?.state !== "choose") {
       return [];
     }

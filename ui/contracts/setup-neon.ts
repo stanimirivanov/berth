@@ -13,7 +13,7 @@ export interface NeonTarget {
 /** The Neon step state. Credential material is never part of this contract. */
 export type NeonSetup =
   | { state: "unconnected" }
-  | { state: "choose"; projects: NeonResource[] }
+  | { state: "choose"; projects: NeonResource[]; draft?: string }
   | { state: "connected"; target: NeonTarget }
   | { state: "reconnect" | "unavailable"; target: NeonTarget | null };
 
@@ -43,4 +43,12 @@ export function neonResource(value: unknown): NeonResource | undefined {
     return { id: resource.id, name: resource.name };
   }
   return undefined;
+}
+
+/** Decode a saved target using both provider resource identities. */
+export function neonTarget(value: unknown): NeonTarget | undefined {
+  const raw = neonRecord(value);
+  const project = neonResource(raw?.project);
+  const branch = neonResource(raw?.branch);
+  return project && branch ? { project, branch } : undefined;
 }

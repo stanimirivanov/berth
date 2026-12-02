@@ -14,7 +14,8 @@ import { ociFixture, setupOciProvider } from "./fixtures/setup-oci.ts";
 function openSetup() {
   const { db, binding } = setupDatabase(
     ":memory:",
-    readFileSync("sql/setup-oci.sql", "utf8"),
+    readFileSync("sql/setup-oci.sql", "utf8") +
+      readFileSync("sql/setup-target.sql", "utf8"),
   );
   const { pages } = ociFixture;
   const env: Parameters<typeof onRequest>[0]["env"] = {

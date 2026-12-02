@@ -28,8 +28,8 @@ export class SetupNeonPanel implements OnInit {
   });
 
   protected readonly projects = computed(() => {
-    const connection = this.store.connection();
-    return connection?.state === "choose" ? connection.projects : [];
+    const choices = this.store.candidate() ?? this.store.connection();
+    return choices?.state === "choose" ? choices.projects : [];
   });
 
   protected readonly saveDisabled = computed(

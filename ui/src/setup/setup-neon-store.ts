@@ -7,10 +7,13 @@ import {
   readNeonSetup,
   saveNeonBranch,
 } from "./setup-neon-data-access";
+import { setupTargetMessage } from "./setup-target-message";
 
 /** Keep visible Neon status and in-progress selections for this visit only. */
 interface NeonViewState {
   connection: NeonSetup | null;
+  candidate: Extract<NeonSetup, { state: "choose" }> | null;
+  changing: boolean;
   projectId: string;
   branchId: string;
   branches: NeonResource[];
@@ -20,6 +23,8 @@ interface NeonViewState {
 
 const initialState: NeonViewState = {
   connection: null,
+  candidate: null,
+  changing: false,
   projectId: "",
   branchId: "",
   branches: [],
@@ -29,7 +34,9 @@ const initialState: NeonViewState = {
 
 /** Map the public Setup errors to instructions for the owner. */
 function errorMessage(error: unknown) {
-  switch (error instanceof NeonSetupRequestError ? error.reason : undefined) {
+  const reason =
+    error instanceof NeonSetupRequestError ? error.reason : undefined;
+  switch (reason) {
     case "unauthorized":
       return "Owner sign-in required. Reload Setup to sign in again.";
     case "credential-rejected":
@@ -43,7 +50,9 @@ function errorMessage(error: unknown) {
     case "invalid-request":
       return "Check the Neon API key or selection and try again.";
     default:
-      return "Could not reach Neon Setup. Try again.";
+      return (
+        setupTargetMessage(reason) ?? "Could not reach Neon Setup. Try again."
+      );
   }
 }
 
@@ -60,7 +69,15 @@ export const SetupNeonStore = signalStore(
       try {
         await action();
       } catch (error) {
-        patchState(store, { error: errorMessage(error) });
+        const message = errorMessage(error);
+        if (
+          error instanceof NeonSetupRequestError &&
+          error.reason === "unauthorized"
+        ) {
+          patchState(store, { ...initialState, error: message });
+        } else {
+          patchState(store, { error: message });
+        }
       } finally {
         patchState(store, { pending: false });
       }
@@ -70,6 +87,8 @@ export const SetupNeonStore = signalStore(
     function setConnection(connection: NeonSetup) {
       patchState(store, {
         connection,
+        candidate: null,
+        changing: false,
         projectId: "",
         branchId: "",
         branches: [],
@@ -83,14 +102,43 @@ export const SetupNeonStore = signalStore(
       },
       /** Verify a key and reload the verified projects or saved target. */
       async connect(credential: string) {
-        await run(async () => setConnection(await connectNeon(credential)));
+        await run(async () => {
+          const changing = store.changing();
+          const state = await connectNeon(credential, changing);
+          if (changing && state.state === "choose" && state.draft) {
+            patchState(store, {
+              candidate: state,
+              projectId: "",
+              branchId: "",
+              branches: [],
+            });
+          } else {
+            setConnection(state);
+          }
+        });
+      },
+      /** Toggle replacement preparation without modifying the current connection. */
+      changeTarget(changing: boolean) {
+        patchState(store, {
+          changing,
+          candidate: null,
+          projectId: "",
+          branchId: "",
+          branches: [],
+          error: "",
+        });
       },
       /** Clear the prior branch selection and fetch options for the chosen project. */
       async selectProject(projectId: string) {
         await run(async () => {
           patchState(store, { projectId, branchId: "", branches: [] });
           if (projectId) {
-            patchState(store, { branches: await readNeonBranches(projectId) });
+            patchState(store, {
+              branches: await readNeonBranches(
+                projectId,
+                store.candidate()?.draft,
+              ),
+            });
           }
         });
       },
@@ -104,7 +152,13 @@ export const SetupNeonStore = signalStore(
         const branchId = store.branchId();
         if (projectId && branchId) {
           await run(async () =>
-            setConnection(await saveNeonBranch(projectId, branchId)),
+            setConnection(
+              await saveNeonBranch(
+                projectId,
+                branchId,
+                store.candidate()?.draft,
+              ),
+            ),
           );
         }
       },

@@ -58,6 +58,7 @@ export type OciSetup = { pages: SetupPages } & (
       scope: OciScope;
       compartments: OciResource[];
       moreCompartments: boolean;
+      draft?: string;
     }
   | { state: "connected"; target: OciTarget }
   | {

@@ -1,9 +1,12 @@
+import { isSetupTargetRevision } from "../../../../contracts/setup-target.js";
 import {
   isSetupOciCompartmentName,
   type OciCredential,
   type OciSetup,
+  type OciTarget,
   ociRecord,
   ociResource,
+  ociTarget,
   setupPages,
 } from "../../../contracts/setup-oci.js";
 import {
@@ -18,6 +21,7 @@ import {
 import { ociCredential } from "../../../edge/setup-oci-signing.js";
 import {
   readOciSetup,
+  refreshOciTarget,
   saveOciCredential,
   saveOciTarget,
 } from "../../../edge/setup-oci-storage.js";
@@ -27,9 +31,14 @@ import {
   readSetupRequestJson,
   setupJsonResponse as reply,
 } from "../../../edge/setup-request.js";
+import {
+  type SetupTargetBindings,
+  SetupTargetUnavailable,
+  setupTargetActivation,
+} from "../../../edge/setup-target.js";
 
 /** Bind OCI Setup to the verified owner deployment and its private credential store. */
-interface OciBindings extends SetupAccessBindings {
+interface OciBindings extends SetupAccessBindings, SetupTargetBindings {
   BERTH_SETUP_DB?: SetupProviderDatabase;
   BERTH_SETUP_CREDENTIAL_KEY?: string;
   BERTH_SETUP_PAGES_ACCOUNT_ID?: string;
@@ -55,11 +64,14 @@ export async function onRequest(
     return reply({ error: "forbidden" }, 403);
   }
   const name = url.searchParams.get("name");
+  const requestedDraft = url.searchParams.get("draft");
   if (
     url.search &&
     (method !== "GET" ||
-      url.searchParams.size !== 1 ||
-      !isSetupOciCompartmentName(name))
+      url.searchParams.size !==
+        Number(name !== null) + Number(requestedDraft !== null) ||
+      (name !== null && !isSetupOciCompartmentName(name)) ||
+      (requestedDraft !== null && !isSetupTargetRevision(requestedDraft)))
   ) {
     return reply({ error: "invalid-request" }, 400);
   }
@@ -86,13 +98,21 @@ export async function onRequest(
       return reply({ error: "invalid-request" }, body.errorStatus);
     }
     input = ociRecord(body.value);
-    if (!input || Object.keys(input).length !== 1) {
+    if (
+      !input ||
+      Object.keys(input).length !==
+        (method === "PUT" && "draft" in input ? 2 : 1)
+    ) {
       return reply({ error: "invalid-request" }, 400);
     }
   }
 
   try {
-    const snapshot = await readOciSetup(db);
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
+    const activation = setupTargetActivation(db, env, "oci", signal, upstream);
+    const revision = await activation.current();
+    const activated = revision && (await activation.read(revision, ociTarget));
+    const snapshot = activated || (await readOciSetup(db));
     const { ciphertext, target } = snapshot;
     const vault = await setupCredentialVault(
       env.BERTH_SETUP_CREDENTIAL_KEY,
@@ -108,43 +128,78 @@ export async function onRequest(
           } satisfies OciSetup)
         : reply({ error: "custody-unavailable" }, 503);
     }
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
-    /** Keep the saved identities authoritative even when a replacement key is supplied. */
+    /** Discover a candidate scope without modifying the saved key or compartment. */
+    const choices = async (
+      credential: OciCredential,
+      draft?: string,
+    ): Promise<OciSetup> => {
+      const client = await ociProvider(credential, signal, upstream);
+      return {
+        state: "choose",
+        pages,
+        scope: await client.scope(),
+        ...(await client.compartments(name ?? undefined)),
+        ...(draft && { draft }),
+      };
+    };
+    /** Verify replacement keys against every part of the current identity. */
     const status = async (credential: OciCredential): Promise<OciSetup> => {
-      if (target && credential.tenancyId !== target.tenancy.id) {
+      if (!target) return choices(credential);
+      if (credential.tenancyId !== target.tenancy.id) {
         throw new OciAccessError("tenancy-inaccessible");
       }
-      if (target && credential.region !== target.region) {
+      if (credential.region !== target.region) {
         throw new OciAccessError("home-region-mismatch");
       }
       const provider = await ociProvider(credential, signal, upstream);
       const scope = await provider.scope();
-      if (target) {
-        if (scope.namespace !== target.namespace) {
-          throw new OciAccessError("namespace-mismatch");
-        }
-        return {
-          state: "connected",
-          pages,
-          target: await provider.target(scope, target.compartment.id),
-        };
+      if (scope.namespace !== target.namespace) {
+        throw new OciAccessError("namespace-mismatch");
       }
       return {
-        state: "choose",
+        state: "connected",
         pages,
-        scope,
-        ...(await provider.compartments(name ?? undefined)),
+        target: await provider.target(scope, target.compartment.id),
       };
+    };
+    /** Update labels or key custody on the same verified scope. */
+    const refresh = async (verified: OciTarget, sealed: string) => {
+      if (revision && activated) {
+        return activation.refresh(revision, activated, sealed, verified);
+      }
+      if (
+        sealed !== ciphertext &&
+        !(await saveOciCredential(db, snapshot, sealed))
+      )
+        return false;
+      if (target) await refreshOciTarget(db, snapshot, sealed, verified);
+      return true;
     };
 
     if (method === "POST") {
-      const credential = ociCredential(input?.credential);
+      const preparing = input && "candidateCredential" in input;
+      const credential = ociCredential(
+        preparing ? input?.candidateCredential : input?.credential,
+      );
       if (!credential) {
         return reply({ error: "invalid-request" }, 400);
       }
+      if (preparing) {
+        if (!target) return reply({ error: "setup-changed" }, 409);
+        const candidate = await choices(credential);
+        const draft = await activation.prepare(
+          revision,
+          await vault.seal(JSON.stringify(credential)),
+        );
+        return reply({ ...candidate, draft });
+      }
       const connected = await status(credential);
       const sealed = await vault.seal(JSON.stringify(credential));
-      return (await saveOciCredential(db, snapshot, sealed))
+      return (
+        connected.state === "connected"
+          ? await refresh(connected.target, sealed)
+          : await saveOciCredential(db, snapshot, sealed)
+      )
         ? reply(connected)
         : reply({ error: "setup-changed" }, 409);
     }
@@ -153,9 +208,15 @@ export async function onRequest(
       return reply({ state: "unconnected", pages } satisfies OciSetup);
     }
 
-    const credential = ciphertext
+    const draft =
+      method === "PUT" ? input?.draft : (requestedDraft ?? undefined);
+    if (draft !== undefined && !isSetupTargetRevision(draft)) {
+      return reply({ error: "invalid-request" }, 400);
+    }
+    const sealed = draft ? await activation.draft(draft, revision) : ciphertext;
+    const credential = sealed
       ? await vault
-          .open(ciphertext)
+          .open(sealed)
           .then((value) => ociCredential(JSON.parse(value)))
           .catch(() => undefined)
       : undefined;
@@ -170,7 +231,7 @@ export async function onRequest(
       ) {
         return reply({ error: "invalid-request" }, 400);
       }
-      if (target || !ciphertext || !credential) {
+      if (Boolean(target) !== Boolean(draft) || !sealed || !credential) {
         return reply({ error: "setup-changed" }, 409);
       }
       const provider = await ociProvider(credential, signal, upstream);
@@ -183,12 +244,36 @@ export async function onRequest(
       if (verified.compartment.name !== compartment.name) {
         throw new OciAccessError("target-inaccessible");
       }
-      return (await saveOciTarget(db, ciphertext, verified))
-        ? reply({
-            state: "connected",
-            pages,
-            target: verified,
-          } satisfies OciSetup)
+      const connected = {
+        state: "connected",
+        pages,
+        target: verified,
+      } satisfies OciSetup;
+      if (!target) {
+        return (await saveOciTarget(db, sealed, verified))
+          ? reply(connected)
+          : reply({ error: "setup-changed" }, 409);
+      }
+      if (
+        target.tenancy.id === verified.tenancy.id &&
+        target.region === verified.region &&
+        target.namespace === verified.namespace &&
+        target.compartment.id === verified.compartment.id
+      ) {
+        return (await refresh(verified, sealed))
+          ? reply(connected)
+          : reply({ error: "setup-changed" }, 409);
+      }
+      if (!draft) return reply({ error: "setup-changed" }, 409);
+      const kind = await activation.activate(revision, draft, sealed, verified);
+      return kind === "activated"
+        ? reply(connected)
+        : reply({ error: kind }, 409);
+    }
+
+    if (draft) {
+      return target && credential
+        ? reply(await choices(credential, draft))
         : reply({ error: "setup-changed" }, 409);
     }
 
@@ -201,7 +286,17 @@ export async function onRequest(
       } satisfies OciSetup);
     }
     try {
-      return reply(await status(credential));
+      const connected = await status(credential);
+      if (
+        target &&
+        ciphertext &&
+        connected.state === "connected" &&
+        (target.tenancy.name !== connected.target.tenancy.name ||
+          target.compartment.name !== connected.target.compartment.name)
+      ) {
+        await refresh(connected.target, ciphertext);
+      }
+      return reply(connected);
     } catch (error) {
       return reply(
         error instanceof OciAccessError
@@ -222,6 +317,14 @@ export async function onRequest(
   } catch (error) {
     return error instanceof OciAccessError
       ? reply({ error: error.reason }, 422)
-      : reply({ error: "unavailable" }, 503);
+      : reply(
+          {
+            error:
+              error instanceof SetupTargetUnavailable
+                ? "activation-unavailable"
+                : "unavailable",
+          },
+          503,
+        );
   }
 }

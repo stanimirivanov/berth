@@ -45,7 +45,9 @@ export const ociFixture = {
     userId,
     fingerprint: replacementFingerprint,
     region,
-    privateKey: replacement.privateKey.export({ format: "pem", type: "pkcs8" }),
+    privateKey: replacement.privateKey
+      .export({ format: "pem", type: "pkcs8" })
+      .toString(),
   },
   target: { tenancy, region, namespace, compartment },
   otherCompartment,
@@ -168,6 +170,12 @@ export function setupOciProvider() {
             [{ ...otherCompartment, compartmentId: tenancy.id }],
             { headers: { "opc-next-page": "next+page=" } },
           );
+        case `${identity}/compartments/${otherCompartment.id}`:
+          return Response.json({
+            ...otherCompartment,
+            compartmentId: tenancy.id,
+            lifecycleState: "ACTIVE",
+          });
         case `${identity}/compartments/${compartment.id}`:
           if (fixture.compartmentAvailable) {
             return Response.json({
@@ -181,7 +189,11 @@ export function setupOciProvider() {
             { status: 404 },
           );
         case `${storage}/n/${fixture.namespace}/b`:
-          assert.equal(url.searchParams.get("compartmentId"), compartment.id);
+          assert.ok(
+            [compartment.id, otherCompartment.id].includes(
+              url.searchParams.get("compartmentId") ?? "",
+            ),
+          );
           assert.equal(url.searchParams.get("limit"), "1");
           assert.equal(url.searchParams.size, 2);
           return Response.json([]);

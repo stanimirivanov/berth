@@ -1,3 +1,4 @@
+import { isSetupTargetRevision } from "../../../contracts/setup-target";
 import {
   isOciAccessReason,
   type OciCredential,
@@ -34,7 +35,8 @@ function state(value: Record<string, unknown> | undefined): OciSetup {
       if (
         scope &&
         compartments?.every((item) => item !== undefined) &&
-        typeof value.moreCompartments === "boolean"
+        typeof value.moreCompartments === "boolean" &&
+        (value.draft === undefined || isSetupTargetRevision(value.draft))
       ) {
         return {
           state: "choose",
@@ -42,6 +44,7 @@ function state(value: Record<string, unknown> | undefined): OciSetup {
           scope,
           compartments,
           moreCompartments: value.moreCompartments,
+          ...(value.draft && { draft: value.draft }),
         };
       }
       break;
@@ -71,9 +74,9 @@ function state(value: Record<string, unknown> | undefined): OciSetup {
 async function requestOci(
   method: "GET" | "POST" | "PUT",
   input?: object,
-  name?: string,
+  query = new URLSearchParams(),
 ) {
-  const search = name === undefined ? "" : `?${new URLSearchParams({ name })}`;
+  const search = query.size ? `?${query}` : "";
   const response = await fetch(`/api/setup/oci${search}`, {
     method,
     credentials: "same-origin",
@@ -101,16 +104,23 @@ async function requestOci(
 }
 
 /** Restore the selected OCI scope or read the current compartment choices. */
-export function readOciSetup(name?: string) {
-  return requestOci("GET", undefined, name);
+export function readOciSetup(name?: string, draft?: string) {
+  return requestOci(
+    "GET",
+    undefined,
+    new URLSearchParams({ ...(name && { name }), ...(draft && { draft }) }),
+  );
 }
 
 /** Verify and save API signing credentials for the selected scope. */
-export function connectOci(credential: OciCredential) {
-  return requestOci("POST", { credential });
+export function connectOci(credential: OciCredential, changing: boolean) {
+  return requestOci(
+    "POST",
+    changing ? { candidateCredential: credential } : { credential },
+  );
 }
 
 /** Save a compartment confirmed by scoped provider reads. */
-export function saveOciCompartment(compartment: OciResource) {
-  return requestOci("PUT", { compartment });
+export function saveOciCompartment(compartment: OciResource, draft?: string) {
+  return requestOci("PUT", { compartment, ...(draft && { draft }) });
 }
