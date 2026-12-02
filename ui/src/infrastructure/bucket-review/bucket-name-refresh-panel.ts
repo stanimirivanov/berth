@@ -4,7 +4,6 @@ import {
   Component,
   computed,
   inject,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButtonModule } from "@angular/material/button";
 import type { NameRefreshGap } from "../../../contracts/bucket-name-refresh";
@@ -42,9 +41,7 @@ const reasonMessage: Record<NameRefreshGap, string> = {
   selector: "berth-bucket-name-refresh-panel",
   imports: [DatePipe, MatButtonModule],
   templateUrl: "./bucket-name-refresh-panel.html",
-  styleUrl: "./bucket-name-refresh-panel.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
 })
 export class BucketNameRefreshPanel {
   protected readonly store = inject(BucketNameRefreshStore);

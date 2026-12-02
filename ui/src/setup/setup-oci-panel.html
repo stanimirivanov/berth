@@ -47,7 +47,7 @@
       }
     }
   </div>
-  @if (target() && (connection.state !== "unavailable" || connection.reason !== "custody-unavailable")) {
+  @if (showTargetActions()) {
     @if (store.mode() === "current") {
       <button mat-button type="button" (click)="store.chooseMode('change')" [disabled]="store.pending()">Change OCI target</button>
       @if (connection.state === "connected") {
@@ -58,7 +58,7 @@
     }
     <p><a href="/setup#help-change-target">Help changing the OCI target</a></p>
   }
-  @if ((connection.state !== "connected" || store.mode() !== "current") && (connection.state !== "unavailable" || connection.reason !== "custody-unavailable")) {
+  @if (showCredentialForm()) {
     <form (submit)="submitCredential($event, tenancy, region, user, fingerprint, key)">
       <label for="setup-oci-tenancy">OCI tenancy OCID</label>
       <p id="setup-oci-tenancy-help">
@@ -66,16 +66,16 @@
         <a href="{{ ociCredentialHelp() }}">Help finding the OCI tenancy OCID</a>
       </p>
       <input #tenancy id="setup-oci-tenancy" aria-describedby="setup-oci-tenancy-help" maxlength="255" required autocomplete="off"
-        spellcheck="false" [value]="store.mode() === 'change' ? '' : target()?.tenancy?.id ?? ''"
-        [readOnly]="target() !== null && store.mode() !== 'change'" [disabled]="store.pending()">
+        spellcheck="false" [value]="credentialTarget()?.tenancy.id ?? ''"
+        [readOnly]="credentialTarget() !== null" [disabled]="store.pending()">
       <label for="setup-oci-region">OCI home region</label>
       <p id="setup-oci-region-help">
         Enter the tenancy's home region identifier.
         <a href="{{ ociCredentialHelp() }}">Help finding the OCI home region</a>
       </p>
       <input #region id="setup-oci-region" aria-describedby="setup-oci-region-help" maxlength="32" required autocomplete="off"
-        spellcheck="false" [value]="store.mode() === 'change' ? '' : target()?.region ?? ''"
-        [readOnly]="target() !== null && store.mode() !== 'change'" [disabled]="store.pending()">
+        spellcheck="false" [value]="credentialTarget()?.region ?? ''"
+        [readOnly]="credentialTarget() !== null" [disabled]="store.pending()">
       <label for="setup-oci-user">OCI user OCID</label>
       <p id="setup-oci-user-help">
         Copy the OCID of the signing user whose API key is registered with OCI.
@@ -136,24 +136,22 @@
       </button>
     </div>
   }
-  @if (choices(); as selection) {
-    @if (selection.state === "choose" && (selection.moreCompartments || store.searchName())) {
-      <form (submit)="searchCompartments($event, compartmentName.value)">
-        <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
-        <p id="setup-oci-compartment-name-help">
-          Enter the exact compartment name shown in the OCI Console.
-          <a href="/setup#help-select-oci">Help finding an OCI compartment</a>
-        </p>
-        <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-compartment-name-help" maxlength="100" required
-          autocomplete="off" spellcheck="false" [value]="store.searchName()" [disabled]="store.pending()">
-        <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
-        @if (store.searchName()) {
-          <button mat-button type="button" (click)="store.search('')" [disabled]="store.pending()">
-            Show initial compartments
-          </button>
-        }
-      </form>
-    }
+  @if (showCompartmentSearch()) {
+    <form (submit)="searchCompartments($event, compartmentName.value)">
+      <label for="setup-oci-compartment-name">Exact OCI compartment name</label>
+      <p id="setup-oci-compartment-name-help">
+        Enter the exact compartment name shown in the OCI Console.
+        <a href="/setup#help-select-oci">Help finding an OCI compartment</a>
+      </p>
+      <input #compartmentName id="setup-oci-compartment-name" aria-describedby="setup-oci-compartment-name-help" maxlength="100" required
+        autocomplete="off" spellcheck="false" [value]="store.searchName()" [disabled]="store.pending()">
+      <button mat-button type="submit" [disabled]="store.pending()">Find OCI compartment</button>
+      @if (store.searchName()) {
+        <button mat-button type="button" (click)="store.search('')" [disabled]="store.pending()">
+          Show initial compartments
+        </button>
+      }
+    </form>
   }
 }
 @if (store.pending()) {

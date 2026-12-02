@@ -6,7 +6,6 @@ import {
   inject,
   signal,
   untracked,
-  ViewEncapsulation,
 } from "@angular/core";
 import { toSignal } from "@angular/core/rxjs-interop";
 import { MatButtonModule } from "@angular/material/button";
@@ -51,8 +50,6 @@ import { UsageStore } from "./usage-store";
   providers: [OciStorageStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./infrastructure.html",
-  styleUrl: "./infrastructure.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class Infrastructure {
   protected readonly owner = inject(OWNER_SESSION);

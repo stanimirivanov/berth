@@ -5,7 +5,6 @@ import {
   inject,
   type OnInit,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
 import { SetupNeonStore } from "./setup-neon-store";
@@ -16,12 +15,11 @@ import { SetupNeonStore } from "./setup-neon-store";
   imports: [MatButton],
   providers: [SetupNeonStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
   templateUrl: "./setup-neon-panel.html",
-  styleUrl: "./setup-neon-panel.css",
 })
 export class SetupNeonPanel implements OnInit {
   protected readonly store = inject(SetupNeonStore);
+  readonly targetWrite = output<boolean>();
 
   protected readonly target = computed(() => {
     const connection = this.store.connection();
@@ -55,8 +53,6 @@ export class SetupNeonPanel implements OnInit {
       this.store.error() !== null ||
       this.store.connection()?.state === "unavailable",
   );
-
-  readonly targetWrite = output<boolean>();
 
   /** Retire an earlier readiness check while a saved provider target may change. */
   private async write(action: () => Promise<void>) {

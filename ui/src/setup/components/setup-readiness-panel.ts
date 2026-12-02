@@ -4,13 +4,12 @@ import {
   computed,
   input,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
 import type {
   SetupCreationReadiness,
   SetupReadiness,
-} from "../../contracts/setup-readiness";
+} from "../../../contracts/setup-readiness";
 
 /** Pair each creation state with the owner step that can move it forward. */
 const guidance: Record<
@@ -77,9 +76,7 @@ const guidance: Record<
   selector: "berth-setup-readiness-panel",
   imports: [MatButton],
   templateUrl: "./setup-readiness-panel.html",
-  styleUrl: "./setup-readiness-panel.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
 })
 export class SetupReadinessPanel {
   readonly readiness = input.required<SetupReadiness | null>();

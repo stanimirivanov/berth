@@ -7,7 +7,6 @@ import {
   inject,
   input,
   untracked,
-  ViewEncapsulation,
 } from "@angular/core";
 import { toSignal } from "@angular/core/rxjs-interop";
 import { MatButtonModule } from "@angular/material/button";
@@ -23,8 +22,6 @@ import { D1FixtureStore } from "./d1-fixture-store";
   providers: [D1FixtureStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./d1-fixture-panel.html",
-  styleUrl: "./d1-fixture-panel.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class D1FixturePanel {
   private readonly owner = inject(OWNER_SESSION);

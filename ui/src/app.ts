@@ -1,8 +1,4 @@
-import {
-  ChangeDetectionStrategy,
-  Component,
-  ViewEncapsulation,
-} from "@angular/core";
+import { ChangeDetectionStrategy, Component } from "@angular/core";
 import { RouterLink, RouterLinkActive, RouterOutlet } from "@angular/router";
 import { appCapabilities } from "./app-capabilities";
 import { showSetup } from "./app-routes";
@@ -49,8 +45,6 @@ import {
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./app.html",
-  styleUrl: "./app.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class App {
   protected readonly capabilities = appCapabilities;

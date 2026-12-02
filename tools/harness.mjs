@@ -1322,7 +1322,12 @@ export function checkRepository() {
       /^ui\/tests\/local\/.*\.ts$/.test(name) ||
       (webSource.test(name) && /\.(?:[cm]?[jt]s|tsx|jsx)$/.test(name))
     ) {
-      if (privatePath(name) || !lstatSync(name).isFile())
+      const source = privatePath(name)
+        ? null
+        : lstatSync(name, { throwIfNoEntry: false });
+      // The source inventory follows the working tree while a move is unstaged.
+      if (source === undefined && indexed.includes(name)) continue;
+      if (!source?.isFile())
         throw Error(
           "source-inventory: private or unsupported source entry; inspect locally.",
         );

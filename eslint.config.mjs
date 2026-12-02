@@ -32,6 +32,10 @@ export default [
   },
   {
     files: ["ui/src/**/*.ts", "ui/tests/**/*.ts", "ui/*.ts"],
-    rules: { curly: ["error", "all"], "one-var": ["error", "never"] },
+    rules: {
+      curly: ["error", "all"],
+      eqeqeq: ["error", "always", { null: "ignore" }],
+      "one-var": ["error", "never"],
+    },
   },
 ];

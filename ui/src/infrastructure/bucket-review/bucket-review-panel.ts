@@ -7,7 +7,6 @@ import {
   input,
   output,
   signal,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButtonModule } from "@angular/material/button";
 import { MatCard } from "@angular/material/card";
@@ -67,14 +66,15 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
   providers: [BucketReviewStore, BucketNameRefreshStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./bucket-review-panel.html",
-  styleUrl: "./bucket-review-panel.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class BucketReviewPanel {
   protected readonly store = inject(BucketReviewStore);
   protected readonly refreshPending = refreshEnabled
     ? inject(BucketNameRefreshStore).pending
     : () => false;
+  readonly currentMatch = input.required<InventoryInstance | null>();
+  readonly matchedInstance = output<InventoryInstance | null>();
+
   protected readonly refreshEnabled = refreshEnabled;
   protected readonly scheduleAvailable = signal(false);
   protected readonly name = signal("");
@@ -102,9 +102,6 @@ export class BucketReviewPanel {
     }
     return alerts;
   });
-
-  readonly currentMatch = input.required<InventoryInstance | null>();
-  readonly matchedInstance = output<InventoryInstance | null>();
 
   /** Invalidate a plan when the exact entered name changes. */
   protected update(value: string) {

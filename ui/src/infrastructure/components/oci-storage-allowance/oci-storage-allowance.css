@@ -17,14 +17,14 @@ berth-oci-storage-allowance {
   #oci-collection-status:empty {
     margin: 0;
   }
-  dt {
+  .oci-storage-panel > section > dl > dt {
     font-weight: 600;
   }
-  .oci-storage-warning {
+  .oci-storage-panel > section > .oci-storage-warning {
     background: var(--warn);
     padding: 0.5rem 0.75rem;
   }
-  dd {
+  .oci-storage-panel > section > dl > dd {
     margin: 0 0 0.25rem;
   }
 }

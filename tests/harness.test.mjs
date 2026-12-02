@@ -1,6 +1,48 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { analyze, privatePath } from "../tools/harness.mjs";
+
+test("the source inventory checks unstaged moves and rejects symlinks", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "berth-source-inventory-"));
+  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  execFileSync("git", ["init", "--quiet"], { cwd });
+  const old = "ui/src/setup/old-panel.ts";
+  const moved = "ui/src/setup/components/old-panel.ts";
+  mkdirSync(join(cwd, "ui/src/setup/components"), { recursive: true });
+  writeFileSync(join(cwd, old), "export const value = true;\n");
+  execFileSync("git", ["add", "--", old], { cwd });
+  renameSync(join(cwd, old), join(cwd, moved));
+
+  const harness = fileURLToPath(
+    new URL("../tools/harness.mjs", import.meta.url),
+  );
+  const check = () =>
+    spawnSync(process.execPath, [harness], { cwd, encoding: "utf8" });
+
+  const valid = check();
+  assert.equal(valid.status, 0, valid.stderr);
+  writeFileSync(join(cwd, moved), 'import "../../../edge/proxy";\n');
+  const invalid = check();
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /old-panel\.ts:1 \[architecture\]/);
+  writeFileSync(join(cwd, moved), "export const value = true;\n");
+  symlinkSync(join(cwd, moved), join(cwd, old));
+  const symlink = check();
+  assert.equal(symlink.status, 1);
+  assert.match(symlink.stderr, /^harness-input:/);
+});
 
 test("documentation gate requires prose on contracts and nontrivial helpers", () => {
   for (const text of [

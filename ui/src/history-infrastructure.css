@@ -1,0 +1,6 @@
+@import "./infrastructure/infrastructure.css";
+@import "./infrastructure/components/hosting-usage/hosting-usage.css";
+@import "./infrastructure/components/inventory-instance/inventory-instance.css";
+@import "./infrastructure/components/oci-storage-allowance/oci-storage-allowance.css";
+@import "./infrastructure/components/oci-owner-evidence/oci-owner-evidence.css";
+@import "./operation-history/operation-history.css";

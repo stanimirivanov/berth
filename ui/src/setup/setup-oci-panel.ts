@@ -5,7 +5,6 @@ import {
   inject,
   type OnInit,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
 import { ociSetupErrorMessage, SetupOciStore } from "./setup-oci-store";
@@ -16,20 +15,44 @@ import { ociSetupErrorMessage, SetupOciStore } from "./setup-oci-store";
   imports: [MatButton],
   providers: [SetupOciStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
   templateUrl: "./setup-oci-panel.html",
-  styleUrl: "./setup-oci-panel.css",
 })
 export class SetupOciPanel implements OnInit {
   protected readonly store = inject(SetupOciStore);
+  readonly targetWrite = output<boolean>();
 
   protected readonly target = computed(() => {
     const connection = this.store.connection();
     return connection && "target" in connection ? connection.target : null;
   });
 
+  private readonly custodyUnavailable = computed(() => {
+    const connection = this.store.connection();
+    return (
+      connection?.state === "unavailable" &&
+      connection.reason === "custody-unavailable"
+    );
+  });
+
+  protected readonly showTargetActions = computed(
+    () => this.target() !== null && !this.custodyUnavailable(),
+  );
+
+  protected readonly showCredentialForm = computed(() => {
+    const connection = this.store.connection();
+    return (
+      connection !== null &&
+      !this.custodyUnavailable() &&
+      (connection.state !== "connected" || this.store.mode() !== "current")
+    );
+  });
+
+  protected readonly credentialTarget = computed(() =>
+    this.store.mode() === "change" ? null : this.target(),
+  );
+
   protected readonly ociCredentialHelp = computed(() =>
-    this.target() && this.store.mode() !== "change"
+    this.credentialTarget()
       ? "/setup#help-reconnect-oci"
       : "/setup#help-connect-oci",
   );
@@ -46,9 +69,17 @@ export class SetupOciPanel implements OnInit {
       : "";
   });
 
-  protected readonly choices = computed(
+  private readonly choices = computed(
     () => this.store.candidate() ?? this.store.connection(),
   );
+
+  protected readonly showCompartmentSearch = computed(() => {
+    const selection = this.choices();
+    return (
+      selection?.state === "choose" &&
+      (selection.moreCompartments || this.store.searchName() !== "")
+    );
+  });
 
   protected readonly compartments = computed(() => {
     const connection = this.choices();
@@ -70,8 +101,6 @@ export class SetupOciPanel implements OnInit {
       this.store.error() !== null ||
       this.store.connection()?.state === "unavailable",
   );
-
-  readonly targetWrite = output<boolean>();
 
   /** Retire an earlier readiness check while a saved provider target may change. */
   private async write(action: () => Promise<void>) {

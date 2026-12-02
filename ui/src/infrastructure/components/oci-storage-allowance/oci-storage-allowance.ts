@@ -5,7 +5,6 @@ import {
   computed,
   input,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import { MatButtonModule } from "@angular/material/button";
 import {
@@ -78,8 +77,6 @@ function monthlyReasonMessage(
   imports: [DatePipe, DecimalPipe, MatButtonModule, OciOwnerEvidence],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./oci-storage-allowance.html",
-  styleUrl: "./oci-storage-allowance.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class OciStorageAllowance {
   readonly snapshot = input.required<StorageSnapshot | null>();

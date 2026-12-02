@@ -248,6 +248,20 @@ test("the production CSP allows compiled component CSS and blocks unlisted inlin
     "border-top-width",
     "1px",
   );
+  const appStyles = await page.evaluate(() =>
+    ["berth-app", "berth-infrastructure", "berth-operation-history"].map(
+      (selector) =>
+        Array.from(document.styleSheets)
+          .filter((sheet) =>
+            Array.from(sheet.cssRules).some((rule) =>
+              rule.cssText.startsWith(`${selector} `),
+            ),
+          )
+          .map((sheet) => sheet.href && new URL(sheet.href).origin),
+    ),
+  );
+  const origin = new URL(page.url()).origin;
+  expect(appStyles).toEqual([[origin], [origin], [origin]]);
   const blocked = await page.evaluate(async () => {
     const violation = new Promise<string>((resolve) => {
       document.addEventListener(

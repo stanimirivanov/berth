@@ -31,9 +31,10 @@ docs/harness-failures.md       sanitized failures and controls
 
 Use the [Google TypeScript style guide](https://google.github.io/styleguide/tsguide.html)
 for TypeScript changes. Use ES modules, mark type-only imports and exports,
-prefer `const`, and keep one variable per declaration. Follow Berth's Biome
-formatting, including its quote style, the ESLint rules, and the
-[declaration documentation contract](docs/comment-quality.md).
+prefer `const`, and keep one variable per declaration. Berth's Biome formatter
+uses double quotes for TypeScript strings and imports, and also governs
+indentation and wrapping. Follow the [declaration documentation contract](docs/comment-quality.md)
+for useful comments on exported declarations and nontrivial helpers.
 
 Use explicit `.ts` extensions in relative imports and re-exports of backend
 TypeScript source, including scripts and tests. The compiler rewrites them to
@@ -44,9 +45,11 @@ TypeScript source paths.
 For `ui/src/`, also follow the [Angular style guide](https://angular.dev/style-guide).
 Group related files by feature. Keep bootstrap in `main.ts` and keep each
 component's TypeScript, HTML template and CSS together as matching hyphenated
-basenames. Use `templateUrl` and `styleUrl`. Keep dependencies and fields
-above component methods, use `protected` for template-only members, and move
-complex template expressions into the component's presentation logic.
+basenames. Match the class name to the basename and reference the HTML with
+`templateUrl: "./name.html"`. Put injected dependencies and Angular fields
+above methods. Mark signal inputs, outputs, models and queries `readonly`, use
+`protected` for template-only members, and move complex template conditions
+into named presentation state.
 
 Prefer the pinned [Angular CLI generator](https://angular.dev/cli/generate)
 when creating components, services, directives, pipes, guards and other Angular
@@ -58,21 +61,26 @@ scaffold with `--dry-run`, for example:
 pnpm --dir ui exec ng generate component usage-summary --path src/infrastructure --dry-run
 ```
 
-Review the generated files against the component conventions below. Keep
-`styleUrl` and set `encapsulation: ViewEncapsulation.None`.
+Review the scaffold's location and basename. Remove the generated `styleUrl`
+and include the CSS through the static stylesheet entry for the relevant build.
 
-Scope component selectors under the owning host element. Use
-`ViewEncapsulation.None` so the renderer keeps those selectors stable for the
-build-time CSP hashes. Keep Angular's default CSS variable namespace and use
-`ui/src/styles.css` for shared tokens and defaults.
+Scope component CSS selectors to the owning host element. Angular bundles
+app-owned component CSS into same-origin stylesheets through the entries in
+`ui/angular.json`. Keep the colocated CSS sibling even when a component has
+no rules. `ui/src/styles.css` imports the app shell and defines shared tokens
+and defaults. History and Infrastructure share `history-infrastructure.css`.
+Action-enabled builds also load `owner-actions.css`. The dedicated Setup and
+D1 fixture builds load their own feature CSS. Add new styles to the entry for
+the builds that render the component.
 
-`pnpm build:ui` hashes decoded CSS from the pinned Angular AOT browser chunks,
-including lazy chunks, after applying the default CSS variable substitution.
-It adds the hashes to `style-src` in the published Pages `_headers` file.
-Review and test this extraction when updating Angular. The build rejects
-unsupported recognized style definitions and a header line beyond the Pages
-limit. The preview reads the same generated policy. Chromium verifies that
-the approved styles apply and unlisted inline styles are blocked.
+The published Pages `style-src` allows the same-origin bundles. Angular
+Material still inserts its own runtime styles. `pnpm build:ui` extracts their
+CSS from the pinned Angular AOT browser chunks, including lazy chunks, applies
+Angular's default CSS variable substitution and adds the hashes to `_headers`.
+The build rejects unsupported recognized style definitions and a header line
+beyond the Pages limit. Review and test that extraction when updating Angular.
+The preview reads the generated policy. Chromium verifies that approved styles
+apply and the browser blocks unlisted inline styles.
 [Angular CSP guidance](https://angular.dev/best-practices/security#configure-styles-for-static-hosting)
 · [Pages header rules](https://developers.cloudflare.com/pages/configuration/headers/)
 
@@ -83,18 +91,25 @@ probe injects a style element outside the generated policy. Verify any new
 Material control in the production build before relying on it.
 [Material qualification](docs/research/angular-material-pages-csp.md)
 
-`pnpm lint` checks TypeScript module syntax, type-only imports and exports,
-constant declarations, and unsupported constructs such as namespaces and
-const enums. UI TypeScript also requires braces and one variable per
-declaration. `pnpm lint:angular` checks Berth selector naming, dependency
-injection, standalone components, signal and lifecycle conventions, and
-template control flow, strict equality and type escapes. The component
-layout rule requires matching class and file names, relative references to
-sibling HTML and CSS, and the encapsulation setting required by the hash
-build. Inline template and style metadata are rejected.
+| Check | Scope and enforced rules |
+| --- | --- |
+| Biome through `pnpm lint` | Formats and lints the TypeScript inputs in the backend, UI, Pages and contracts. TypeScript uses ES modules, type-only imports and exports, and `const` for bindings that do not change. Biome rejects `var`, namespaces and `const enum`. |
+| ESLint through `pnpm lint:ui` | Requires braces, one variable per declaration, and strict equality in `ui/src`, UI tests, and top-level UI TypeScript. Literal `null` comparisons may check for both `null` and `undefined`. |
+| Angular ESLint through `pnpm lint:angular` | Checks `ui/src` for Berth component and directive selectors, `inject()` and injection placement, standalone and OnPush components, host and signal APIs, readonly signal inputs, outputs, models and queries, and lifecycle interfaces and hooks. Templates use modern control flow, direct class and style bindings, and strict equality. `$any()` is rejected. |
+| Berth rules through `pnpm lint:angular` | Checks matching class and colocated TypeScript, HTML and CSS basenames, and a literal relative `templateUrl`. Rejects `template`, `styles`, `styleUrl`, and `styleUrls` component metadata. Component and directive fields precede methods and accessors. `bootstrapApplication` is imported in `ui/src/main.ts`. |
 
-Review feature placement, template complexity, member visibility, selector
-scope and CLI scaffold choice during code review.
+Angular CLI 22.3.0, Angular ESLint 22.8.0, and the template parser are pinned
+in `ui/` with TypeScript 6.0.3. The root TypeScript 7.0.2 compiler and existing
+Babel-based ESLint parser also run independently. `pnpm lint` runs these checks
+and CI enforces them through `pnpm check`. `tests/angular-style.test.mjs`
+exercises passing and failing examples through the configured linters.
+
+Review feature ownership and component responsibilities, the choice and
+placement of CLI scaffolds, template complexity, meaningful names, and narrow
+public APIs. Check that template-only members are `protected`, Angular values
+are `readonly`, and the owning host scopes CSS included in the static build.
+Review assertions against runtime validation and check that JSDoc explains
+behavior, boundaries, or units the types do not convey.
 
 ## Application architecture
 
@@ -155,8 +170,9 @@ in `contracts/`. Inventory reuses the neutral History ID and timestamp rules.
 The web re-exports resolve to the shared sources in development. Read-only staging
 copies the contracts into the standalone Pages root.
 The graph uses the repository source inventory for local relative imports and
-explicit type syntax to distinguish erased edges. Builds still verify package
-resolution and bundling.
+explicit type syntax to distinguish erased edges. The inventory follows an
+unstaged move to its new path and rejects symlinks. Builds still verify
+package resolution and bundling.
 
 New src owners fail until registered. This is not proof of purity: ambient fetch,
 indirect loader aliases and behavior inside dependencies require tests/review.

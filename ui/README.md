@@ -32,8 +32,9 @@ that file when serving HTML. Follow the
 [read-only release runbook](../docs/trial/read-only-release.md) for Pages packaging.
 
 The history access form and loading indicators use pinned Angular Material.
-The build links the theme as same-origin CSS and hashes runtime component
-styles. Material motion is disabled for the static CSP. Keep the visible
+The build links the theme and Berth component CSS as same-origin stylesheets.
+It hashes the runtime CSS emitted by Material. Material motion is disabled
+for the static CSP. Keep the visible
 loading text alongside progress.
 [Material qualification](../docs/research/angular-material-pages-csp.md)
 

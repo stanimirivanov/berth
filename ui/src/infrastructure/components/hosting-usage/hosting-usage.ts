@@ -5,7 +5,6 @@ import {
   computed,
   input,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import type { HostingUsageRow } from "../../hosting-usage-model";
 
@@ -20,9 +19,7 @@ interface UsageGroup {
   selector: "berth-hosting-usage",
   imports: [DatePipe, DecimalPipe],
   templateUrl: "./hosting-usage.html",
-  styleUrl: "./hosting-usage.css",
   changeDetection: ChangeDetectionStrategy.OnPush,
-  encapsulation: ViewEncapsulation.None,
 })
 export class HostingUsage {
   readonly verified = input.required<boolean>();

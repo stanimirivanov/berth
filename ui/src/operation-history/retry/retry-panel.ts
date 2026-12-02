@@ -7,7 +7,6 @@ import {
   ElementRef,
   inject,
   input,
-  ViewEncapsulation,
   viewChild,
 } from "@angular/core";
 import { MatButtonModule } from "@angular/material/button";
@@ -36,8 +35,6 @@ import { RetryStore } from "./retry-store";
   providers: [RetryStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./retry-panel.html",
-  styleUrl: "./retry-panel.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class RetryPanel {
   static readonly enabled = true;

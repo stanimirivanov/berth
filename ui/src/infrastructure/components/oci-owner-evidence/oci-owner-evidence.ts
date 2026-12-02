@@ -5,7 +5,6 @@ import {
   computed,
   input,
   output,
-  ViewEncapsulation,
 } from "@angular/core";
 import {
   monthlyAllowance,
@@ -55,8 +54,6 @@ const staleMessage = {
   imports: [DatePipe, DecimalPipe],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: "./oci-owner-evidence.html",
-  styleUrl: "./oci-owner-evidence.css",
-  encapsulation: ViewEncapsulation.None,
 })
 export class OciOwnerEvidence {
   readonly meter = input.required<OwnerMeter>();
