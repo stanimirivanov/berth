@@ -31,20 +31,34 @@ export interface SetupPages {
   origin: string;
 }
 
+const accessReasons = [
+  "credential-rejected",
+  "credential-unavailable",
+  "custody-unavailable",
+  "tenancy-inaccessible",
+  "home-region-mismatch",
+  "namespace-mismatch",
+  "target-inaccessible",
+  "provider-unavailable",
+] as const;
+
 /** Redacted reasons Setup can surface without returning provider diagnostics. */
-export type OciAccessReason =
-  | "credential-rejected"
-  | "credential-unavailable"
-  | "tenancy-inaccessible"
-  | "home-region-mismatch"
-  | "namespace-mismatch"
-  | "target-inaccessible"
-  | "provider-unavailable";
+export type OciAccessReason = (typeof accessReasons)[number];
+
+/** Admit only the access reasons declared in the public OCI Setup contract. */
+export function isOciAccessReason(value: unknown): value is OciAccessReason {
+  return accessReasons.some((reason) => reason === value);
+}
 
 /** The OCI Setup response includes scope and release metadata only. */
 export type OciSetup = { pages: SetupPages } & (
   | { state: "unconnected" }
-  | { state: "choose"; scope: OciScope; compartments: OciResource[] }
+  | {
+      state: "choose";
+      scope: OciScope;
+      compartments: OciResource[];
+      moreCompartments: boolean;
+    }
   | { state: "connected"; target: OciTarget }
   | {
       state: "reconnect" | "unavailable";
@@ -84,6 +98,11 @@ export function isSetupOciRegion(value: unknown): value is string {
 /** Accept an Object Storage namespace that is safe as one path segment. */
 export function isSetupOciNamespace(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,62}$/i.test(value);
+}
+
+/** Restrict exact-name searches to OCI's compartment name format. */
+export function isSetupOciCompartmentName(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(value);
 }
 
 /** Project a verified name and identity from an untrusted OCI response. */

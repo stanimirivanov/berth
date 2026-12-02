@@ -65,6 +65,12 @@ export class SetupOciPanel implements OnInit {
     void this.store.load();
   }
 
+  /** Search the authenticated OCI listing without submitting the credential form. */
+  protected searchCompartments(event: Event, name: string) {
+    event.preventDefault();
+    void this.store.search(name.trim());
+  }
+
   /** Read the selected PEM once and clear the file field before sending it. */
   protected async submitCredential(
     event: Event,

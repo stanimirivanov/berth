@@ -8,11 +8,11 @@ const tenancy = {
 };
 const compartment = {
   id: "ocid1.compartment.oc1..aaabexample",
-  name: "Managed storage",
+  name: "Managed-Storage",
 };
 const otherCompartment = {
   id: "ocid1.compartment.oc1..aaacexample",
-  name: "Other storage",
+  name: "other_storage",
 };
 const region = "eu-frankfurt-1";
 const namespace = "syntheticnamespace";
@@ -96,6 +96,7 @@ export function setupOciProvider() {
     requests,
     revoked: false,
     compartmentAvailable: true,
+    largeCompartmentList: false,
     homeRegion: region,
     namespace,
     fetch: (async (input, init): Promise<Response> => {
@@ -131,6 +132,28 @@ export function setupOciProvider() {
           assert.equal(url.searchParams.get("compartmentIdInSubtree"), "true");
           assert.equal(url.searchParams.get("lifecycleState"), "ACTIVE");
           assert.equal(url.searchParams.get("limit"), "100");
+          if (url.searchParams.has("name")) {
+            const name = url.searchParams.get("name");
+            return Response.json(
+              [compartment, otherCompartment]
+                .filter((entry) => entry.name === name)
+                .map((entry) => ({ ...entry, lifecycleState: "ACTIVE" })),
+            );
+          }
+          if (fixture.largeCompartmentList) {
+            const page = url.searchParams.get("page");
+            const index =
+              page === null ? 0 : Number(/^limited\+(\d+)=$/.exec(page)?.[1]);
+            assert.ok(Number.isInteger(index) && index >= 0);
+            if (index === 10) {
+              return Response.json([
+                { ...compartment, lifecycleState: "ACTIVE" },
+              ]);
+            }
+            return Response.json(index === 0 ? [otherCompartment] : [], {
+              headers: { "opc-next-page": `limited+${index + 1}=` },
+            });
+          }
           if (url.searchParams.has("page")) {
             assert.equal(url.searchParams.get("page"), "next+page=");
             return Response.json([

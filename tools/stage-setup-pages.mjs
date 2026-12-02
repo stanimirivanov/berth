@@ -33,6 +33,7 @@ function stage() {
     "ui/edge/setup-oci-provider.ts",
     "ui/edge/setup-oci-signing.ts",
     "ui/edge/setup-oci-storage.ts",
+    "ui/edge/setup-provider-storage.ts",
     "ui/edge/setup-request.ts",
     "ui/functions/api/setup.ts",
     "ui/functions/api/setup/neon.ts",

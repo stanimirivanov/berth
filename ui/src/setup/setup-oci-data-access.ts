@@ -1,6 +1,7 @@
 import {
-  type OciAccessReason,
+  isOciAccessReason,
   type OciCredential,
+  type OciResource,
   type OciSetup,
   ociRecord,
   ociResource,
@@ -16,26 +17,11 @@ export class OciSetupRequestError extends Error {
   }
 }
 
-const reasons: readonly OciAccessReason[] = [
-  "credential-rejected",
-  "credential-unavailable",
-  "tenancy-inaccessible",
-  "home-region-mismatch",
-  "namespace-mismatch",
-  "target-inaccessible",
-  "provider-unavailable",
-];
-
-/** Retain known failure categories without copying untrusted error details. */
-function isOciAccessReason(value: unknown): value is OciAccessReason {
-  return reasons.some((reason) => reason === value);
-}
-
 /** Decode the protected status response and keep only known presentation fields. */
 function state(value: Record<string, unknown> | undefined): OciSetup {
   const pages = setupPages(value?.pages);
   if (!pages) {
-    throw Error("Invalid Pages release metadata");
+    throw new Error("Invalid Pages release metadata");
   }
   switch (value?.state) {
     case "unconnected":
@@ -45,8 +31,18 @@ function state(value: Record<string, unknown> | undefined): OciSetup {
       const compartments = Array.isArray(value.compartments)
         ? value.compartments.map((item) => ociResource(item, "compartment"))
         : undefined;
-      if (scope && compartments?.every((item) => item !== undefined)) {
-        return { state: "choose", pages, scope, compartments };
+      if (
+        scope &&
+        compartments?.every((item) => item !== undefined) &&
+        typeof value.moreCompartments === "boolean"
+      ) {
+        return {
+          state: "choose",
+          pages,
+          scope,
+          compartments,
+          moreCompartments: value.moreCompartments,
+        };
       }
       break;
     }
@@ -68,16 +64,21 @@ function state(value: Record<string, unknown> | undefined): OciSetup {
     default:
       break;
   }
-  throw Error("Invalid OCI Setup response");
+  throw new Error("Invalid OCI Setup response");
 }
 
 /** Send signing inputs only in the same-origin, uncached Setup request body. */
-async function requestOci(method: "GET" | "POST" | "PUT", input?: object) {
-  const response = await fetch("/api/setup/oci", {
+async function requestOci(
+  method: "GET" | "POST" | "PUT",
+  input?: object,
+  name?: string,
+) {
+  const search = name === undefined ? "" : `?${new URLSearchParams({ name })}`;
+  const response = await fetch(`/api/setup/oci${search}`, {
     method,
     credentials: "same-origin",
     cache: "no-store",
-    redirect: "error",
+    redirect: "manual",
     ...(input === undefined
       ? {}
       : {
@@ -85,6 +86,13 @@ async function requestOci(method: "GET" | "POST" | "PUT", input?: object) {
           body: JSON.stringify(input),
         }),
   });
+  if (
+    response.status === 401 ||
+    response.status === 403 ||
+    response.type === "opaqueredirect"
+  ) {
+    throw new OciSetupRequestError("unauthorized");
+  }
   const value = ociRecord(await response.json());
   if (!response.ok) {
     throw new OciSetupRequestError(value?.error);
@@ -93,8 +101,8 @@ async function requestOci(method: "GET" | "POST" | "PUT", input?: object) {
 }
 
 /** Restore the selected OCI scope or read the current compartment choices. */
-export function readOciSetup() {
-  return requestOci("GET");
+export function readOciSetup(name?: string) {
+  return requestOci("GET", undefined, name);
 }
 
 /** Verify and save API signing credentials for the selected scope. */
@@ -103,6 +111,6 @@ export function connectOci(credential: OciCredential) {
 }
 
 /** Save a compartment confirmed by scoped provider reads. */
-export function saveOciCompartment(compartmentId: string) {
-  return requestOci("PUT", { compartmentId });
+export function saveOciCompartment(compartment: OciResource) {
+  return requestOci("PUT", { compartment });
 }

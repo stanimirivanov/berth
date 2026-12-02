@@ -95,10 +95,16 @@ the signing key fingerprint. Choose the unencrypted RSA PEM for the registered
 API key in the commercial OCI realm. Setup verifies tenancy and region
 subscriptions through Identity, reads the signing tenancy's Object Storage
 namespace and lists accessible compartments. Select and save the intended
-existing compartment by name. Saving and reconnecting verify the exact active
+existing compartment by name. If Setup reaches its list limit, search by exact
+compartment name. Saving and reconnecting verify the exact active
 compartment and a read-only bucket list scoped to it. The signing identity
 needs access to inspect the tenancy, the compartment and its buckets.
 [OCI signing keys](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm)
+
+If OCI cannot authenticate the request, check the signing key details and
+confirm the tenancy's home region. If Setup reports that credential storage
+is unavailable, restore the original `BERTH_SETUP_CREDENTIAL_KEY` in Pages and
+reload Setup. [OCI API error guidance](https://docs.oracle.com/en-us/iaas/Content/API/References/apierrors.htm#NotAuthenticated)
 
 ## Publish and verify
 

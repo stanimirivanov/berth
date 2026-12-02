@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import {
   setupAccessBindings,
   setupAssertion,
@@ -24,6 +24,26 @@ const browser = new URL("ui/browser/", artifact);
 const draftMigration = new URL("sql/setup-draft.sql", artifact);
 const neonMigration = new URL("sql/setup-neon.sql", artifact);
 const ociMigration = new URL("sql/setup-oci.sql", artifact);
+
+/** Enter the synthetic OCI signing key for a fresh connection. */
+async function enterOciCredential(page: Page) {
+  const { initial } = ociFixture;
+  await page
+    .getByLabel("OCI tenancy OCID", { exact: true })
+    .fill(initial.tenancyId);
+  await page
+    .getByLabel("OCI home region", { exact: true })
+    .fill(initial.region);
+  await page.getByLabel("OCI user OCID", { exact: true }).fill(initial.userId);
+  await page
+    .getByLabel("OCI API key fingerprint", { exact: true })
+    .fill(initial.fingerprint);
+  await page.getByLabel("OCI RSA private key", { exact: true }).setInputFiles({
+    name: "synthetic.pem",
+    mimeType: "application/x-pem-file",
+    buffer: Buffer.from(initial.privateKey),
+  });
+}
 
 /** Mount the staged routes against a synthetic Access application and local SQLite. */
 async function serveSetup(seeded: boolean) {
@@ -370,29 +390,17 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
       .selectOption({ label: neonFixture.branch.name });
     await page.getByRole("button", { name: "Save Neon branch" }).click();
 
-    const { initial, replacement, target, pages } = ociFixture;
+    const { replacement, target, pages } = ociFixture;
     await expect(
       page.getByText(pages.accountId, { exact: true }),
     ).toBeVisible();
     await expect(page.getByText(pages.origin, { exact: true })).toBeVisible();
-    await page
-      .getByLabel("OCI tenancy OCID", { exact: true })
-      .fill(initial.tenancyId);
-    await page
-      .getByLabel("OCI home region", { exact: true })
-      .fill(initial.region);
+    await enterOciCredential(page);
     const user = page.getByLabel("OCI user OCID", { exact: true });
     const fingerprint = page.getByLabel("OCI API key fingerprint", {
       exact: true,
     });
     const key = page.getByLabel("OCI RSA private key", { exact: true });
-    await user.fill(initial.userId);
-    await fingerprint.fill(initial.fingerprint);
-    await key.setInputFiles({
-      name: "synthetic.pem",
-      mimeType: "application/x-pem-file",
-      buffer: Buffer.from(initial.privateKey),
-    });
     await page.getByRole("button", { name: "Connect OCI" }).click();
     await page
       .getByLabel("OCI compartment", { exact: true })
@@ -419,7 +427,11 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
     await page.reload();
     await expect(neonSaved).toBeVisible();
     await expect(compartment).toBeVisible();
-    await expect(page.getByText("OCI rejected this API key.")).toBeVisible();
+    await expect(
+      page.getByText(
+        "OCI could not authenticate this request. Check the API key details and confirm the tenancy home region.",
+      ),
+    ).toBeVisible();
     await user.fill(replacement.userId);
     await fingerprint.fill(replacement.fingerprint);
     await key.setInputFiles({
@@ -434,6 +446,90 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
     await expect(
       page.getByLabel("OCI compartment", { exact: true }),
     ).toHaveCount(0);
+  } finally {
+    app.stop();
+  }
+});
+
+test("OCI Setup clears the visible scope and credential fields when owner access expires", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await enterOciCredential(page);
+    await page.getByRole("button", { name: "Connect OCI" }).click();
+    const { target, pages } = ociFixture;
+    const compartment = page.getByLabel("OCI compartment", { exact: true });
+    await compartment.selectOption({ label: target.compartment.name });
+    const save = page.getByRole("button", { name: "Save OCI compartment" });
+
+    app.oci.revoked = true;
+    await save.click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(compartment).toHaveValue(target.compartment.id);
+
+    await page.context().setExtraHTTPHeaders({});
+    await save.click();
+    await expect(
+      page.getByText("Owner sign-in required. Reload Setup to sign in again."),
+    ).toBeVisible();
+    for (const text of [pages.accountId, pages.origin, target.namespace]) {
+      await expect(page.getByText(text, { exact: true })).toHaveCount(0);
+    }
+    for (const label of [
+      "OCI tenancy OCID",
+      "OCI user OCID",
+      "OCI home region",
+      "OCI API key fingerprint",
+      "OCI RSA private key",
+      "OCI compartment",
+    ]) {
+      await expect(page.getByLabel(label, { exact: true })).toHaveCount(0);
+    }
+  } finally {
+    app.stop();
+  }
+});
+
+test("the owner can search by exact OCI compartment name when the initial choices are incomplete", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  app.oci.largeCompartmentList = true;
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await enterOciCredential(page);
+    await page.getByRole("button", { name: "Connect OCI" }).click();
+    const { otherCompartment, target } = ociFixture;
+    const compartment = page.getByLabel("OCI compartment", { exact: true });
+    await compartment.selectOption({ label: otherCompartment.name });
+    const save = page.getByRole("button", { name: "Save OCI compartment" });
+    await expect(save).toBeEnabled();
+
+    const name = page.getByLabel("Exact OCI compartment name", { exact: true });
+    const search = page.getByRole("button", { name: "Find OCI compartment" });
+    await name.fill("No-Such-Compartment");
+    await search.click();
+    await expect(
+      page.getByText("No accessible active compartments match that name."),
+    ).toBeVisible();
+    await name.fill(target.compartment.name);
+    await search.click();
+    await compartment.selectOption({ label: target.compartment.name });
+    await save.click();
+    await expect(
+      page.getByText("OCI compartment saved and access verified."),
+    ).toBeVisible();
+    await expect(
+      page.getByText(target.compartment.name, { exact: true }),
+    ).toBeVisible();
   } finally {
     app.stop();
   }

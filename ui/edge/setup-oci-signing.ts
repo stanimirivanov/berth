@@ -39,8 +39,12 @@ export function ociCredential(value: unknown): OciCredential | undefined {
 
 /** Encode the DER length for a sequence or OCTET STRING around a bounded RSA key. */
 function derLength(length: number) {
-  if (length < 128) return [length];
-  if (length < 256) return [0x81, length];
+  if (length < 128) {
+    return [length];
+  }
+  if (length < 256) {
+    return [0x81, length];
+  }
   return [0x82, length >> 8, length & 0xff];
 }
 
@@ -63,7 +67,9 @@ function pkcs8(body: Uint8Array<ArrayBuffer>) {
 /** Import the unencrypted RSA API key for non-extractable, edge-local signing. */
 export async function setupOciSigner(credential: OciCredential) {
   const match = pem.exec(credential.privateKey);
-  if (!match?.[2]) throw Error("Invalid signing key");
+  if (!match?.[2]) {
+    throw new Error("Invalid signing key");
+  }
   const der = Uint8Array.from(atob(match[2]), (char) => char.charCodeAt(0));
   const key = await crypto.subtle.importKey(
     "pkcs8",
@@ -76,7 +82,7 @@ export async function setupOciSigner(credential: OciCredential) {
     !("modulusLength" in key.algorithm) ||
     Number(key.algorithm.modulusLength) < 2048
   ) {
-    throw Error("Invalid signing key");
+    throw new Error("Invalid signing key");
   }
   const keyId = `${credential.tenancyId}/${credential.userId}/${credential.fingerprint}`;
 

@@ -4,6 +4,7 @@ import {
   fetchUntilAborted,
 } from "../../src/http/bounded-json.js";
 import {
+  isSetupOciCompartmentName,
   isSetupOciNamespace,
   type OciAccessReason,
   type OciCredential,
@@ -15,9 +16,10 @@ import {
 } from "../contracts/setup-oci.js";
 import { setupOciSigner } from "./setup-oci-signing.js";
 
+/** Categories produced by OCI signing and scope verification. */
 type VerificationFailure = Exclude<
   OciAccessReason,
-  "credential-unavailable" | "provider-unavailable"
+  "credential-unavailable" | "custody-unavailable" | "provider-unavailable"
 >;
 
 /** Carry a safe category for failed OCI access without retaining response details. */
@@ -54,10 +56,12 @@ export async function ociProvider(
     );
     if (!response.ok) {
       discardBody(response.body);
-      if (response.status === 401)
+      if (response.status === 401) {
         throw new OciAccessError("credential-rejected");
-      if (response.status === 403 || response.status === 404)
+      }
+      if (response.status === 403 || response.status === 404) {
         throw new OciAccessError(denied);
+      }
       throw new Error("OCI read unavailable");
     }
     return {
@@ -73,14 +77,16 @@ export async function ociProvider(
       (await get(new URL(tenancyUrl), "tenancy-inaccessible")).value,
       "tenancy",
     );
-    if (tenancy?.id !== tenancyId)
+    if (tenancy?.id !== tenancyId) {
       throw new OciAccessError("tenancy-inaccessible");
+    }
     const { value: subscriptions } = await get(
       new URL(`${tenancyUrl}/regionSubscriptions`),
       "tenancy-inaccessible",
     );
-    if (!Array.isArray(subscriptions))
+    if (!Array.isArray(subscriptions)) {
       throw new Error("Invalid OCI region subscriptions");
+    }
     const home = subscriptions
       .map(ociRecord)
       .filter((entry) => entry?.isHomeRegion === true);
@@ -96,13 +102,14 @@ export async function ociProvider(
       new URL(`${storage}/n`),
       "namespace-mismatch",
     );
-    if (!isSetupOciNamespace(namespace))
+    if (!isSetupOciNamespace(namespace)) {
       throw new Error("Invalid OCI namespace");
+    }
     return { tenancy, region, namespace };
   }
 
-  /** List accessible active compartments beneath the verified tenancy, including nested compartments. */
-  async function compartments(): Promise<OciResource[]> {
+  /** Return up to ten verified pages within the tenancy, optionally filtered by exact name. */
+  async function compartments(name?: string) {
     const url = new URL(`${identity}/compartments`);
     url.search = new URLSearchParams({
       compartmentId: tenancyId,
@@ -110,32 +117,45 @@ export async function ociProvider(
       compartmentIdInSubtree: "true",
       lifecycleState: "ACTIVE",
       limit: "100",
+      ...(name === undefined ? {} : { name }),
     }).toString();
     const resources = new Map<string, OciResource>();
     const cursors = new Set<string>();
+    let moreCompartments = false;
     for (let page = 0; page < 10; page++) {
       const { value, next } = await get(url, "target-inaccessible");
-      if (!Array.isArray(value))
+      if (!Array.isArray(value) || value.length > 100) {
         throw new Error("Invalid OCI compartment list");
+      }
       for (const item of value) {
         const resource = ociResource(item, "compartment");
         const lifecycle = ociRecord(item)?.lifecycleState;
-        if (!resource || (lifecycle !== undefined && lifecycle !== "ACTIVE")) {
+        if (
+          !resource ||
+          !isSetupOciCompartmentName(resource.name) ||
+          (name !== undefined && resource.name !== name) ||
+          (lifecycle !== undefined && lifecycle !== "ACTIVE")
+        ) {
           throw new Error("Invalid OCI compartment");
         }
         resources.set(resource.id, resource);
       }
+      moreCompartments = next !== null;
       if (next === null) {
-        return [...resources.values()].sort(
-          (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
-        );
+        break;
       }
-      if (!next || next.length > 1024 || cursors.has(next))
+      if (!next || next.length > 1024 || cursors.has(next)) {
         throw new Error("Invalid OCI cursor");
+      }
       cursors.add(next);
       url.searchParams.set("page", next);
     }
-    throw new Error("OCI compartment list exceeded page limit");
+    return {
+      compartments: [...resources.values()].sort(
+        (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+      ),
+      moreCompartments,
+    };
   }
 
   /** Confirm the exact active compartment and prove Object Storage access within it. */
@@ -160,8 +180,9 @@ export async function ociProvider(
       limit: "1",
     }).toString();
     const { value: listed } = await get(buckets, "target-inaccessible");
-    if (!Array.isArray(listed) || listed.length > 1)
+    if (!Array.isArray(listed) || listed.length > 1) {
       throw new Error("Invalid OCI bucket list");
+    }
     return { ...verified, compartment };
   }
 

@@ -13,11 +13,11 @@ import {
   neonProvider,
 } from "../../../edge/setup-neon-provider.js";
 import {
-  type NeonSetupDatabase,
   readNeonSetup,
   saveNeonCredential,
   saveNeonTarget,
 } from "../../../edge/setup-neon-storage.js";
+import type { SetupProviderDatabase } from "../../../edge/setup-provider-storage.js";
 import {
   hasSetupRequestOrigin,
   readSetupRequestJson,
@@ -26,7 +26,7 @@ import {
 
 /** Bind the reused owner Access boundary and Neon Setup storage. */
 interface NeonBindings extends SetupAccessBindings {
-  BERTH_SETUP_DB?: NeonSetupDatabase;
+  BERTH_SETUP_DB?: SetupProviderDatabase;
   BERTH_SETUP_CREDENTIAL_KEY?: string;
 }
 

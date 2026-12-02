@@ -1,14 +1,5 @@
 import { type OciTarget, ociTarget } from "../contracts/setup-oci.js";
-
-/** The D1 operations used to read and conditionally write OCI Setup. */
-export interface OciSetupDatabase {
-  prepare(query: string): {
-    first<T>(): Promise<T | null>;
-    bind(...values: (string | null)[]): {
-      run(): Promise<{ success: boolean; meta: { changes: number } }>;
-    };
-  };
-}
+import type { SetupProviderDatabase } from "./setup-provider-storage.js";
 
 /** A single read of the ciphertext revision and exact saved target. */
 interface OciSnapshot {
@@ -18,7 +9,9 @@ interface OciSnapshot {
 }
 
 /** Preserve the stored revision so verification cannot race a newer write. */
-export async function readOciSetup(db: OciSetupDatabase): Promise<OciSnapshot> {
+export async function readOciSetup(
+  db: SetupProviderDatabase,
+): Promise<OciSnapshot> {
   const row = await db
     .prepare(`
     SELECT ciphertext, target AS saved
@@ -26,17 +19,23 @@ export async function readOciSetup(db: OciSetupDatabase): Promise<OciSnapshot> {
     LEFT JOIN berth_setup_oci_target USING (slot)
   `)
     .first<{ ciphertext: string | null; saved: string | null }>();
-  if (!row) throw new Error("Missing OCI Setup state");
+  if (!row) {
+    throw new Error("Missing OCI Setup state");
+  }
   const { ciphertext, saved } = row;
-  if (saved === null) return { ciphertext, saved, target: null };
+  if (saved === null) {
+    return { ciphertext, saved, target: null };
+  }
   const target = ociTarget(JSON.parse(saved));
-  if (!target) throw new Error("Invalid saved OCI target");
+  if (!target) {
+    throw new Error("Invalid saved OCI target");
+  }
   return { ciphertext, saved, target };
 }
 
 /** Replace the OCI credential only while the exact verification snapshot is current. */
 export async function saveOciCredential(
-  db: OciSetupDatabase,
+  db: SetupProviderDatabase,
   prior: OciSnapshot,
   ciphertext: string,
 ) {
@@ -50,13 +49,15 @@ export async function saveOciCredential(
   `)
     .bind(ciphertext, prior.ciphertext, prior.saved)
     .run();
-  if (!result.success) throw new Error("Could not save OCI credential");
+  if (!result.success) {
+    throw new Error("Could not save OCI credential");
+  }
   return result.meta.changes === 1;
 }
 
 /** Save the first verified target only while its credential is still current. */
 export async function saveOciTarget(
-  db: OciSetupDatabase,
+  db: SetupProviderDatabase,
   ciphertext: string,
   target: OciTarget,
 ) {
@@ -69,6 +70,8 @@ export async function saveOciTarget(
   `)
     .bind(JSON.stringify(target), ciphertext)
     .run();
-  if (!result.success) throw new Error("Could not save OCI target");
+  if (!result.success) {
+    throw new Error("Could not save OCI target");
+  }
   return result.meta.changes === 1;
 }
