@@ -137,7 +137,7 @@ export const BucketReviewStore = signalStore(
     }
 
     /** An explicit submit reads one review for the current owner and exact name. */
-    async function review(name: string) {
+    async function review(name: string, startsAt?: string) {
       reset();
       if (owner.status() !== "verified") {
         return undefined;
@@ -146,7 +146,7 @@ export const BucketReviewStore = signalStore(
       const started = performance.now();
       const current = () => request === generation;
       patchState(store, { busy: true });
-      const response = await readBucketReview(owner, name, current);
+      const response = await readBucketReview(owner, name, startsAt, current);
       if (!current() || response.kind === "discarded") {
         return undefined;
       }

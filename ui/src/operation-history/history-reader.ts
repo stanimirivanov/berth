@@ -11,6 +11,7 @@ export interface Operation {
   provisioning?: { state: BucketProvisioningState; changedAt: string };
   bucketVerifiedAt?: string;
   startedAt: string;
+  scheduledStartAt?: string;
   expiresAt: string;
   outcome: string;
   phase: string | null;

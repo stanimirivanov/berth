@@ -9,12 +9,16 @@ import type { createOwnerSession } from "../../owner-access/owner-session";
 export function readBucketReview(
   owner: ReturnType<typeof createOwnerSession>,
   name: string,
+  startsAt: string | undefined,
   isCurrent: () => boolean,
 ) {
   const query = new URLSearchParams({ name });
+  if (startsAt !== undefined) {
+    query.set("startsAt", startsAt);
+  }
   return owner.read(
     `${bucketReviewPath}?${query}`,
-    (body) => decodeBucketReview(body, name),
+    (body) => decodeBucketReview(body, name, startsAt),
     isCurrent,
   );
 }

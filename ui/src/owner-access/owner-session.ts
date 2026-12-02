@@ -10,7 +10,7 @@ import {
   bucketTeardownApprovalPath,
   bucketTeardownReviewPath,
   bucketVerificationPath,
-  readBucketReviewName,
+  readBucketReviewInput,
 } from "./bucket-review-path";
 import { d1OwnerPath } from "./d1-fixture-path";
 import { ownerEvidencePath } from "./owner-evidence-path";
@@ -40,7 +40,7 @@ function protectedPath(path: string) {
     (pathname === "/api/history" ||
       pathname === "/api/inventory" ||
       (pathname === "/api/inventory/oci-storage" && !search) ||
-      (pathname === bucketReviewPath && readBucketReviewName(url) !== null) ||
+      (pathname === bucketReviewPath && readBucketReviewInput(url) !== null) ||
       (pathname.startsWith(historyDetail) &&
         !search &&
         isOperationId(pathname.slice(historyDetail.length))))

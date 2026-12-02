@@ -60,6 +60,15 @@ the refresh evidence and shared delivery receipts. For a rollback to the #262
 candidate, revoke only the two column grants from migration 026. The separately
 staged read-only release uses its own logins.
 
+Apply migration `029_bucket_execution_start.sql` before using the managed
+Function and Pages artifact that support scheduled bucket starts. Keep the
+trigger disabled for the upgrade. A scheduled plan retains its exact start and
+deadline. Before restoring a runtime that predates migration 029, let all
+approved scheduled operations settle, cancel them in History while cancellation
+remains available, or wait for their windows to expire. Revoke the writer's
+`INSERT (execution_starts_at)` grant for that rollback and keep the new column
+and retained evidence.
+
 | Neon binding | Capability |
 | --- | --- |
 | `BERTH_MANAGED_READ_DATABASE_URL` | `berth_bucket_reader` projects read-only History, Inventory and owner refresh status. |

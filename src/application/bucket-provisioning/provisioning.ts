@@ -159,7 +159,7 @@ export function bucketProvisioning(
     qualifies,
     qualifiesVerification,
     /** Keep known managed names linked to the original instance or its unresolved operation. */
-    review(name: string): Promise<BucketPlanReview> {
+    review(name: string, startsAt?: string): Promise<BucketPlanReview> {
       return store.admission(async (view) => {
         const existing = await view.existing(name);
         if (existing && "instance" in existing)
@@ -175,17 +175,38 @@ export function bucketProvisioning(
           view.activity,
           view.now,
         );
-        if (review.kind !== "plan" || review.validUntil === null) return review;
+        if (review.kind !== "plan") return review;
+        if (view.setupTargetReady === false)
+          return {
+            ...review,
+            validUntil: null,
+            blockers: [...review.blockers, "setup-target-unready"],
+          };
+        if (review.validUntil === null) return review;
+        const executionEnd = view.now + bucketExecutionWindowMs;
+        const start = startsAt === undefined ? null : Date.parse(startsAt);
+        if (
+          start !== null &&
+          !(
+            view.now < start &&
+            start < Math.min(executionEnd, Date.parse(review.validUntil))
+          )
+        )
+          return {
+            ...review,
+            validUntil: null,
+            blockers: ["execution-start-unavailable"],
+          };
         const id = randomUUID();
-        const executionExpiresAt = new Date(
-          view.now + bucketExecutionWindowMs,
-        ).toISOString();
+        const approvalDeadline = startsAt ?? review.validUntil;
+        const executionExpiresAt = new Date(executionEnd).toISOString();
         await view.savePlan({
           id,
           name,
           scope,
           reviewedAt: review.reviewedAt,
-          expiresAt: review.validUntil,
+          expiresAt: approvalDeadline,
+          executionStartsAt: startsAt ?? null,
           executionExpiresAt,
           evidence,
           reviewedActivity: {
@@ -197,10 +218,13 @@ export function bucketProvisioning(
         });
         return {
           ...review,
+          validUntil: approvalDeadline,
           approval: {
             id,
             namespace: scope.namespace,
             region: scope.region,
+            compartment: scope.compartment,
+            ...(startsAt === undefined ? {} : { executionStartsAt: startsAt }),
             executionExpiresAt,
           },
         };
@@ -212,6 +236,7 @@ export function bucketProvisioning(
       return store.admission(async (view) => {
         const receipt = await view.approved(id);
         if (receipt) return receipt;
+        if (view.setupTargetReady === false) return null;
         const plan = await view.plan(id);
         if (!plan || (await view.existing(plan.name))) return null;
         if (

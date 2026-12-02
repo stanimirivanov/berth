@@ -43,6 +43,7 @@ const record = Schema.Struct({
     }),
   ),
   bucketVerifiedAt: Schema.optionalKey(timestamp),
+  scheduledStartAt: Schema.optionalKey(timestamp),
   startedAt: timestamp,
   expiresAt: timestamp,
   outcome: Schema.Literals([
@@ -72,7 +73,23 @@ const record = Schema.Struct({
   ),
 }).check(
   Schema.makeFilter(
-    ({ kind, budgets, provisioning, bucketVerifiedAt, teardown }) => {
+    ({
+      kind,
+      budgets,
+      provisioning,
+      bucketVerifiedAt,
+      teardown,
+      scheduledStartAt,
+      startedAt,
+      expiresAt,
+    }) => {
+      if (
+        scheduledStartAt !== undefined &&
+        (kind !== "bucket-provisioning" ||
+          Date.parse(scheduledStartAt) <= Date.parse(startedAt) ||
+          Date.parse(scheduledStartAt) >= Date.parse(expiresAt))
+      )
+        return false;
       if (budgets.cleanup.limit === 0) return false;
       if (kind === "bucket-teardown")
         return (

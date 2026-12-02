@@ -95,6 +95,58 @@ async function detail(
   return response.json();
 }
 
+test("the approved scheduled start survives restarts and early and late deliveries spend no provider requests", async (t) => {
+  const fake = bucketProviderFixture();
+  const fixture = await bucketProvisioningFixture(undefined, fake.provider);
+  t.after(() => fixture.close());
+  const { api } = fixture.restart();
+  const startsAt = new Date(fixture.now() + 120_000).toISOString();
+  const query = new URLSearchParams({ name: bucketName, startsAt });
+  const review = await api.fetch(ownerRequest(`${reviewPath}?${query}`));
+  assert.equal(review.status, 200);
+  const plan = await review.json();
+  assert.equal(plan.approval.executionStartsAt, startsAt);
+  assert.equal(plan.validUntil, startsAt);
+  assert.equal(
+    (
+      await api.fetch(
+        ownerRequest(approvalPath, { plan: plan.approval.id, startsAt }),
+      )
+    ).status,
+    400,
+  );
+  const approved = await api.fetch(
+    ownerRequest(approvalPath, { plan: plan.approval.id }),
+  );
+  assert.equal(approved.status, 200);
+  const receipt = await approved.json();
+  const early = fixture.restart();
+  assert.deepEqual(
+    await (await early.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  const queued = await detail(early.api, receipt.operation);
+  assert.equal(queued.provisioning.state, "queued");
+  assert.equal(queued.scheduledStartAt, startsAt);
+  assert.equal(queued.expiresAt, plan.approval.executionExpiresAt);
+
+  fixture.advanceClock(Date.parse(queued.expiresAt) - fixture.now() + 100);
+  const late = fixture.restart();
+  assert.deepEqual(
+    await (await late.schedule.fetch(bucketScheduleRequest())).json(),
+    { phase: "idle" },
+  );
+  assert.deepEqual(fake.calls, []);
+  const expired = await detail(late.api, receipt.operation);
+  assert.equal(expired.provisioning.state, "expired");
+  assert.equal(expired.scheduledStartAt, startsAt);
+  assert.equal(expired.expiresAt, queued.expiresAt);
+  assert.deepEqual(expired.budgets, {
+    normal: { used: 0, limit: 160 },
+    cleanup: { used: 0, limit: 40 },
+  });
+});
+
 test("a restarted hosted delivery verifies the exact bucket with a protected reserve and retains it past expiry", async (t) => {
   const fake = bucketProviderFixture();
   const fixture = await bucketProvisioningFixture(

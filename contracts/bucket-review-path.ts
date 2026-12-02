@@ -11,11 +11,29 @@ export function isBucketName(value: unknown): value is string {
   );
 }
 
-/** The route admits exactly one OCI name, including names that are dot-only. */
-export function readBucketReviewName(url: URL): string | null {
-  if (url.pathname !== bucketReviewPath || url.search.length > 262) return null;
+/** Validate the exact UTC instant submitted for a one-time execution start. */
+export function isExecutionStart(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length !== 24 ||
+    !Number.isFinite(Date.parse(value))
+  )
+    return false;
+  return new Date(value).toISOString() === value;
+}
+
+/** Read the proposed start separately from the exact bucket name. */
+export function readBucketReviewInput(
+  url: URL,
+): { name: string; startsAt?: string } | null {
+  if (url.pathname !== bucketReviewPath || url.search.length > 299) return null;
   const name = url.searchParams.get("name");
-  return url.searchParams.size === 1 && isBucketName(name) ? name : null;
+  const startsAt = url.searchParams.get("startsAt");
+  if (!isBucketName(name)) return null;
+  if (startsAt === null) return url.searchParams.size === 1 ? { name } : null;
+  return url.searchParams.size === 2 && isExecutionStart(startsAt)
+    ? { name, startsAt }
+    : null;
 }
 
 /** Explicit owner approval exists only on the locally qualified action surface. */

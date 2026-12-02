@@ -290,9 +290,12 @@ The browser suite closes the signed-in context, delivers the native schedule
 envelopes from the test process, then signs in again to read Infrastructure and
 History. The staged read-only release has no bucket approval route or controls.
 
-Each local review shows its evidence deadline for approval and a fixed execution
-deadline 15 minutes from review. An older approval retains its original deadline
-when the fixture ledger is upgraded. The scheduled handler checks current saved
+Each local approval offer shows its scope, approval deadline and fixed execution
+deadline 15 minutes from review. The owner can request a future start within
+that window, while the reviewed evidence is current. The plan binds the chosen
+start and must be approved before it. Earlier deliveries spend no provider
+requests on that plan. An older approval retains its original deadline when the
+fixture ledger is upgraded. The scheduled handler checks current saved
 evidence for the same private Standard plan before it reserves a create request.
 It records waiting when name or allowance evidence cannot qualify, and retries the
 local evidence check at most 30 times including the initial check, with at least

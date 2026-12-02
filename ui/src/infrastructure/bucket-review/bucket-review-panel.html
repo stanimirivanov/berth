@@ -14,6 +14,15 @@
           [attr.aria-describedby]="invalidName() ? 'bucket-name-error' : null"
           (input)="update(bucketName.value)" />
       </mat-form-field>
+      @if (scheduleEnabled) {
+        <mat-form-field appearance="outline" subscriptSizing="dynamic">
+          <mat-label>Scheduled start (UTC)</mat-label>
+          <input #scheduledStart matInput type="datetime-local" [disabled]="store.approving()"
+            [value]="start()" max="9999-12-31T23:59"
+            (input)="updateStart(scheduledStart.value)" />
+          <mat-hint>Optional. Choose a time within 15 minutes while the reviewed evidence is current.</mat-hint>
+        </mat-form-field>
+      }
       <button mat-stroked-button type="submit" [disabled]="store.busy() || store.approving()">Review plan</button>
     </form>
     @if (invalidName()) {
@@ -44,17 +53,21 @@
         @case ("plan") {
           <section aria-labelledby="bucket-plan-title">
             <h3 id="bucket-plan-title">Bucket plan review</h3>
-            <p role="status">
-              @if (result.expired) {
-                Review evidence expired. Review the plan again to check approval blockers.
-              } @else if (result.blockers.length) {
-                Approval blockers found.
-              } @else if (result.approval && refreshPending() && !store.operation()) {
-                Approval is paused while the name refresh is pending.
-              } @else {
-                No approval blockers in the reviewed evidence.
-              }
-            </p>
+            @if (!store.operation()) {
+              <p role="status">
+                @if (result.expired && result.approval?.executionStartsAt) {
+                  The approval deadline passed. Choose a new start and review the plan again.
+                } @else if (result.expired) {
+                  Review evidence expired. Review the plan again to check approval blockers.
+                } @else if (result.blockers.length) {
+                  Approval blockers found.
+                } @else if (result.approval && refreshPending()) {
+                  Approval is paused while the name refresh is pending.
+                } @else {
+                  No approval blockers in the reviewed evidence.
+                }
+              </p>
+            }
             <dl class="bucket-settings">
               <div><dt>Bucket name</dt><dd>{{ result.name }}</dd></div>
               @if (result.nameObservedAt; as observedAt) {
@@ -65,8 +78,19 @@
               @if (result.approval; as approval) {
                 <div><dt>Namespace</dt><dd>{{ approval.namespace }}</dd></div>
                 <div><dt>Region</dt><dd>{{ approval.region }}</dd></div>
-                <div><dt>Approval deadline</dt><dd><time [attr.datetime]="result.validUntil">{{ result.validUntil | date: "medium" }}</time></dd></div>
-                <div><dt>Execution deadline</dt><dd><time [attr.datetime]="approval.executionExpiresAt">{{ approval.executionExpiresAt | date: "medium" }}</time></dd></div>
+                <div><dt>Compartment</dt><dd>{{ approval.compartment }}</dd></div>
+                <div><dt>Approval deadline</dt><dd><time [attr.datetime]="result.validUntil">{{ result.validUntil | date: "medium" : "UTC" }} UTC</time></dd></div>
+                <div>
+                  <dt>Execution start</dt>
+                  <dd>
+                    @if (approval.executionStartsAt; as startsAt) {
+                      <time [attr.datetime]="startsAt">{{ startsAt | date: "medium" : "UTC" }} UTC</time>
+                    } @else {
+                      After approval
+                    }
+                  </dd>
+                </div>
+                <div><dt>Execution deadline</dt><dd><time [attr.datetime]="approval.executionExpiresAt">{{ approval.executionExpiresAt | date: "medium" : "UTC" }} UTC</time></dd></div>
               }
               <div><dt>Reviewed</dt><dd><time [attr.datetime]="result.reviewedAt">{{ result.reviewedAt | date: "medium" }}</time></dd></div>
             </dl>
@@ -120,12 +144,17 @@
               <h4>Approval blockers</h4>
               <ul>
                 @for (blocker of result.blockers; track blocker) {
-                  <li>{{ blockerMessage[blocker] }}</li>
+                  <li>
+                    {{ blockerMessage[blocker] }}
+                    @if (blocker === "name-unverified" && refreshEnabled) {
+                      <a href="#bucket-name-refresh-title">Refresh name evidence</a> and review again.
+                    }
+                  </li>
                 }
               </ul>
             }
             @if (store.operation(); as operation) {
-              <p role="status">Bucket provisioning approved.</p>
+              <p role="status">{{ result.approval?.executionStartsAt ? "Bucket provisioning scheduled." : "Bucket provisioning approved." }}</p>
               <p><a href="/operations" [routerLink]="['/operations', operation]">Open provisioning in Operation history</a></p>
             } @else if (result.approval) {
               @if (store.approving()) {

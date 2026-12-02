@@ -1,4 +1,4 @@
-import { isBucketName } from "./bucket-review-path.js";
+import { isBucketName, isExecutionStart } from "./bucket-review-path.js";
 import { isOperationId, validTimestamp } from "./history-fields.js";
 import {
   decodeInventoryInstance,
@@ -13,7 +13,7 @@ import {
 /** The existing Berth ceilings cover verification and retries and protect the cleanup reserve. */
 export const bucketRequestLimits = { operation: 160, cleanup: 40 } as const;
 
-/** Maximum time from review for the local fixture approval to authorize execution. */
+/** Maximum time from a managed bucket review until its authorized execution ends. */
 export const bucketExecutionWindowMs = 15 * 60 * 1000;
 
 /** Complete provider name evidence is current for fifteen minutes. */
@@ -51,6 +51,8 @@ export const bucketReviewBlockers = [
   "requests-unverified",
   "request-accounting-unverified",
   "requests-insufficient",
+  "setup-target-unready",
+  "execution-start-unavailable",
 ] as const;
 
 /** Each code indicates why the review cannot support a later approval. */
@@ -84,6 +86,8 @@ export interface BucketApprovalOffer {
   id: string;
   namespace: string;
   region: string;
+  compartment: string;
+  executionStartsAt?: string;
   executionExpiresAt: string;
 }
 
@@ -129,22 +133,55 @@ export function decodeBucketCancellation(value: unknown): {
 function approvalOffer(
   value: unknown,
   reviewedAt: number,
+  validUntil: string | null,
+  requestedStart: string | undefined,
 ): BucketApprovalOffer {
   const data = record(value);
-  const { id, namespace, region, executionExpiresAt } = data;
+  const {
+    id,
+    namespace,
+    region,
+    compartment,
+    executionStartsAt,
+    executionExpiresAt,
+  } = data;
   if (
-    !hasFields(data, "id", "namespace", "region", "executionExpiresAt") ||
+    !hasFields(
+      data,
+      "id",
+      "namespace",
+      "region",
+      "compartment",
+      "executionExpiresAt",
+      ...(requestedStart === undefined ? [] : ["executionStartsAt"]),
+    ) ||
     !validTimestamp(executionExpiresAt) ||
     Date.parse(executionExpiresAt) !== reviewedAt + bucketExecutionWindowMs ||
     !isOperationId(id) ||
     typeof namespace !== "string" ||
     !/^[A-Za-z0-9_-]{1,64}$/.test(namespace) ||
     typeof region !== "string" ||
-    !/^[a-z]{2}-[a-z]+-[1-9][0-9]?$/.test(region)
+    !/^[a-z]{2}-[a-z]+-[1-9][0-9]?$/.test(region) ||
+    typeof compartment !== "string" ||
+    !/^ocid1\.compartment\.oc1\.\.[a-z0-9]{8,}$/.test(compartment) ||
+    validUntil === null ||
+    executionStartsAt !== requestedStart ||
+    (executionStartsAt !== undefined &&
+      (!isExecutionStart(executionStartsAt) ||
+        executionStartsAt !== validUntil ||
+        Date.parse(executionStartsAt) <= reviewedAt ||
+        Date.parse(executionStartsAt) >= Date.parse(executionExpiresAt)))
   ) {
     throw Error("Invalid bucket approval offer");
   }
-  return { id, namespace, region, executionExpiresAt };
+  return {
+    id,
+    namespace,
+    region,
+    compartment,
+    executionExpiresAt,
+    ...(executionStartsAt === undefined ? {} : { executionStartsAt }),
+  };
 }
 
 /** Require an ordinary object and return a fixed error for malformed wire data. */
@@ -255,6 +292,10 @@ function consistentBlockers(
     bucketRequestLimits.operation + bucketRequestLimits.cleanup
   )
     expected.push("requests-insufficient");
+  if (blockers.includes("setup-target-unready"))
+    expected.push("setup-target-unready");
+  if (expected.length === 0 && blockers.includes("execution-start-unavailable"))
+    expected.push("execution-start-unavailable");
   return (
     blockers.length === expected.length &&
     expected.every((blocker) => blockers.includes(blocker))
@@ -265,6 +306,7 @@ function consistentBlockers(
 export function decodeBucketReview(
   value: unknown,
   requestedName: string,
+  requestedStart?: string,
 ): BucketPlanReview {
   const data = record(value);
   const { kind, name, instance, operation } = data;
@@ -395,10 +437,16 @@ export function decodeBucketReview(
           )))
   )
     throw Error("Invalid bucket review eligibility");
+  if (
+    requestedStart === undefined &&
+    blockers.includes("execution-start-unavailable")
+  )
+    throw Error("Unexpected bucket execution start");
   const approval =
-    Object.hasOwn(data, "approval") && approvalOffer(data.approval, reviewed);
-  if (approval && validUntil === null)
-    throw Error("Invalid bucket approval window");
+    Object.hasOwn(data, "approval") &&
+    approvalOffer(data.approval, reviewed, validUntil, requestedStart);
+  if (requestedStart !== undefined && validUntil !== null && !approval)
+    throw Error("Missing scheduled bucket approval");
   return {
     ...(approval ? { approval } : {}),
     ...(nameObservedAt !== undefined ? { nameObservedAt } : {}),

@@ -21,6 +21,7 @@ import {
   storageAllowance,
 } from "../../../contracts/oci-storage";
 import { bucketNameRefreshPath } from "../../owner-access/bucket-name-refresh-path";
+import { bucketApprovalPath } from "../../owner-access/bucket-review-path";
 import type { InventoryInstance } from "../inventory-model";
 import { warningMessage, warningThreshold } from "../oci-allowance-model";
 import { BucketNameRefreshPanel } from "./bucket-name-refresh-panel";
@@ -34,14 +35,20 @@ const blockerMessage: Record<BucketReviewBlocker, string> = {
   "name-unverified":
     "Availability and ownership of this name could not be verified.",
   "account-unverified": "Always Free-only eligibility could not be verified.",
-  "storage-unverified": "Verified shared storage headroom is unavailable.",
-  "storage-exhausted": "Shared storage allowance is exhausted.",
+  "storage-unverified":
+    "Verified shared storage headroom is unavailable. Refresh the saved storage reading and review again.",
+  "storage-exhausted":
+    "Shared storage allowance is exhausted. Review again when sufficient storage is available.",
   "requests-unverified":
-    "Verified monthly OCI request headroom is unavailable.",
+    "Verified monthly OCI request headroom is unavailable. Refresh request evidence and review again.",
   "request-accounting-unverified":
-    "Berth could not account for all recent dispatches and active reserves.",
+    "Berth could not account for all recent dispatches and active reserves. Check Operation history for unresolved work.",
   "requests-insufficient":
-    "Insufficient monthly requests for the operation and protected cleanup reserve.",
+    "Insufficient monthly requests for the operation and protected cleanup reserve. Review again when requests are available.",
+  "setup-target-unready":
+    "The managed runtime has not been verified for the saved provider targets. Open the owner Setup site to check readiness.",
+  "execution-start-unavailable":
+    "The requested start falls outside this review’s valid window. Choose a future start within the current window or leave the scheduled start blank.",
 };
 
 /** Present the owner review and available approval action in Infrastructure. */
@@ -69,7 +76,9 @@ export class BucketReviewPanel {
     ? inject(BucketNameRefreshStore).pending
     : () => false;
   protected readonly refreshEnabled = refreshEnabled;
+  protected readonly scheduleEnabled = bucketApprovalPath !== null;
   protected readonly name = signal("");
+  protected readonly start = signal("");
   protected readonly invalidName = signal(false);
   protected readonly blockerMessage = blockerMessage;
   protected readonly evidenceStatus = evidenceStatus;
@@ -105,14 +114,26 @@ export class BucketReviewPanel {
     this.matchedInstance.emit(null);
   }
 
-  /** Send only a valid OCI name, preserving its original case. */
+  /** A change to the requested time needs its own review and approval ID. */
+  protected updateStart(value: string) {
+    this.start.set(value);
+    this.store.reset();
+    this.matchedInstance.emit(null);
+  }
+
+  /** Send the exact OCI name and, if entered, interpret the displayed time as UTC. */
   protected async review(event: Event) {
     event.preventDefault();
     const name = this.name();
     this.invalidName.set(!isBucketName(name));
     if (!this.invalidName()) {
       this.matchedInstance.emit(null);
-      const result = await this.store.review(name);
+      const start = this.start();
+      const scheduled = start ? new Date(`${start}Z`) : null;
+      if (scheduled && !Number.isFinite(scheduled.getTime())) {
+        return;
+      }
+      const result = await this.store.review(name, scheduled?.toISOString());
       if (result && this.store.result() === result) {
         this.matchedInstance.emit(
           result.kind === "inventory" ? result.instance : null,

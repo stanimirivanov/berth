@@ -65,7 +65,7 @@ const grants: Record<ManagedBucketAccess, Grants> = {
     plan: {
       ...readable,
       insert:
-        "id tenancy namespace region compartment name reviewed_at expires_at execution_expires_at evidence reviewed_activity",
+        "id tenancy namespace region compartment name reviewed_at expires_at execution_starts_at execution_expires_at evidence reviewed_activity",
     },
     operation: {
       ...readable,

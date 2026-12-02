@@ -4,7 +4,7 @@ export {
   bucketCancellationPath,
   bucketReviewPath,
   bucketVerificationPath,
-  readBucketReviewName,
+  readBucketReviewInput,
 } from "../../contracts/bucket-review-path";
 
 /** Owner teardown is exposed by the action-enabled build. */

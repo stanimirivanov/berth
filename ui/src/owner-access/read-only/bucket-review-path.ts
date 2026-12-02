@@ -2,7 +2,7 @@
 export const bucketReviewPath: string | null = null;
 
 /** Disable request admission for the omitted capability. */
-export function readBucketReviewName(_url: URL): string | null {
+export function readBucketReviewInput(_url: URL): null {
   return null;
 }
 

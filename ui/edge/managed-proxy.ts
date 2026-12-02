@@ -16,7 +16,7 @@ import {
   bucketCancellationPath,
   bucketReviewPath,
   bucketVerificationPath,
-  readBucketReviewName,
+  readBucketReviewInput,
 } from "../contracts/bucket-review-path.js";
 import {
   bucketTeardownApprovalPath,
@@ -151,6 +151,7 @@ async function bucketAction(
     return reply({ error: "unauthorized" }, 401);
   }
   let id: string | undefined;
+  let startsAt: string | undefined;
   let payload: string | undefined;
   if (post) {
     try {
@@ -201,8 +202,10 @@ async function bucketAction(
       return reply({ error: "invalid-refresh-id" }, 400);
     }
   } else {
-    id = readBucketReviewName(url) ?? undefined;
-    if (id === undefined) return reply({ error: "invalid-bucket-name" }, 400);
+    const input = readBucketReviewInput(url);
+    if (!input) return reply({ error: "invalid-bucket-name" }, 400);
+    id = input.name;
+    startsAt = input.startsAt;
   }
   target.pathname = url.pathname;
   target.search = url.search;
@@ -252,7 +255,7 @@ async function bucketAction(
       if (id === undefined) throw Error("Missing bucket action identity");
       const result = action
         ? action.decode(value, id)
-        : decodeBucketReview(value, id);
+        : decodeBucketReview(value, id, startsAt);
       if (
         action &&
         result &&
