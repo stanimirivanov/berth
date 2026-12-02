@@ -1,74 +1,167 @@
-/** @typedef {"release" | "maintenance"} DeploymentKind */
+import { randomUUID } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 
-/** @typedef {{id: string, revision: string, kind: DeploymentKind}} ProductionDeployment */
+/**
+ * An owner Pages deployment serves either the application or the empty fallback.
+ * @typedef {"release" | "maintenance"} DeploymentKind
+ */
+
+/**
+ * Provider identity and release metadata for a supported owner deployment.
+ * @typedef {{id: string, revision: string, kind: DeploymentKind, attempt?: string}} ProductionDeployment
+ */
+
+/**
+ * Unique public correlation marker and metadata for a single upload dispatch.
+ * @typedef {{attempt: string, revision: string, kind: DeploymentKind}} UploadIntent
+ */
+
+/**
+ * An upload intent paired with the exact ID returned by Wrangler.
+ * @typedef {ProductionDeployment & UploadIntent} CandidateDeployment
+ */
+
+/**
+ * Compact reconciliation records that can be retained in public Actions logs.
+ * @typedef {{event: "upload-intent", anchor: ProductionDeployment | null, intent: UploadIntent}
+ * | {event: "upload-receipt", candidate: CandidateDeployment}} RolloutEvidence
+ */
+
+/**
+ * Owner production observation. Pending uploads make a new dispatch unsafe.
+ * @typedef {{active: ProductionDeployment | null, pending: boolean}} ProductionState
+ */
+
+/**
+ * Rollout effects, with read-only observation and a single dispatch per intent.
+ * @typedef {{
+ *   revision: string,
+ *   production: () => Promise<ProductionState>,
+ *   readOnlyProduction: () => Promise<string>,
+ *   publish: (intent: UploadIntent) => Promise<string>,
+ *   status: (candidate: CandidateDeployment) => Promise<"pending" | "deployed" | "failed">,
+ *   check: (deployment: ProductionDeployment) => Promise<void>,
+ *   restore: (deployment: ProductionDeployment) => Promise<void>,
+ *   record: (evidence: RolloutEvidence) => void,
+ * }} RolloutPorts
+ */
+
+const activationAttempts = 8;
+
+/**
+ * Wait for the tracked upload and canonical production to agree. A successful
+ * build alone does not establish that the candidate is serving owner traffic.
+ * @param {RolloutPorts} ports
+ * @param {CandidateDeployment} candidate
+ * @param {ProductionDeployment | null} anchor
+ * @param {() => Promise<void>} pause
+ */
+async function waitForActivation(ports, candidate, anchor, pause) {
+  for (let attempt = 0; attempt < activationAttempts; attempt++) {
+    if (attempt > 0) await pause();
+    const status = await ports.status(candidate);
+    const { active } = await ports.production();
+    if (active?.id !== candidate.id && active?.id !== anchor?.id)
+      throw Error("Owner production changed while waiting for the candidate.");
+    if (status === "failed") return false;
+    if (status === "deployed" && active?.id === candidate.id) return true;
+  }
+  throw Error(
+    "Owner deployment activation is uncertain after bounded polling. Reconcile the candidate in Pages.",
+  );
+}
+
+/**
+ * Write intent before upload and record the exact receipt before any further
+ * external checks. The attempt marker also identifies a late upload in Pages.
+ * @param {RolloutPorts} ports
+ * @param {DeploymentKind} kind
+ * @param {ProductionDeployment | null} anchor
+ */
+async function upload(ports, kind, anchor) {
+  const intent = { attempt: randomUUID(), revision: ports.revision, kind };
+  ports.record({ event: "upload-intent", anchor, intent });
+  const id = await ports.publish(intent);
+  const candidate = { ...intent, id };
+  ports.record({ event: "upload-receipt", candidate });
+  return candidate;
+}
 
 /**
  * Promote the release only after establishing a verified rollback anchor.
- * All checks are read-only and both deployments use the existing bindings.
- * @param {{
- *   revision: string,
- *   production: () => Promise<ProductionDeployment | null>,
- *   readOnlyProduction: () => Promise<string>,
- *   publish: (kind: DeploymentKind) => Promise<void>,
- *   check: (deployment: ProductionDeployment) => Promise<void>,
- *   restore: (deployment: ProductionDeployment) => Promise<void>,
- * }} ports
+ * Never retry a mutation or roll back a deployment owned by another upload.
+ * @param {RolloutPorts} ports
+ * @param {() => Promise<void>} pause
  */
-export async function rollOutOwnerRelease(ports) {
+export async function rollOutOwnerRelease(
+  ports,
+  pause = () => setTimeout(2000),
+) {
   const readOnly = await ports.readOnlyProduction();
-  let anchor = await ports.production();
+  const initial = await ports.production();
+  if (initial.pending)
+    throw Error(
+      "An owner production deployment is still pending. Reconcile it before publishing.",
+    );
+  let anchor = initial.active;
   if (anchor === null) {
-    await ports.publish("maintenance");
-    anchor = await ports.production();
-    if (anchor?.kind !== "maintenance" || anchor.revision !== ports.revision) {
-      throw Error(
-        "First-release maintenance deployment did not become active.",
-      );
-    }
+    const maintenance = await upload(ports, "maintenance", null);
+    if (!(await waitForActivation(ports, maintenance, null, pause)))
+      throw Error("First-release maintenance deployment failed.");
+    anchor = maintenance;
   }
   await ports.check(anchor);
-  if (anchor.kind === "release" && anchor.revision === ports.revision) return;
-  if ((await ports.production())?.id !== anchor.id) {
-    throw Error("Owner production changed before upload.");
+  const current = await ports.production();
+  if (current.active?.id !== anchor.id || current.pending) {
+    throw Error(
+      "Owner production changed before upload. Reconcile it before publishing.",
+    );
   }
-  let uploaded = false;
+  if (anchor.kind === "release" && anchor.revision === ports.revision) return;
+  /** @type {CandidateDeployment | undefined} */
+  let candidate;
+  let settled = false;
   try {
-    await ports.publish("release");
-    uploaded = true;
-    const active = await ports.production();
-    if (
-      active?.kind !== "release" ||
-      active.revision !== ports.revision ||
-      active.id === anchor.id
-    ) {
-      throw Error("Tagged revision did not become active in owner production.");
+    candidate = await upload(ports, "release", anchor);
+    if (candidate.id === anchor.id) {
+      candidate = undefined;
+      throw Error("Upload did not identify a new deployment.");
     }
-    await ports.check(active);
-    if ((await ports.readOnlyProduction()) !== readOnly) {
+    const activated = await waitForActivation(ports, candidate, anchor, pause);
+    settled = true;
+    if (!activated) throw Error("Owner release deployment failed.");
+    await ports.check(candidate);
+    if ((await ports.readOnlyProduction()) !== readOnly)
       throw Error("Read-only production deployment changed during rollout.");
-    }
+    if ((await ports.production()).active?.id !== candidate.id)
+      throw Error("Owner production changed during release verification.");
   } catch (failure) {
     const message =
       failure instanceof Error ? failure.message : "Rollout check failed.";
     try {
-      const current = await ports.production();
-      if (current?.id !== anchor.id) {
-        if (
-          current?.kind !== "release" ||
-          current.revision !== ports.revision
-        ) {
-          throw Error("Owner production no longer points to the candidate.");
-        }
+      const { active } = await ports.production();
+      if (
+        candidate &&
+        active?.id === candidate.id &&
+        active.attempt === candidate.attempt &&
+        active.revision === candidate.revision &&
+        active.kind === candidate.kind
+      ) {
         await ports.restore(anchor);
-      } else if (!uploaded) {
+      } else if (active?.id !== anchor.id) {
         throw Error(
-          "Upload outcome is uncertain even though the previous deployment is currently active.",
+          "Owner production no longer points to the exact candidate.",
+        );
+      } else if (!settled) {
+        throw Error(
+          "The upload may still activate. Reconcile it before publishing again.",
         );
       }
-      if ((await ports.production())?.id !== anchor.id) {
+      if ((await ports.production()).active?.id !== anchor.id)
         throw Error("Rollback target did not become active.");
-      }
       await ports.check(anchor);
+      if ((await ports.production()).active?.id !== anchor.id)
+        throw Error("Owner production changed during rollback verification.");
     } catch (recovery) {
       const detail =
         recovery instanceof Error ? recovery.message : "Unknown failure.";
@@ -78,6 +171,44 @@ export async function rollOutOwnerRelease(ports) {
       `${message} Last verified owner deployment restored or retained.`,
     );
   }
+}
+
+/**
+ * Read a bounded UTF-8 body. Discard failed or oversized streams without
+ * exposing their contents. The originating fetch supplies the time limit.
+ * @param {Response} response
+ * @param {number} limit Body limit in bytes.
+ */
+export async function readOwnerBody(response, limit) {
+  if (
+    !response.ok ||
+    !response.body ||
+    Number(response.headers.get("content-length")) > limit
+  ) {
+    void response.body?.cancel().catch(() => undefined);
+    throw Error("Unexpected response.");
+  }
+  const reader = response.body.getReader();
+  /** @type {Uint8Array[]} */
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw Error("Response exceeded its size limit.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(
+    Buffer.concat(chunks),
+  );
 }
 
 /** Name of the HTML marker that ties the direct Setup response to its source. */
@@ -133,12 +264,12 @@ export async function checkOwnerDeployment(
   }
   if (
     setup?.status !== 200 ||
-    !setup.headers.get("content-type")?.startsWith("text/html")
+    !/^text\/html(?:\s*;|$)/i.test(setup.headers.get("content-type") ?? "")
   ) {
     void setup?.body?.cancel().catch(() => undefined);
     throw Error("Owner sign-in and direct Setup check failed.");
   }
-  const html = await setup.text().catch(() => "");
+  const html = await readOwnerBody(setup, 64 * 1024).catch(() => "");
   if (
     !html.includes(
       `<meta name="${revisionMarker}" content="${deployment.revision}">`,
@@ -147,16 +278,42 @@ export async function checkOwnerDeployment(
     throw Error("Direct Setup revision check failed.");
   }
 
+  const asset =
+    /<script src="(\/?main-[A-Z0-9]{8}\.js)" type="module"><\/script>/.exec(
+      html,
+    )?.[1];
+  if (!asset || !html.includes("<berth-app></berth-app>"))
+    throw Error("Direct Setup application shell check failed.");
+  const script = await read(`/${asset.replace(/^\//, "")}`, true).catch(
+    () => undefined,
+  );
+  if (
+    script?.status !== 200 ||
+    !/^(?:text|application)\/javascript(?:\s*;|$)/i.test(
+      script.headers.get("content-type") ?? "",
+    )
+  ) {
+    void script?.body?.cancel().catch(() => undefined);
+    throw Error("Direct Setup module check failed.");
+  }
+  if (!(await readOwnerBody(script, 512 * 1024).catch(() => "")))
+    throw Error("Direct Setup module check failed.");
+
   const api = await read("/api/setup", true).catch(() => undefined);
   if (
     api?.status !== 200 ||
-    !api.headers.get("content-type")?.startsWith("application/json")
+    !/^application\/json(?:\s*;|$)/i.test(api.headers.get("content-type") ?? "")
   ) {
     void api?.body?.cancel().catch(() => undefined);
     throw Error("Owner Setup storage check failed.");
   }
-  const data = await api.json().catch(() => undefined);
-  if (data?.draft !== null && data?.draft?.stage !== "started") {
+  const data = await readOwnerBody(api, 1024)
+    .then((body) => JSON.parse(body))
+    .catch(() => undefined);
+  if (
+    data?.draft !== null &&
+    (data?.draft?.stage !== "started" || Object.keys(data.draft).length !== 1)
+  ) {
     throw Error("Owner Setup storage check failed.");
   }
 }

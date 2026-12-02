@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,19 +20,95 @@ import {
 import {
   checkOwnerDeployment,
   maintenanceHeader,
+  readOwnerBody,
   rollOutOwnerRelease,
 } from "./rollout-owner-release.mjs";
 
-/** @typedef {import("./rollout-owner-release.mjs").ProductionDeployment} ProductionDeployment */
+/**
+ * A verified owner deployment used as the production rollback target.
+ * @typedef {import("./rollout-owner-release.mjs").ProductionDeployment} ProductionDeployment
+ */
 
-/** @typedef {import("./rollout-owner-release.mjs").DeploymentKind} DeploymentKind */
+/**
+ * Minimal validated metadata sent with every owner upload.
+ * @typedef {import("./rollout-owner-release.mjs").UploadIntent} UploadIntent
+ */
 
-/** @typedef {{ accountId: string, databaseId: string, project: string, readOnlyProject: string, site: string, token: string }} CloudflareOwnerConfig */
+/**
+ * Exact receipt used for bounded Pages status checks.
+ * @typedef {import("./rollout-owner-release.mjs").CandidateDeployment} CandidateDeployment
+ */
 
-const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+/**
+ * Private credentials and pinned deployment destinations for the release job.
+ * @typedef {{ accountId: string, databaseId: string, project: string, readOnlyProject: string, site: string, token: string }} CloudflareOwnerConfig
+ */
+
+const uuidPattern = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+const uuid = new RegExp(`^${uuidPattern}$`);
 const branch = "main";
-const releaseMessage = "Berth owner release";
-const maintenanceMessage = "Berth owner maintenance";
+const messagePattern = new RegExp(
+  `^Berth owner (release|maintenance)(?: \\((${uuidPattern})\\))?$`,
+);
+const receiptLimit = 32 * 1024;
+
+/**
+ * Distinguish terminal Pages results from work that can still become active.
+ * @param {{latest_stage?: {name?: string, status?: string}, is_skipped?: boolean} | null | undefined} deployment
+ */
+function deploymentStatus(deployment) {
+  const stage = deployment?.latest_stage;
+  if (
+    deployment?.is_skipped === true ||
+    ["failure", "canceled", "skipped"].includes(stage?.status ?? "")
+  )
+    return "failed";
+  if (stage?.name === "deploy" && stage.status === "success") return "deployed";
+  if (
+    ["queued", "initialize", "clone_repo", "build", "deploy"].includes(
+      stage?.name ?? "",
+    ) &&
+    ["success", "idle", "active"].includes(stage?.status ?? "")
+  )
+    return "pending";
+  return "unknown";
+}
+
+/**
+ * Project only the expected production metadata from a Pages deployment.
+ * Historical releases with a fixed commit message remain rollback candidates.
+ * @param {{id?: unknown, environment?: unknown, deployment_trigger?: {metadata?: {branch?: unknown, commit_dirty?: unknown, commit_hash?: unknown, commit_message?: unknown}}} | null | undefined} deployment
+ * @returns {ProductionDeployment}
+ */
+function ownerDeployment(deployment) {
+  const metadata = deployment?.deployment_trigger?.metadata;
+  const message =
+    typeof metadata?.commit_message === "string"
+      ? messagePattern.exec(metadata.commit_message)
+      : null;
+  const kind = message?.[1];
+  if (
+    deployment?.environment !== "production" ||
+    typeof deployment.id !== "string" ||
+    !uuid.test(deployment.id) ||
+    metadata?.branch !== branch ||
+    metadata.commit_dirty !== false ||
+    typeof metadata.commit_hash !== "string" ||
+    !/^[0-9a-f]{40}$/.test(metadata.commit_hash) ||
+    (kind !== "maintenance" && kind !== "release")
+  ) {
+    throw Error(
+      "Owner production deployment did not match a supported release or maintenance deployment.",
+    );
+  }
+  const attempt = message?.[2];
+  return {
+    id: deployment.id,
+    revision: metadata.commit_hash,
+    kind,
+    ...(attempt ? { attempt } : {}),
+  };
+}
 
 /**
  * Verify the Direct Upload destination and the persistent binding, and expose
@@ -49,7 +134,7 @@ export function cloudflareOwnerDeployments(config, request = fetch) {
         redirect: "error",
         signal: AbortSignal.timeout(8000),
       });
-      const result = await response.json();
+      const result = JSON.parse(await readOwnerBody(response, 256 * 1024));
       if (response.ok && result?.success === true && result.result) {
         return result.result;
       }
@@ -64,7 +149,7 @@ export function cloudflareOwnerDeployments(config, request = fetch) {
   return {
     /**
      * Resolve the live production deployment after validating its destination and bindings.
-     * @returns {Promise<ProductionDeployment | null>}
+     * @returns {Promise<import("./rollout-owner-release.mjs").ProductionState>}
      */
     async production() {
       const owner = await cloudflare(project, "GET");
@@ -73,7 +158,8 @@ export function cloudflareOwnerDeployments(config, request = fetch) {
         owner.name !== project ||
         owner.source != null ||
         owner.production_branch !== branch ||
-        (owner.subdomain !== host && !owner.domains?.includes(host))
+        (owner.subdomain !== host &&
+          (!Array.isArray(owner.domains) || !owner.domains.includes(host)))
       ) {
         throw Error(
           "Owner Pages project, production branch or Access origin did not match.",
@@ -85,36 +171,53 @@ export function cloudflareOwnerDeployments(config, request = fetch) {
       }
       if (
         settings.fail_open !== false ||
-        settings.compatibility_date?.slice(0, 10) !== pagesCompatibilityDate
+        typeof settings.compatibility_date !== "string" ||
+        settings.compatibility_date.slice(0, 10) !== pagesCompatibilityDate
       ) {
         throw Error(
           "Owner Pages production must use verified compatibility settings and fail closed.",
         );
       }
-      const deployment = owner.canonical_deployment;
-      if (deployment === null && owner.latest_deployment === null) return null;
-      const metadata = deployment?.deployment_trigger?.metadata;
+      const latest = owner.latest_deployment;
+      const canonical = owner.canonical_deployment;
+      const latestStatus = deploymentStatus(latest);
+      const pending =
+        latest != null &&
+        latest.environment !== "preview" &&
+        latestStatus !== "failed" &&
+        (canonical === null || latestStatus !== "deployed");
+      if (canonical === null) return { active: null, pending };
+      if (deploymentStatus(canonical) !== "deployed")
+        throw Error("Canonical owner production deployment is unavailable.");
+      return { active: ownerDeployment(canonical), pending };
+    },
+    /**
+     * Look up only the exact receipt ID and verify its original dispatch metadata.
+     * @param {CandidateDeployment} candidate
+     */
+    async status(candidate) {
+      if (!uuid.test(candidate.id))
+        throw Error("Invalid owner deployment receipt.");
+      const deployment = await cloudflare(
+        `${project}/deployments/${candidate.id}`,
+        "GET",
+      );
+      const received = ownerDeployment(deployment);
       if (
-        deployment?.environment !== "production" ||
-        deployment.latest_stage?.status !== "success" ||
-        !uuid.test(deployment.id ?? "") ||
-        metadata?.branch !== branch ||
-        metadata.commit_dirty !== false ||
-        !/^[0-9a-f]{40}$/.test(metadata.commit_hash ?? "") ||
-        ![maintenanceMessage, releaseMessage].includes(metadata.commit_message)
+        deployment.project_name !== project ||
+        received.id !== candidate.id ||
+        received.revision !== candidate.revision ||
+        received.kind !== candidate.kind ||
+        received.attempt !== candidate.attempt
       ) {
         throw Error(
-          "Owner production deployment did not match a supported release or maintenance deployment.",
+          "Pages deployment did not match the recorded owner upload.",
         );
       }
-      return {
-        id: deployment.id,
-        revision: metadata.commit_hash,
-        kind:
-          metadata.commit_message === maintenanceMessage
-            ? "maintenance"
-            : "release",
-      };
+      const state = deploymentStatus(deployment);
+      if (state === "unknown")
+        throw Error("Owner deployment status is uncertain.");
+      return state;
     },
     /** Observe the existing read-only project without modifying it. */
     async readOnlyProduction() {
@@ -148,17 +251,65 @@ export function cloudflareOwnerDeployments(config, request = fetch) {
 }
 
 /**
+ * Read the pinned Wrangler v1 Pages JSONL output without retaining other fields.
+ * A missing, conflicting or malformed receipt leaves the upload unresolved.
+ * @param {string} output
+ * @param {string} project
+ */
+export function wranglerDeploymentId(output, project) {
+  const unavailable =
+    "Owner deployment receipt is unavailable. Reconcile the recorded upload attempt in Pages.";
+  try {
+    const receipts = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry?.type === "pages-deploy");
+    const entry = receipts[0];
+    if (
+      receipts.length === 1 &&
+      entry.version === 1 &&
+      entry.pages_project === project &&
+      typeof entry.deployment_id === "string" &&
+      uuid.test(entry.deployment_id)
+    ) {
+      return entry.deployment_id;
+    }
+  } catch {
+    // JSONL may include private URLs and unreleased provider messages.
+  }
+  throw Error(unavailable);
+}
+
+/**
+ * Read the private Wrangler output without allocating memory for a larger file.
+ * @param {string} path
+ */
+function wranglerOutput(path) {
+  let fd;
+  try {
+    fd = openSync(path, "r");
+    const data = Buffer.alloc(receiptLimit + 1);
+    const size = readSync(fd, data, 0, data.byteLength, null);
+    return size > receiptLimit ? "" : data.toString("utf8", 0, size);
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
  * Upload only to the owner's production branch, either the validated release
  * package or a minimal maintenance response with no database access.
  * @param {CloudflareOwnerConfig} config
- * @param {string} revision
- * @param {DeploymentKind} kind
+ * @param {UploadIntent} intent
  */
-function publish(config, revision, kind) {
-  const maintenance = kind === "maintenance";
-  const cwd = maintenance
-    ? mkdtempSync(join(tmpdir(), "berth-owner-maintenance-"))
-    : ownerPages;
+function publish(config, intent) {
+  const maintenance = intent.kind === "maintenance";
+  const scratch = mkdtempSync(join(tmpdir(), "berth-owner-upload-"));
+  const cwd = maintenance ? scratch : ownerPages;
+  const output = join(scratch, "wrangler.jsonl");
   try {
     if (maintenance) {
       mkdirSync(join(cwd, "browser"));
@@ -175,7 +326,8 @@ function publish(config, revision, kind) {
       );
     }
     const { BERTH_OWNER_ACCESS_SESSION: _, ...environment } = process.env;
-    const upload = spawnSync(
+    // Wrangler's exit status cannot prove that Pages did or did not activate.
+    spawnSync(
       "pnpm",
       [
         "dlx",
@@ -188,21 +340,27 @@ function publish(config, revision, kind) {
         "--branch",
         branch,
         "--commit-hash",
-        revision,
+        intent.revision,
         "--commit-message",
-        maintenance ? maintenanceMessage : releaseMessage,
+        `Berth owner ${intent.kind} (${intent.attempt})`,
         "--commit-dirty=false",
       ],
       {
         cwd,
-        env: { ...environment, WRANGLER_SEND_METRICS: "false" },
+        env: {
+          ...environment,
+          WRANGLER_SEND_METRICS: "false",
+          WRANGLER_OUTPUT_FILE_PATH: output,
+          WRANGLER_LOG_PATH: join(scratch, "wrangler.log"),
+        },
         stdio: "ignore",
         timeout: 120_000,
+        killSignal: "SIGKILL",
       },
     );
-    if (upload.status !== 0) throw Error(`Owner ${kind} upload failed.`);
+    return wranglerDeploymentId(wranglerOutput(output), config.project);
   } finally {
-    if (maintenance) rmSync(cwd, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -250,8 +408,15 @@ async function deployOwnerRelease() {
     ...cloudflareOwnerDeployments(config),
     revision,
     /** Upload only the staged release package or the first release fallback. */
-    async publish(kind) {
-      publish(config, revision, kind);
+    async publish(intent) {
+      return publish(config, intent);
+    },
+    /** Emit only fixed labels, deployment IDs and the verified source metadata. */
+    record(evidence) {
+      writeSync(
+        process.stdout.fd,
+        `Owner rollout ${JSON.stringify(evidence)}\n`,
+      );
     },
     /** Exercise the configured owner Access boundary and candidate before accepting it. */
     check(deployment) {
