@@ -1850,3 +1850,502 @@ test("managed creation binds approvals to the Setup-confirmed runtime and curren
     200,
   );
 });
+
+/** Establish the one privately pinned OCI ledger using the owner role. */
+async function bindOciSetup(fixture: ManagedFixture) {
+  const owner = fixture.admin;
+  await owner.query("SET ROLE neondb_owner");
+  const { tenancy, region, namespace, compartment } = managedFixtureScope;
+  const { rows } = await owner.query<{ authority: string }>(
+    "SELECT berth_setup_control.authority($1) AS authority",
+    [tenancy],
+  );
+  const authority = rows[0]?.authority;
+  await owner.query(
+    `SELECT berth_setup_control.bind_oci_verification($1, $2, $3, $4, clock_timestamp())`,
+    [tenancy, authority, region, namespace],
+  );
+  const checks = {
+    hostedTriggersStopped: true,
+    queuedDeliveriesDrained: true,
+    executorRoutesStopped: true,
+    retryChecksStopped: true,
+    continuationsStopped: true,
+    ownerRunsStopped: true,
+    inventoryComplete: true,
+    reservesVerified: true,
+    managedDispatchDrained: true,
+  };
+  return { owner, tenancy, authority, compartment, checks };
+}
+
+test("owner authorizes one held OCI Setup intent and a lost permit response cannot send twice", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const { owner, tenancy, authority, compartment, checks } =
+    await bindOciSetup(fixture);
+  await owner.query("SELECT berth_request_activity.hold($1)", [tenancy]);
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 2),
+    "published",
+  );
+  const window = randomUUID();
+  const attempt = randomUUID();
+  const candidate = randomUUID();
+  const credential = randomUUID();
+  const authorized = await owner.query<{ status: unknown }>(
+    `SELECT berth_setup_control.authorize_oci_verification(
+      $1, $2, $3, $4, 'saved-target', $5, $6, $7, NULL,
+      clock_timestamp() + interval '10 minutes', clock_timestamp(), $8
+    ) AS status`,
+    [
+      tenancy,
+      authority,
+      window,
+      attempt,
+      candidate,
+      credential,
+      compartment,
+      checks,
+    ],
+  );
+  assert.equal(authorized.rows[0]?.status, "authorized");
+  const bridge = fixture.testSetupVerification();
+  await bridge.connect();
+  try {
+    const permit = () =>
+      bridge.query<{
+        status: { kind: string; receipt: string; operation: string };
+      }>(
+        `SELECT berth_setup_control.claim_oci_verification_read(
+          $1, $2, $3, $4, 'verify-namespace', NULL
+        ) AS status`,
+        [tenancy, authority, window, attempt],
+      );
+    const first = (await permit()).rows[0]?.status;
+    const replay = (await permit()).rows[0]?.status;
+    assert.equal(first?.kind, "dispatch");
+    assert.equal(first.operation, "get-namespace");
+    assert.equal(replay?.kind, "replayed");
+    assert.equal(replay.receipt, first.receipt);
+    await assert.rejects(
+      fixture.attestActivity(),
+      /OCI Setup verification must be sealed and drained/,
+    );
+
+    const receipt = createHash("sha256")
+      .update("fixture-namespace")
+      .digest("hex");
+    const namespaceResult = await bridge.query<{ status: string }>(
+      `SELECT berth_setup_control.record_oci_verification_read(
+        $1, $2, $3, $4, $5, 'ok', clock_timestamp(), $6
+      ) AS status`,
+      [tenancy, authority, window, attempt, first.receipt, receipt],
+    );
+    assert.equal(namespaceResult.rows[0]?.status, "recorded");
+    const buckets = await bridge.query<{
+      status: { kind: string; receipt: string };
+    }>(
+      `SELECT berth_setup_control.claim_oci_verification_read(
+        $1, $2, $3, $4, 'verify-buckets', $5
+      ) AS status`,
+      [tenancy, authority, window, attempt, compartment],
+    );
+    const listed = buckets.rows[0]?.status;
+    assert.equal(listed?.kind, "dispatch");
+    const bucketReceipt = createHash("sha256")
+      .update("fixture-buckets")
+      .digest("hex");
+    await bridge.query(
+      `SELECT berth_setup_control.record_oci_verification_read(
+        $1, $2, $3, $4, $5, 'ok', clock_timestamp(), $6
+      )`,
+      [tenancy, authority, window, attempt, listed.receipt, bucketReceipt],
+    );
+    const finish = await bridge.query<{ status: string }>(
+      "SELECT berth_setup_control.finish_oci_verification($1, $2, $3, $4) AS status",
+      [tenancy, authority, window, attempt],
+    );
+    assert.equal(finish.rows[0]?.status, "verified");
+    const read = async () => {
+      const result = await bridge.query<{ proof: Record<string, unknown> }>(
+        "SELECT berth_setup_control.oci_verification_proof($1, $2, $3, $4) AS proof",
+        [tenancy, authority, window, attempt],
+      );
+      return result.rows[0]?.proof;
+    };
+    const sealed = await read();
+    assert.equal(sealed?.reattested, false);
+    assert.deepEqual(
+      [
+        sealed?.candidate,
+        sealed?.credentialVersion,
+        sealed?.expectedRevision,
+        sealed?.compartment,
+      ],
+      [candidate, credential, null, compartment],
+    );
+    assert.equal(
+      Date.parse(String(sealed?.expiresAt)) -
+        Date.parse(String(sealed?.verifiedAt)),
+      900_000,
+    );
+    await owner.query(
+      "SELECT berth_setup_control.drain_oci_verification($1, $2, $3, clock_timestamp(), $4)",
+      [tenancy, authority, window, checks],
+    );
+    const projected = await owner.query<{
+      activity: {
+        dispatches: { id: string; dispatchedAt: string; chargedAt: string }[];
+      };
+    }>(
+      `SELECT berth_request_activity.facts($1, date_trunc('milliseconds', clock_timestamp())) AS activity`,
+      [tenancy],
+    );
+    const recorded = projected.rows[0]?.activity.dispatches;
+    assert.ok(recorded);
+    assert.deepEqual(
+      new Set(recorded.map(({ id }) => id)),
+      new Set([`setup-read-${first.receipt}`, `setup-read-${listed.receipt}`]),
+    );
+    assert.ok(recorded.every(({ chargedAt }) => Date.parse(chargedAt) > 0));
+    assert.equal(
+      await fixture.publishActivity("fixture-journal", 3, {
+        dispatches: recorded,
+      }),
+      "published",
+    );
+
+    await fixture.attestActivity();
+    assert.equal((await read())?.reattested, true);
+    const managedReader = fixture.testRole("read");
+    await managedReader.connect();
+    try {
+      const current = await managedReader.query<{
+        activity: { dispatches: { id: string }[] };
+      }>(
+        `SELECT berth_request_activity.projection($1, statement_timestamp()) AS activity`,
+        [tenancy],
+      );
+      assert.equal(current.rows[0]?.activity.dispatches.length, 2);
+    } finally {
+      await managedReader.end();
+    }
+
+    // Age the stored successful verification while keeping the original dispatch window and hold.
+    await owner.query(
+      `WITH aged AS (SELECT clock_timestamp() - interval '16 minutes' AS verified)
+        UPDATE berth_setup_control.oci_window SET sealed_at = aged.verified, verified_at = aged.verified
+        FROM aged WHERE id = $1`,
+      [window],
+    );
+    assert.equal(await read(), null);
+  } finally {
+    await bridge.end();
+  }
+});
+
+test("held OCI Setup requires fresh, complete source and meter evidence and protects cleanup", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const { owner, tenancy, authority, compartment, checks } =
+    await bindOciSetup(fixture);
+  const statement = `SELECT berth_setup_control.authorize_oci_verification(
+    $1, $2, $3, $4, $5, $6, $7, $8, NULL,
+    clock_timestamp() + interval '30 minutes', clock_timestamp(), $9
+  ) AS status`;
+  const window = randomUUID();
+  const attempt = randomUUID();
+  const send = async (intent = "saved-target") => {
+    const { rows } = await owner.query<{ status: string }>(statement, [
+      tenancy,
+      authority,
+      window,
+      attempt,
+      intent,
+      randomUUID(),
+      randomUUID(),
+      compartment,
+      checks,
+    ]);
+    return rows[0]?.status;
+  };
+
+  await owner.query("BEGIN");
+  await owner.query("SELECT berth_request_activity.hold($1)", [tenancy]);
+  assert.equal(await send(), "hold-required");
+  await owner.query("COMMIT");
+  assert.equal(await send(), "headroom-unavailable");
+  const reserves = [{ id: "fixture-cleanup", requests: 9, kind: "cleanup" }];
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 2, { reserves }),
+    "published",
+  );
+  const allowance = await owner.query<{ monthly: unknown }>(
+    "SELECT monthly FROM berth_oci_allowances.storage WHERE tenancy = $1",
+    [tenancy],
+  );
+  const monthly = allowance.rows[0]?.monthly;
+  await owner.query(
+    `UPDATE berth_oci_allowances.storage SET monthly = jsonb_set(monthly, '{requests,reading,used}', '49988')
+      WHERE tenancy = $1`,
+    [tenancy],
+  );
+  assert.equal(await send("first-selection"), "headroom-unavailable");
+  await owner.query(
+    `UPDATE berth_oci_allowances.storage
+      SET monthly = jsonb_set(monthly, '{requests,reading,expiresAt}', '"2000-01-01T00:00:00.000Z"')
+      WHERE tenancy = $1`,
+    [tenancy],
+  );
+  assert.equal(await send(), "headroom-unavailable");
+  await owner.query(
+    "UPDATE berth_oci_allowances.storage SET monthly = $2 WHERE tenancy = $1",
+    [tenancy, monthly],
+  );
+  await owner.query(
+    "UPDATE berth_request_activity.revision SET observed_at = clock_timestamp() - interval '16 minutes' WHERE tenancy = $1",
+    [tenancy],
+  );
+  assert.equal(await send(), "headroom-unavailable");
+  const observedAt = new Date().toISOString();
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 3, {
+      reserves,
+      observedAt,
+    }),
+    "published",
+  );
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 3, {
+      reserves: [],
+      observedAt,
+    }),
+    "conflicting",
+  );
+  assert.equal(await send(), "headroom-unavailable");
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 4, { reserves }),
+    "published",
+  );
+  assert.equal(await send(), "authorized");
+  const bridge = fixture.testSetupVerification();
+  await bridge.connect();
+  try {
+    const claim = async () => {
+      const result = await bridge.query<{
+        status: { kind: string; remainingMs?: number };
+      }>(
+        `SELECT berth_setup_control.claim_oci_verification_read($1, $2, $3, $4, 'verify-namespace', NULL) AS status`,
+        [tenancy, authority, window, attempt],
+      );
+      return result.rows[0]?.status;
+    };
+    await owner.query(
+      `UPDATE berth_oci_allowances.storage SET monthly = jsonb_set(monthly, '{requests,reading,used}', '49991')
+        WHERE tenancy = $1`,
+      [tenancy],
+    );
+    assert.deepEqual(await claim(), { kind: "unavailable" });
+    await owner.query(
+      "UPDATE berth_oci_allowances.storage SET monthly = $2 WHERE tenancy = $1",
+      [tenancy, monthly],
+    );
+    await bridge.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert.deepEqual(await claim(), { kind: "unavailable" });
+    await bridge.query("ROLLBACK");
+    const authorized = await claim();
+    assert.equal(authorized?.kind, "dispatch");
+    assert.ok(authorized.remainingMs && authorized.remainingMs <= 10_000);
+  } finally {
+    await bridge.end();
+  }
+});
+
+test("an OCI Setup timeout fences replay and carries a known read across UTC rollover after drain", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const { owner, tenancy, authority, compartment, checks } =
+    await bindOciSetup(fixture);
+  await owner.query("SELECT berth_request_activity.hold($1)", [tenancy]);
+  assert.equal(
+    await fixture.publishActivity("fixture-journal", 2),
+    "published",
+  );
+  const window = randomUUID();
+  const attempt = randomUUID();
+  const bridge = fixture.testSetupVerification();
+  const competitor = fixture.testSetupVerification();
+  await Promise.all([bridge.connect(), competitor.connect()]);
+  try {
+    await assert.rejects(
+      bridge.query("SELECT * FROM berth_setup_control.oci_read"),
+      { code: "42501" },
+    );
+    await assert.rejects(
+      bridge.query(
+        "SELECT berth_setup_control.bind_oci_verification($1, $2, 'eu-frankfurt-1', 'fixture', clock_timestamp())",
+        [tenancy, authority],
+      ),
+      { code: "42501" },
+    );
+    const newWindow = async (id: string, run: string) => {
+      const result = await owner.query<{ status: string }>(
+        `SELECT berth_setup_control.authorize_oci_verification(
+          $1, $2, $3, $4, 'reconnect', $5, $6, $7, NULL,
+          clock_timestamp() + interval '10 minutes', clock_timestamp(), $8
+        ) AS status`,
+        [
+          tenancy,
+          authority,
+          id,
+          run,
+          randomUUID(),
+          randomUUID(),
+          compartment,
+          checks,
+        ],
+      );
+      return result.rows[0]?.status;
+    };
+    assert.equal(await newWindow(window, attempt), "authorized");
+    assert.equal(await newWindow(randomUUID(), randomUUID()), "window-in-use");
+    const permits = await Promise.all(
+      [bridge, competitor].map((client) =>
+        client.query<{
+          status: { kind: string; receipt: string; deadline: string };
+        }>(
+          `SELECT berth_setup_control.claim_oci_verification_read($1, $2, $3, $4, 'verify-namespace', NULL) AS status`,
+          [tenancy, authority, window, attempt],
+        ),
+      ),
+    );
+    const outcomes = permits.map(({ rows }) => rows[0]?.status);
+    assert.deepEqual(outcomes.map((item) => item?.kind).sort(), [
+      "dispatch",
+      "replayed",
+    ]);
+    const committed = outcomes.find((item) => item?.kind === "dispatch");
+    assert.ok(committed);
+    await bridge.query(
+      "SELECT berth_setup_control.seal_oci_verification($1, $2, $3, $4)",
+      [tenancy, authority, window, attempt],
+    );
+    const drain = async () => {
+      const result = await owner.query<{ status: string }>(
+        "SELECT berth_setup_control.drain_oci_verification($1, $2, $3, clock_timestamp(), $4) AS status",
+        [tenancy, authority, window, checks],
+      );
+      return result.rows[0]?.status;
+    };
+    assert.equal(await drain(), "drain-required");
+    await assert.rejects(
+      fixture.attestActivity(),
+      /OCI Setup verification must be sealed and drained/,
+    );
+
+    // Advance only the synthetic permit's deadline so the test observes timeout without wall-clock delay.
+    await owner.query(
+      "UPDATE berth_setup_control.oci_read SET dispatched_at = clock_timestamp() - interval '20 seconds', deadline = clock_timestamp() - interval '10 seconds' WHERE id = $1",
+      [committed.receipt],
+    );
+    assert.equal(await drain(), "drained");
+    await owner.query(
+      "SELECT berth_request_activity.close_source($1, 'fixture-journal', 2)",
+      [tenancy],
+    );
+
+    const nextMonthFacts = async () => {
+      const projection = await owner.query<{
+        activity: { dispatches: { id: string; chargedAt: string | null }[] };
+      }>(
+        `SELECT berth_request_activity.facts($1, date_trunc('month', clock_timestamp(), 'UTC') + interval '1 month') AS activity`,
+        [tenancy],
+      );
+      return projection.rows[0]?.activity.dispatches;
+    };
+    assert.deepEqual(
+      (await nextMonthFacts())?.map(({ id, chargedAt }) => [id, chargedAt]),
+      [[`setup-read-${committed.receipt}`, null]],
+    );
+    await fixture.attestActivity();
+    const available = await owner.query<{ reason: string | null }>(
+      "SELECT berth_setup_control.blocker($1) AS reason",
+      [tenancy],
+    );
+    assert.equal(available.rows[0]?.reason, null);
+    await owner.query("SELECT berth_request_activity.hold($1)", [tenancy]);
+    const nextWindow = randomUUID();
+    const nextAttempt = randomUUID();
+    assert.equal(await newWindow(nextWindow, nextAttempt), "authorized");
+
+    await owner.query(
+      `SELECT berth_setup_control.resolve_oci_verification_read($1, $2, $3, $4, NULL, true)`,
+      [tenancy, authority, window, committed.receipt],
+    );
+    assert.deepEqual(await nextMonthFacts(), []);
+
+    const nextArgs = [tenancy, authority, nextWindow, nextAttempt];
+    const nextPermit = await bridge.query<{ status: { receipt: string } }>(
+      `SELECT berth_setup_control.claim_oci_verification_read($1, $2, $3, $4, 'verify-namespace', NULL) AS status`,
+      nextArgs,
+    );
+    const nextReceipt = nextPermit.rows[0]?.status.receipt;
+    assert.ok(nextReceipt);
+    const record = (
+      outcome: string,
+      charge: string | null,
+      digest: string | null,
+    ) =>
+      bridge.query<{ status: string }>(
+        `SELECT berth_setup_control.record_oci_verification_read($1, $2, $3, $4, $5, $6, $7, $8) AS status`,
+        [...nextArgs, nextReceipt, outcome, charge, digest],
+      );
+    assert.equal(
+      (await record("unknown", null, null)).rows[0]?.status,
+      "recorded",
+    );
+    const lateCharge = new Date().toISOString();
+    const lateDigest = createHash("sha256")
+      .update("fixture-late-result")
+      .digest("hex");
+    assert.equal(
+      (await record("ok", lateCharge, lateDigest)).rows[0]?.status,
+      "recorded",
+    );
+    assert.equal(
+      (await record("ok", lateCharge, lateDigest)).rows[0]?.status,
+      "recorded",
+    );
+    const finished = await bridge.query<{ status: string }>(
+      "SELECT berth_setup_control.finish_oci_verification($1, $2, $3, $4) AS status",
+      nextArgs,
+    );
+    assert.equal(finished.rows[0]?.status, "unavailable");
+    await owner.query(
+      "SELECT berth_setup_control.drain_oci_verification($1, $2, $3, clock_timestamp(), $4)",
+      [tenancy, authority, nextWindow, checks],
+    );
+    await fixture.registerActivity("fixture-unknown-journal");
+    assert.equal(
+      await fixture.publishActivity("fixture-unknown-journal", 1, {
+        dispatches: [
+          {
+            id: "fixture-possible-write",
+            dispatchedAt: new Date().toISOString(),
+            chargedAt: null,
+          },
+        ],
+      }),
+      "published",
+    );
+    await fixture.attestActivity();
+    const blocked = await owner.query<{ reason: string }>(
+      "SELECT berth_setup_control.blocker($1) AS reason",
+      [tenancy],
+    );
+    assert.equal(blocked.rows[0]?.reason, "unresolved-write");
+  } finally {
+    await Promise.all([bridge.end(), competitor.end()]);
+  }
+});

@@ -37,7 +37,7 @@ invocation and has no Pages route.
 
 ## Private bindings and roles
 
-Use versions 014 through 030 of the migrations relevant to this application, in
+Use versions 014 through 031 of the migrations relevant to this application, in
 order. The separate OCI allowance collector and owner evidence writer retain
 their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
@@ -118,6 +118,9 @@ use their dedicated Function and existing private upstream bindings. Keep all
 service tokens, connection URLs, key material and raw evidence server-side.
 
 ## Setup target activation
+
+[Held OCI Setup verification](held-oci-setup-verification.md) defines the
+restricted window, receipt and proof contract installed by migration 031.
 
 Migration `028_setup_target_activation.sql` installs the Setup revision pointer
 in the existing managed ledger. The owner Setup Pages deployment keeps verified

@@ -42,6 +42,7 @@ export const managedFixtureScope = fixtureBucketScope;
 const scope = managedFixtureScope;
 const password = "berth-test-only";
 const importerRole = "berth_request_importer";
+const setupVerificationRole = "berth_setup_verification";
 const cutoverChecks = {
   hostedTriggersStopped: true,
   queuedDeliveriesDrained: true,
@@ -340,7 +341,7 @@ export async function managedHostingFixture(includeLegacy = false) {
       "DROP SCHEMA berth_setup_control, berth_request_activity, berth_bucket, berth_oci_allowances CASCADE",
     );
     await admin.query(
-      `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles, importerRole].join(", ")}`,
+      `DROP ROLE ${[...Object.values(managedBucketRoles), ...collectorRoles, importerRole, setupVerificationRole].join(", ")}`,
     );
     if (includeLegacy) {
       await admin.query(
@@ -423,10 +424,15 @@ export async function managedHostingFixture(includeLegacy = false) {
       "028_setup_target_activation",
       "029_bucket_execution_start",
       "030_setup_operation_readiness",
+      "031_held_oci_setup_verification",
     ]) {
       await admin.query(await readFile(new URL(`${name}.sql`, origin), "utf8"));
     }
-    for (const role of [...Object.values(managedBucketRoles), importerRole])
+    for (const role of [
+      ...Object.values(managedBucketRoles),
+      importerRole,
+      setupVerificationRole,
+    ])
       await admin.query(`ALTER ROLE ${role} LOGIN PASSWORD '${password}'`);
   } catch (error) {
     await admin.end();
@@ -645,6 +651,9 @@ export async function managedHostingFixture(includeLegacy = false) {
     },
     testRole(access: keyof typeof managedBucketRoles) {
       return new Client({ ...local, user: managedBucketRoles[access] });
+    },
+    testSetupVerification() {
+      return new Client({ ...local, user: setupVerificationRole });
     },
     admin,
     async close() {
