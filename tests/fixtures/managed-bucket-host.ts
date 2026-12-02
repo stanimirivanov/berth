@@ -655,6 +655,9 @@ export async function managedHostingFixture(includeLegacy = false) {
     testSetupVerification() {
       return new Client({ ...local, user: setupVerificationRole });
     },
+    testOwner() {
+      return new Client({ ...local, user: "postgres" });
+    },
     admin,
     async close() {
       try {

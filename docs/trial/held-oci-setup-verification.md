@@ -22,8 +22,10 @@ managed dispatch and the independent dispatch paths used for the existing
 cutover attestation. Refresh all open sources under the hold. Verify the
 cutover checks and add `managedDispatchDrained: true` to the same checks object
 for window authorization and drain. Use the actual time the checks were
-completed. PostgreSQL also checks the outstanding managed provisioning,
-teardown, Retry, verification and name-refresh claims.
+completed. The checks must follow the latest retained source publication,
+source closure, or local request resolution. PostgreSQL also checks for
+managed provisioning, teardown, Retry, verification and name-refresh claims
+that could still be used at the time of the checks.
 
 As owner, call `berth_setup_control.authorize_oci_verification` with the
 following positional arguments.
@@ -63,8 +65,8 @@ exact call to learn its state.
 | Function and trailing arguments | Contract |
 | --- | --- |
 | `claim_oci_verification_read(step, compartment)` | `dispatch` identifies the receipt UUID, fixed operation, verified scope, UTC deadline, and conservative `remainingMs` at the database. `replayed` returns the receipt and saved outcome, which is null while unsettled. `unavailable` confers no authority. |
-| `record_oci_verification_read(receipt, outcome, charged_at, receipt_digest)` | `ok` or `failed` requires a qualified charge timestamp and the lowercase SHA-256 digest of the OCI request ID. Use `unknown` with null charge and digest for an unqualified result. A recorded failure or late result seals the window and preserves its debit. Reuse identical accepted arguments to obtain `recorded` after a lost response. A qualifying receipt can still reconcile an unknown debit after sealing. |
-| `finish_oci_verification()` | Commits `verified` and seals the window after both final verification reads returned qualifying, successful results. Exact replay returns `verified`. An early call returns `verification-incomplete`. |
+| `record_oci_verification_read(receipt, outcome, charged_at, receipt_digest)` | `ok` or `failed` requires a qualified charge timestamp and the lowercase SHA-256 digest of the OCI request ID. Use `unknown` with null charge and digest for an unqualified result. A recorded failure or late result seals the window and preserves its debit. A qualifying final bucket result accepted before its cutoff seals the window and commits proof with the receipt. Reuse identical accepted arguments to obtain `recorded` after a lost response. A qualifying receipt can still reconcile an unknown debit after sealing. |
+| `finish_oci_verification()` | Returns `verified` for the committed successful verification, including after the dispatch cutoff or a lost response. An early call returns `verification-incomplete`. |
 | `seal_oci_verification()` | Fences dispatch and releases the unspent cap. Seal after abandonment or timeout and before owner drain. |
 | `oci_verification_proof()` | Returns the exact candidate, credential version, expected revision, target coordinates, window, intent and hold identity. `reattested` records whether the original hold reopened under the owner procedure after drain. Proof expires 15 minutes after verification. A replacement hold invalidates the proof. |
 
@@ -90,7 +92,8 @@ qualified result.
 
 After sealing, the owner calls `drain_oci_verification(tenancy, authority,
 window, checked_at, checks)` after checking the stopped dispatch paths.
-An unsettled permit with time remaining blocks drain. Expiry ends dispatch
+At the time of the checks, each permit must have a recorded qualifying receipt,
+an exact owner resolution, or an expired deadline. Expiry ends dispatch
 authority and the owner still supplies the dated drain checks. Then use
 `berth_request_activity.attest` with its existing checks object to reopen
 managed admission. It rejects a check that precedes the Setup drain.
@@ -103,6 +106,8 @@ unclassified requests retain their existing handling. The owner can record
 exact per-send charge or no-send proof with
 `resolve_oci_verification_read(tenancy, authority, window, receipt, charged_at,
 not_dispatched)` after sealing. Preserve the underlying evidence privately.
+If retained sources copied the read, reconcile each matching copy with the
+same disposition. Conflicting copies leave request headroom unavailable.
 A charge or no-send disposition never substitutes for successful verification.
 
 Run the disposable PostgreSQL lifecycle suites for local verification. The

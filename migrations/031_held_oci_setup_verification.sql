@@ -57,12 +57,14 @@ CREATE TABLE berth_setup_control.oci_read (
   settled_at timestamptz,
   outcome text CHECK (outcome IN ('ok', 'failed', 'unknown')),
   charged_at timestamptz CHECK (charged_at >= dispatched_at),
+  resolved_at timestamptz,
   receipt_digest text CHECK (receipt_digest ~ '^[0-9a-f]{64}$'),
   not_dispatched boolean NOT NULL DEFAULT false,
   UNIQUE (window_id, step),
   CHECK ((step = 'verify-buckets') = (compartment IS NOT NULL)),
   CHECK ((settled_at IS NULL) = (outcome IS NULL)),
   CHECK (receipt_digest IS NULL OR charged_at IS NOT NULL),
+  CHECK ((resolved_at IS NOT NULL) = (charged_at IS NOT NULL OR not_dispatched)),
   CHECK (NOT not_dispatched OR (charged_at IS NULL AND outcome IS DISTINCT FROM 'ok'))
 );
 
@@ -87,22 +89,22 @@ BEGIN
 END $$;
 
 -- Stop independent paths by owner observation. Check for still-valid managed dispatch claims as well.
-CREATE FUNCTION berth_setup_control.managed_dispatch_drained(p_tenancy text, p_now timestamptz)
+CREATE FUNCTION berth_setup_control.managed_dispatch_drained(p_tenancy text, p_checked_at timestamptz)
 RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT NOT EXISTS (
-    SELECT FROM berth_bucket.operation o WHERE o.tenancy = p_tenancy AND o.lease_until > p_now
+    SELECT FROM berth_bucket.operation o WHERE o.tenancy = p_tenancy AND o.lease_until > p_checked_at
   ) AND NOT EXISTS (
     SELECT FROM berth_bucket.retry r JOIN berth_bucket.operation o ON o.id = r.operation
-    WHERE o.tenancy = p_tenancy AND r.proof IS NULL AND r.deadline > p_now
+    WHERE o.tenancy = p_tenancy AND (r.proof IS NULL OR r.observed_at > p_checked_at) AND r.deadline > p_checked_at
   ) AND NOT EXISTS (
     SELECT FROM berth_bucket.verification v JOIN berth_bucket.operation o ON o.id = v.operation
-    WHERE o.tenancy = p_tenancy AND v.settled_at IS NULL AND v.deadline > p_now
+    WHERE o.tenancy = p_tenancy AND (v.settled_at IS NULL OR v.settled_at > p_checked_at) AND v.deadline > p_checked_at
   ) AND NOT EXISTS (
     SELECT FROM berth_bucket.teardown t JOIN berth_bucket.operation o ON o.id = t.provisioning
-    WHERE o.tenancy = p_tenancy AND t.lease_until > p_now
+    WHERE o.tenancy = p_tenancy AND t.lease_until > p_checked_at
   ) AND NOT EXISTS (
     SELECT FROM berth_bucket.name_refresh_request r JOIN berth_bucket.name_refresh a ON a.id = r.attempt
-    WHERE a.tenancy = p_tenancy AND r.settled_at IS NULL AND r.deadline > p_now
+    WHERE a.tenancy = p_tenancy AND (r.settled_at IS NULL OR r.settled_at > p_checked_at) AND r.deadline > p_checked_at
   )
 $$;
 
@@ -229,6 +231,19 @@ BEGIN
     (date_trunc('month', p_now AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC') END;
 END $$;
 
+-- Both stop procedures require checks made against the latest retained request activity.
+CREATE FUNCTION berth_request_activity.owner_evidence_current(p_tenancy text, p_checked_at timestamptz)
+RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+  SELECT NOT EXISTS (
+    SELECT FROM berth_request_activity.revision WHERE tenancy = p_tenancy AND published_at > p_checked_at
+  ) AND NOT EXISTS (
+    SELECT FROM berth_request_activity.source WHERE tenancy = p_tenancy AND closed_at > p_checked_at
+  ) AND NOT EXISTS (
+    SELECT FROM berth_request_activity.local_resolution WHERE tenancy = p_tenancy AND observed_at > p_checked_at
+  )
+$$;
+REVOKE ALL ON FUNCTION berth_request_activity.owner_evidence_current(text,timestamptz) FROM PUBLIC;
+
 -- Validate the observed stop against the committed hold and latest source publications under the tenancy lock.
 CREATE FUNCTION berth_setup_control.oci_drain_evidence(
   p_tenancy text, p_hold timestamptz, p_checked_at timestamptz, p_checks jsonb, p_now timestamptz
@@ -237,7 +252,8 @@ CREATE FUNCTION berth_setup_control.oci_drain_evidence(
     AND p_checks = '{"hostedTriggersStopped":true,"queuedDeliveriesDrained":true,"executorRoutesStopped":true,
       "retryChecksStopped":true,"continuationsStopped":true,"ownerRunsStopped":true,"inventoryComplete":true,
       "reservesVerified":true,"managedDispatchDrained":true}'::jsonb
-    AND berth_setup_control.managed_dispatch_drained(p_tenancy, p_now), false)
+    AND berth_request_activity.owner_evidence_current(p_tenancy, p_checked_at)
+    AND berth_setup_control.managed_dispatch_drained(p_tenancy, p_checked_at), false)
 $$;
 
 CREATE FUNCTION berth_setup_control.authorize_oci_verification(
@@ -443,7 +459,8 @@ DECLARE
   saved berth_setup_control.oci_read%ROWTYPE;
 BEGIN
   PERFORM berth_request_activity.lock_tenancy(p_tenancy);
-  IF p_authority IS NULL OR p_authority IS DISTINCT FROM berth_setup_control.authority(p_tenancy)
+  IF current_setting('transaction_isolation') <> 'read committed'
+    OR p_authority IS NULL OR p_authority IS DISTINCT FROM berth_setup_control.authority(p_tenancy)
   THEN RETURN 'unavailable'; END IF;
   SELECT r.* INTO saved FROM berth_setup_control.oci_read r
   JOIN berth_setup_control.oci_window w ON w.id = r.window_id
@@ -467,11 +484,20 @@ BEGIN
   ) THEN RETURN 'result-conflict'; END IF;
   IF saved.charged_at IS NOT NULL AND p_charged_at IS NOT NULL
     AND saved.charged_at <> date_trunc('milliseconds', p_charged_at) THEN RETURN 'result-conflict'; END IF;
+  now_at := clock_timestamp();
   UPDATE berth_setup_control.oci_read SET settled_at = COALESCE(settled_at, now_at), outcome = p_outcome,
-    charged_at = COALESCE(charged_at, date_trunc('milliseconds', p_charged_at)), receipt_digest = p_receipt_digest
+    charged_at = COALESCE(charged_at, date_trunc('milliseconds', p_charged_at)), receipt_digest = p_receipt_digest,
+    resolved_at = COALESCE(resolved_at, CASE WHEN p_charged_at IS NOT NULL THEN now_at END)
   WHERE id = p_receipt;
   IF p_outcome <> 'ok' OR now_at >= saved.deadline THEN
     UPDATE berth_setup_control.oci_window SET sealed_at = now_at WHERE id = p_window AND sealed_at IS NULL;
+  ELSIF saved.step = 'verify-buckets' AND saved.outcome IS NULL THEN
+    -- This permit already required a successful namespace receipt. Commit the proof with the final receipt.
+    UPDATE berth_setup_control.oci_window w
+    SET compartment = saved.compartment, sealed_at = now_at, verified_at = now_at
+    FROM berth_request_activity.authority a
+    WHERE w.id = p_window AND w.sealed_at IS NULL AND w.deadline > now_at
+      AND a.tenancy = w.tenancy AND a.held AND a.hold_transaction = w.hold_transaction;
   END IF;
   RETURN 'recorded';
 END $$;
@@ -489,38 +515,25 @@ BEGIN
   RETURN CASE WHEN FOUND THEN 'sealed' ELSE 'unavailable' END;
 END $$;
 
--- Successful final verification seals the exact candidate and its verification timestamp in the same transaction.
+-- Report the saved completion independently of how long the client took to acknowledge it.
 CREATE FUNCTION berth_setup_control.finish_oci_verification(
   p_tenancy text, p_authority text, p_window uuid, p_attempt uuid
 ) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock_timeout = '1500ms' AS $$
 DECLARE
-  now_at timestamptz;
   saved berth_setup_control.oci_window%ROWTYPE;
-  target text;
 BEGIN
   PERFORM berth_request_activity.lock_tenancy(p_tenancy);
-  IF p_authority IS NULL OR p_authority IS DISTINCT FROM berth_setup_control.authority(p_tenancy)
+  IF current_setting('transaction_isolation') <> 'read committed'
+    OR p_authority IS NULL OR p_authority IS DISTINCT FROM berth_setup_control.authority(p_tenancy)
   THEN RETURN 'unavailable'; END IF;
   SELECT * INTO saved FROM berth_setup_control.oci_window
     WHERE (tenancy, id, attempt) = (p_tenancy, p_window, p_attempt);
   IF NOT FOUND THEN RETURN 'unavailable'; END IF;
   IF saved.verified_at IS NOT NULL THEN RETURN 'verified'; END IF;
-  now_at := clock_timestamp();
-  IF saved.sealed_at IS NOT NULL OR now_at >= saved.deadline
-    OR current_setting('transaction_isolation') <> 'read committed' OR NOT EXISTS (
+  IF saved.sealed_at IS NOT NULL OR clock_timestamp() >= saved.deadline OR NOT EXISTS (
     SELECT FROM berth_request_activity.authority WHERE tenancy = p_tenancy AND held AND hold_transaction = saved.hold_transaction
   ) THEN RETURN 'unavailable'; END IF;
-  SELECT compartment INTO target FROM berth_setup_control.oci_read
-    WHERE window_id = p_window AND step = 'verify-buckets' AND outcome = 'ok' AND receipt_digest IS NOT NULL;
-  IF target IS NULL OR NOT EXISTS (
-    SELECT FROM berth_setup_control.oci_read
-    WHERE window_id = p_window AND step = 'verify-namespace' AND outcome = 'ok' AND receipt_digest IS NOT NULL
-  ) OR EXISTS (
-    SELECT FROM berth_setup_control.oci_read WHERE window_id = p_window AND outcome IS DISTINCT FROM 'ok'
-  ) THEN RETURN 'verification-incomplete'; END IF;
-  UPDATE berth_setup_control.oci_window SET compartment = target, sealed_at = now_at, verified_at = now_at
-    WHERE id = p_window;
-  RETURN 'verified';
+  RETURN 'verification-incomplete';
 END $$;
 
 -- A seal and a subsequent explicit owner observation are both needed to release in-flight authority.
@@ -533,7 +546,8 @@ DECLARE
   current_hold timestamptz;
 BEGIN
   PERFORM berth_request_activity.lock_tenancy(p_tenancy);
-  IF p_authority IS NULL OR p_authority IS DISTINCT FROM berth_setup_control.authority(p_tenancy)
+  IF current_setting('transaction_isolation') <> 'read committed'
+    OR p_authority IS NULL OR p_authority IS DISTINCT FROM berth_setup_control.authority(p_tenancy)
   THEN RETURN 'unavailable'; END IF;
   SELECT * INTO saved FROM berth_setup_control.oci_window WHERE (tenancy, id) = (p_tenancy, p_window);
   IF NOT FOUND THEN RETURN 'unavailable'; END IF;
@@ -544,7 +558,7 @@ BEGIN
     OR NOT berth_setup_control.oci_drain_evidence(p_tenancy, GREATEST(current_hold, saved.sealed_at), p_checked_at, p_checks, now_at)
     OR EXISTS (
       SELECT FROM berth_setup_control.oci_read WHERE window_id = p_window
-        AND charged_at IS NULL AND NOT not_dispatched AND deadline > p_checked_at
+        AND deadline > p_checked_at AND (resolved_at IS NULL OR resolved_at > p_checked_at)
     )
   THEN RETURN 'drain-required'; END IF;
   UPDATE berth_setup_control.oci_window SET drained_at = p_checked_at WHERE id = p_window;
@@ -575,22 +589,36 @@ BEGIN
       THEN 'recorded' ELSE 'result-conflict' END;
   END IF;
   UPDATE berth_setup_control.oci_read
-  SET charged_at = date_trunc('milliseconds', p_charged_at), not_dispatched = p_not_dispatched WHERE id = p_receipt;
+  SET charged_at = date_trunc('milliseconds', p_charged_at), not_dispatched = p_not_dispatched,
+    resolved_at = clock_timestamp() WHERE id = p_receipt;
   RETURN 'recorded';
 END $$;
 
--- Preserve the existing owner procedure and block it while any earlier Setup permit could still be used.
-ALTER FUNCTION berth_request_activity.attest(text,timestamptz,jsonb) RENAME TO attest_after_setup_drain;
-CREATE FUNCTION berth_request_activity.attest(p_tenancy text, p_checked_at timestamptz, p_checks jsonb)
+-- Keep one owner attestation entry point and preserve its privileges and checks.
+CREATE OR REPLACE FUNCTION berth_request_activity.attest(p_tenancy text, p_checked_at timestamptz, p_checks jsonb)
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE now_at timestamptz;
 BEGIN
   PERFORM berth_request_activity.lock_tenancy(p_tenancy);
   IF current_setting('transaction_isolation') <> 'read committed' OR EXISTS (
     SELECT FROM berth_setup_control.oci_window
     WHERE tenancy = p_tenancy AND (drained_at IS NULL OR drained_at > p_checked_at)
   ) THEN RAISE EXCEPTION 'OCI Setup verification must be sealed and drained'; END IF;
-  PERFORM berth_request_activity.attest_after_setup_drain(p_tenancy, p_checked_at, p_checks);
-END $$;
+  now_at := clock_timestamp();
+  IF p_checked_at IS NULL OR NOT isfinite(p_checked_at)
+     OR p_checked_at NOT BETWEEN now_at - interval '15 minutes' AND now_at
+     OR p_checks IS DISTINCT FROM '{"hostedTriggersStopped":true,"queuedDeliveriesDrained":true,
+       "executorRoutesStopped":true,"retryChecksStopped":true,"continuationsStopped":true,
+       "ownerRunsStopped":true,"inventoryComplete":true,"reservesVerified":true}'::jsonb
+     OR berth_request_activity.facts(p_tenancy, date_trunc('milliseconds', now_at)) IS NULL
+  THEN RAISE EXCEPTION 'Cutover evidence incomplete'; END IF;
+  IF NOT berth_request_activity.owner_evidence_current(p_tenancy, p_checked_at)
+  THEN RAISE EXCEPTION 'Attestation predates current request activity evidence'; END IF;
+  UPDATE berth_request_activity.authority SET held = false, attested_at = p_checked_at, checks = p_checks
+    WHERE tenancy = p_tenancy AND p_checked_at >= held_at;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Attestation predates the admission hold'; END IF;
+END
+$$;
 
 -- Proof stays valid for fifteen minutes from successful verification, independently of dispatch deadlines.
 CREATE FUNCTION berth_setup_control.oci_verification_proof(
@@ -612,7 +640,6 @@ CREATE FUNCTION berth_setup_control.oci_verification_proof(
     AND statement_timestamp() < w.verified_at + interval '15 minutes'
 $$;
 
-REVOKE ALL ON FUNCTION berth_request_activity.attest(text,timestamptz,jsonb) FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA berth_setup_control FROM PUBLIC;
 GRANT USAGE ON SCHEMA berth_setup_control TO berth_setup_verification;
 GRANT EXECUTE ON FUNCTION berth_setup_control.claim_oci_verification_read(text,text,uuid,uuid,text,text),
