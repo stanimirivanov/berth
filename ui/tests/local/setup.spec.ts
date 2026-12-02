@@ -8,29 +8,48 @@ import {
   setupPublicKeys,
 } from "../../../tests/fixtures/setup.ts";
 
+import {
+  neonFixture,
+  setupCredentialKey,
+  setupNeonProvider,
+} from "../../../tests/fixtures/setup-neon.ts";
+
 const artifact = new URL("../../dist/owner-setup/", import.meta.url);
 const browser = new URL("ui/browser/", artifact);
-const migration = new URL("sql/setup-draft.sql", artifact);
+const draftMigration = new URL("sql/setup-draft.sql", artifact);
+const neonMigration = new URL("sql/setup-neon.sql", artifact);
 
 /** Mount the staged routes against a synthetic Access application and local SQLite. */
 async function serveSetup(seeded: boolean) {
-  const [{ onRequest: setupPage }, { onRequest: setupApi }]: [
+  const [
+    { onRequest: setupPage },
+    { onRequest: setupApi },
+    { onRequest: neonApi },
+  ]: [
     typeof import("../../functions/setup"),
     typeof import("../../functions/api/setup"),
+    typeof import("../../functions/api/setup/neon"),
   ] = await Promise.all([
     import(new URL("ui/functions/setup.ts", artifact).href),
     import(new URL("ui/functions/api/setup.ts", artifact).href),
+    import(new URL("ui/functions/api/setup/neon.ts", artifact).href),
   ]);
   const { db, binding } = setupDatabase(
     ":memory:",
-    await readFile(migration, "utf8"),
+    (await readFile(draftMigration, "utf8")) +
+      (await readFile(neonMigration, "utf8")),
   );
   if (seeded) {
     db.exec(
       "INSERT INTO berth_setup_draft (slot, stage) VALUES (1, 'started')",
     );
   }
-  const env = { ...setupAccessBindings, BERTH_SETUP_DB: binding };
+  const env = {
+    ...setupAccessBindings,
+    BERTH_SETUP_DB: binding,
+    BERTH_SETUP_CREDENTIAL_KEY: setupCredentialKey(),
+  };
+  const neon = setupNeonProvider();
   const policyFile = await readFile(new URL("_headers", browser), "utf8");
   const policy = /^ {2}Content-Security-Policy: (.+)$/m.exec(policyFile)?.[1];
   if (!policy) {
@@ -58,7 +77,11 @@ async function serveSetup(seeded: boolean) {
         headers,
         ...(chunks.length ? { body: Buffer.concat(chunks).toString() } : {}),
       });
-      if (url.pathname === "/setup" || url.pathname === "/api/setup") {
+      if (
+        url.pathname === "/setup" ||
+        url.pathname === "/api/setup" ||
+        url.pathname === "/api/setup/neon"
+      ) {
         const fetchSetupAsset = async (assetRequest: Request) => {
           const assetUrl = new URL(assetRequest.url);
           if (
@@ -86,7 +109,9 @@ async function serveSetup(seeded: boolean) {
                 },
                 setupPublicKeys,
               )
-            : await setupApi({ request, env }, setupPublicKeys);
+            : url.pathname === "/api/setup"
+              ? await setupApi({ request, env }, setupPublicKeys)
+              : await neonApi({ request, env }, neon.fetch);
         outgoing.writeHead(
           response.status,
           Object.fromEntries(response.headers),
@@ -119,6 +144,7 @@ async function serveSetup(seeded: boolean) {
   }
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    neon,
     stop: () => {
       server.closeAllConnections();
       server.close();
@@ -145,7 +171,7 @@ test("the owner starts Setup from a direct link and resumes after reload", async
     await page.reload();
     await expect(page.getByText("Setup draft saved.")).toBeVisible();
     await expect(
-      page.getByText("Provider connections are the next step."),
+      page.getByRole("heading", { name: "Neon connection" }),
     ).toBeVisible();
   } finally {
     app.stop();
@@ -200,14 +226,82 @@ test("the Setup artifact stages its browser route, API, and migration", async ()
   );
   expect(JSON.parse(routes)).toEqual({
     version: 1,
-    include: ["/setup", "/api/setup"],
+    include: ["/setup", "/api/setup", "/api/setup/neon"],
     exclude: [],
   });
   for (const file of [
     "ui/functions/setup.ts",
     "ui/functions/api/setup.ts",
     "sql/setup-draft.sql",
+    "sql/setup-neon.sql",
+    "ui/functions/api/setup/neon.ts",
   ]) {
     expect(await readFile(new URL(file, artifact), "utf8")).not.toHaveLength(0);
+  }
+});
+
+test("the owner selects a Neon branch by name and reconnects it after access expires", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    const key = page.getByLabel("Neon API key", { exact: true });
+    await key.fill(neonFixture.initial);
+    await page.getByRole("button", { name: "Connect Neon" }).click();
+    await expect(key).toHaveValue("");
+    await page
+      .getByLabel("Neon project", { exact: true })
+      .selectOption({ label: neonFixture.project.name });
+    await page
+      .getByLabel("Neon branch", { exact: true })
+      .selectOption({ label: neonFixture.branch.name });
+    await page.getByRole("button", { name: "Save Neon branch" }).click();
+    await expect(
+      page.getByText(neonFixture.branch.name, { exact: true }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByText(neonFixture.project.name, { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText(neonFixture.branch.name, { exact: true }),
+    ).toBeVisible();
+
+    app.neon.revoked = true;
+    await page.reload();
+    await expect(
+      page.getByText("Reconnect to verify access to the saved Neon branch."),
+    ).toBeVisible();
+    await expect(
+      page.getByText(neonFixture.branch.name, { exact: true }),
+    ).toBeVisible();
+    const reconnect = page.getByRole("button", { name: "Reconnect Neon" });
+    await key.fill(neonFixture.rejected);
+    await reconnect.click();
+    await expect(page.getByText("Neon rejected this API key.")).toBeVisible();
+    await key.fill(neonFixture.wrongProject);
+    await reconnect.click();
+    await expect(
+      page.getByText(
+        "This API key cannot access the requested Neon project or branch.",
+      ),
+    ).toBeVisible();
+    await key.fill(neonFixture.replacement);
+    await reconnect.click();
+    await expect(
+      page.getByText("Neon branch saved and access verified."),
+    ).toBeVisible();
+    await expect(
+      page.getByText(neonFixture.branch.name, { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Neon project", { exact: true })).toHaveCount(
+      0,
+    );
+  } finally {
+    app.stop();
   }
 });

@@ -42,7 +42,8 @@ loading text alongside progress.
 Run `pnpm build:ui:setup` from the repository root to stage the separate Setup
 artifact under `ui/dist/owner-setup`. The Pages project root is the artifact's
 `ui/` directory, which contains `functions/` and the `browser/` asset directory.
-The artifact's `sql/setup-draft.sql` initializes its independent D1 database.
+The artifact's `sql/setup-draft.sql` and `sql/setup-neon.sql` initialize its
+independent D1 database.
 The browser entry point is `/setup`.
 Follow the [owner release runbook](../docs/trial/owner-setup-release.md) to deploy
 a tagged revision.
@@ -56,11 +57,15 @@ the owner's identity. Its Pages Functions need the following bindings.
 | `BERTH_SETUP_ACCESS_AUDIENCE` | Application Audience tag for Setup |
 | `BERTH_SETUP_OWNER_EMAIL` | Owner email from the signed Access identity |
 | `BERTH_SETUP_DB` | Independent D1 database initialized with the staged SQL |
+| `BERTH_SETUP_CREDENTIAL_KEY` | Encrypted Pages secret containing a base64-encoded random 32-byte key |
 
 The page and API verify the signed Access application token before serving Setup.
 Starting Setup saves the initial checkpoint, which the page restores from D1 on
-reload. Run `pnpm test:setup-browser` with local Chromium to verify the staged
-artifact with synthetic Access assertions and local SQLite.
+reload. The owner can then connect a scoped Neon API key and save an existing
+project and branch verified through the Neon API. The key is encrypted on the
+server, and reconnect verifies the saved target before replacing the key. Run
+`pnpm test:setup-browser` with local Chromium to verify the staged artifact
+with synthetic Access and Neon responses and local SQLite.
 [Cloudflare Access token validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
 · [Pages D1 bindings](https://developers.cloudflare.com/pages/functions/bindings/#d1-databases)
 

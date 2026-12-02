@@ -7,12 +7,13 @@ import {
   ViewEncapsulation,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
+import { SetupNeonPanel } from "./setup-neon-panel";
 import { SetupStore } from "./setup-store";
 
-/** Start or resume the owner's Setup draft before provider connection. */
+/** Start or resume the owner's Setup draft and connect its providers. */
 @Component({
   selector: "berth-setup-page",
-  imports: [MatButton],
+  imports: [MatButton, SetupNeonPanel],
   providers: [SetupStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   encapsulation: ViewEncapsulation.None,

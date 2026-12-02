@@ -1,0 +1,43 @@
+berth-setup-neon-panel {
+  display: block;
+  margin-block-start: 2rem;
+}
+
+berth-setup-neon-panel form,
+berth-setup-neon-panel .neon-resource-fields {
+  align-items: start;
+  display: grid;
+  gap: 0.5rem;
+  justify-items: start;
+  margin-block: 1rem;
+}
+
+berth-setup-neon-panel label,
+berth-setup-neon-panel dt {
+  font-weight: 600;
+}
+
+berth-setup-neon-panel form p,
+berth-setup-neon-panel dd {
+  margin: 0;
+}
+
+berth-setup-neon-panel input,
+berth-setup-neon-panel select {
+  box-sizing: border-box;
+  font: inherit;
+  max-width: 100%;
+  min-height: 2.5rem;
+  padding-inline: 0.5rem;
+  width: 20rem;
+}
+
+berth-setup-neon-panel dl {
+  display: grid;
+  gap: 0.5rem 1rem;
+  grid-template-columns: max-content minmax(0, 1fr);
+}
+
+berth-setup-neon-panel dd {
+  overflow-wrap: anywhere;
+}
