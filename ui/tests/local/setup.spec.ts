@@ -1,0 +1,197 @@
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { expect, test } from "@playwright/test";
+import {
+  setupAccessBindings,
+  setupAssertion,
+  setupDatabase,
+  setupPublicKeys,
+} from "../../../tests/fixtures/setup.ts";
+import { onRequest as setupApi } from "../../functions/api/setup";
+import { onRequest as setupPage } from "../../functions/setup";
+
+const browser = new URL("../../dist/owner-setup/ui/browser/", import.meta.url);
+const migration = new URL("../../../sql/setup-draft.sql", import.meta.url);
+
+/** Mount the staged routes against a synthetic Access application and local SQLite. */
+async function serveSetup(seeded: boolean) {
+  const { db, binding } = setupDatabase(
+    ":memory:",
+    await readFile(migration, "utf8"),
+  );
+  if (seeded) {
+    db.exec(
+      "INSERT INTO berth_setup_draft (slot, stage) VALUES (1, 'started')",
+    );
+  }
+  const env = { ...setupAccessBindings, BERTH_SETUP_DB: binding };
+  const policyFile = await readFile(new URL("_headers", browser), "utf8");
+  const policy = /^ {2}Content-Security-Policy: (.+)$/m.exec(policyFile)?.[1];
+  if (!policy) {
+    throw Error("Expected CSP in the staged browser build");
+  }
+
+  const server = createServer(async (incoming, outgoing) => {
+    try {
+      const url = new URL(
+        incoming.url ?? "/",
+        `http://${incoming.headers.host}`,
+      );
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(incoming.headers)) {
+        if (typeof value === "string") {
+          headers.set(name, value);
+        }
+      }
+      const chunks = [];
+      for await (const chunk of incoming) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const request = new Request(url, {
+        method: incoming.method ?? "GET",
+        headers,
+        ...(chunks.length ? { body: Buffer.concat(chunks).toString() } : {}),
+      });
+      if (url.pathname === "/setup" || url.pathname === "/api/setup") {
+        const fetchSetupAsset = async () =>
+          new Response(await readFile(new URL("setup.html", browser), "utf8"), {
+            headers: {
+              "content-type": "text/html",
+              "content-security-policy": policy,
+            },
+          });
+        const response =
+          url.pathname === "/setup"
+            ? await setupPage(
+                {
+                  request,
+                  env: { ...env, ASSETS: { fetch: fetchSetupAsset } },
+                },
+                setupPublicKeys,
+              )
+            : await setupApi({ request, env }, setupPublicKeys);
+        outgoing.writeHead(
+          response.status,
+          Object.fromEntries(response.headers),
+        );
+        outgoing.end(await response.text());
+        return;
+      }
+      const asset = /^\/([\w.-]+\.(js|css|ico))$/.exec(url.pathname);
+      if (asset?.[1] && asset[2]) {
+        outgoing.setHeader(
+          "content-type",
+          {
+            js: "text/javascript",
+            css: "text/css",
+            ico: "image/x-icon",
+          }[asset[2]] ?? "application/octet-stream",
+        );
+        outgoing.end(await readFile(new URL(asset[1], browser)));
+        return;
+      }
+      outgoing.writeHead(404).end();
+    } catch (error) {
+      outgoing.writeHead(500).end(String(error));
+    }
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw Error("Expected a loopback port");
+  }
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    stop: () => {
+      server.closeAllConnections();
+      server.close();
+      db.close();
+    },
+  };
+}
+
+test("the owner starts Setup from a direct link and resumes after reload", async ({
+  page,
+}) => {
+  const app = await serveSetup(false);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    expect((await page.goto(`${app.origin}/setup`))?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "Setup", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("No setup draft saved.")).toBeVisible();
+    await page.getByRole("button", { name: "Start setup" }).click();
+    await expect(page.getByText("Setup draft saved.")).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("Setup draft saved.")).toBeVisible();
+    await expect(
+      page.getByText("Provider connections are the next step."),
+    ).toBeVisible();
+  } finally {
+    app.stop();
+  }
+});
+
+test("the owner opens a seeded Setup draft in a fresh browser session", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await expect(page.getByText("Setup draft saved.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Start setup" })).toHaveCount(
+      0,
+    );
+  } finally {
+    app.stop();
+  }
+});
+
+test("a signed-out browser cannot open Setup or access its saved draft", async ({
+  page,
+  request,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    expect((await page.goto(`${app.origin}/setup`))?.status()).toBe(401);
+    await expect(page.getByText("Owner sign-in required.")).toBeVisible();
+    const url = `${app.origin}/api/setup`;
+    const read = await request.get(url);
+    const save = await request.put(url, {
+      headers: { origin: app.origin },
+      data: { stage: "started" },
+    });
+    expect(read.status()).toBe(401);
+    expect(save.status()).toBe(401);
+    expect(await read.json()).toEqual({ error: "unauthorized" });
+    expect(await save.json()).toEqual({ error: "unauthorized" });
+  } finally {
+    app.stop();
+  }
+});
+
+test("the Setup artifact stages its browser route, API, and migration", async () => {
+  const artifact = new URL("../../dist/owner-setup/", import.meta.url);
+  const routes = await readFile(
+    new URL("ui/browser/_routes.json", artifact),
+    "utf8",
+  );
+  expect(JSON.parse(routes)).toEqual({
+    version: 1,
+    include: ["/setup", "/api/setup"],
+    exclude: [],
+  });
+  for (const file of [
+    "ui/functions/setup.ts",
+    "ui/functions/api/setup.ts",
+    "sql/setup-draft.sql",
+  ]) {
+    expect(await readFile(new URL(file, artifact), "utf8")).not.toHaveLength(0);
+  }
+});

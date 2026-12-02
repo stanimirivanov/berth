@@ -1,21 +1,29 @@
 <header>
   <a href="/" routerLink="/" class="brand" aria-label="Berth home">BERTH</a>
   <nav class="main-navigation" aria-label="Main navigation">
-    <a
-      href="/" routerLink="/"
-      routerLinkActive="current"
-      ariaCurrentWhenActive="page"
-      [routerLinkActiveOptions]="{ exact: true }"
-    >
-      Infrastructure
-    </a>
-    <a href="/operations" routerLink="/operations" routerLinkActive="current" ariaCurrentWhenActive="page">
-      Operation history
-    </a>
+    @if (showSetup) {
+      <a href="/setup" routerLink="/setup" routerLinkActive="current" ariaCurrentWhenActive="page">Setup</a>
+    } @else {
+      <a
+        href="/" routerLink="/"
+        routerLinkActive="current"
+        ariaCurrentWhenActive="page"
+        [routerLinkActiveOptions]="{ exact: true }"
+      >
+        Infrastructure
+      </a>
+      <a href="/operations" routerLink="/operations" routerLinkActive="current" ariaCurrentWhenActive="page">
+        Operation history
+      </a>
+    }
   </nav>
-  <span class="capability">{{ capabilities.label }}</span>
+  @if (!showSetup) {
+    <span class="capability">{{ capabilities.label }}</span>
+  }
 </header>
 <main>
   <router-outlet />
 </main>
-<footer>{{ capabilities.description }}</footer>
+@if (!showSetup) {
+  <footer>{{ capabilities.description }}</footer>
+}

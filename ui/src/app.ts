@@ -5,6 +5,7 @@ import {
 } from "@angular/core";
 import { RouterLink, RouterLinkActive, RouterOutlet } from "@angular/router";
 import { appCapabilities } from "./app-capabilities";
+import { showSetup } from "./app-routes";
 import { createInventoryReader } from "./infrastructure/inventory-data-access";
 import { INVENTORY_READER } from "./infrastructure/inventory-reader";
 import { InventoryStore } from "./infrastructure/inventory-store";
@@ -53,4 +54,5 @@ import {
 })
 export class App {
   protected readonly capabilities = appCapabilities;
+  protected readonly showSetup = showSetup;
 }

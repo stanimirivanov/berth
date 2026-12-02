@@ -13,6 +13,7 @@
     "start": "ng serve --host 127.0.0.1",
     "build": "ng build && node ../tools/build-ui-csp.mjs",
     "build:managed": "ng build --configuration production,managed && node ../tools/build-ui-csp.mjs managed-build && node ../tools/stage-managed-pages.mjs",
+    "build:setup": "ng build --configuration production,owner-setup && node ../tools/build-ui-csp.mjs owner-setup-build && node ../tools/stage-setup-pages.mjs",
     "build:read-only": "ng build --configuration production,read-only && node ../tools/build-ui-csp.mjs read-only && node ../tools/stage-read-only-pages.mjs",
     "test": "playwright test",
     "test:read-only": "playwright test --config playwright.read-only.config.ts"
