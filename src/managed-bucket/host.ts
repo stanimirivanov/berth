@@ -9,6 +9,7 @@ import {
   bucketTeardownApprovalPath,
   bucketTeardownReviewPath,
 } from "../../contracts/bucket-teardown.ts";
+import { setupRuntimeReadinessPath } from "../../contracts/setup-readiness.ts";
 import { setupTargetPath } from "../../contracts/setup-target.ts";
 import { bucketNameRefresh } from "../application/bucket-name-refresh/refresh.ts";
 import { bucketProvisioning } from "../application/bucket-provisioning/provisioning.ts";
@@ -34,7 +35,7 @@ import {
 import { postgresSetupTarget } from "../storage/postgres/setup-target.ts";
 import { managedBucketScope } from "./bindings.ts";
 import { managedBucketEvidence } from "./evidence.ts";
-import { setupTargetApi } from "./setup-target.ts";
+import { setupRuntime, setupTargetApi } from "./setup-target.ts";
 
 /** Tests may intercept the real driver's destination and the already-signed OCI request. */
 interface ManagedBucketTransports {
@@ -67,6 +68,7 @@ function setupActivation(
   env: Record<string, string | undefined>,
   expectedHost: string | undefined,
   tenancy: string,
+  runtime: ReturnType<typeof setupRuntime>,
   database: ManagedBucketTransports["database"],
 ) {
   const token = env.BERTH_SETUP_TARGET_TOKEN ?? "";
@@ -85,13 +87,22 @@ function setupActivation(
     if (config.host !== expectedHost) {
       return undefined;
     }
-    return setupTargetApi(
-      token,
-      postgresSetupTarget(
-        managedBucketConnection("activation", config, database),
-        tenancy,
-      ),
+    const store = postgresSetupTarget(
+      managedBucketConnection("activation", config, database),
+      tenancy,
     );
+    return setupTargetApi(token, {
+      ...store,
+      /** Compare actual managed bindings before marking the current selections ready. */
+      async confirm(evidence) {
+        if (!runtime.matches(evidence)) {
+          return "target-mismatch";
+        }
+        return (await store.confirm(evidence, runtime.binding))
+          ? "confirmed"
+          : "setup-changed";
+      },
+    });
   } catch {
     return undefined;
   }
@@ -141,6 +152,10 @@ function compose(
   ) {
     throw Error("The managed database bindings must share one direct endpoint");
   }
+  if (!write.host) {
+    throw new Error("Missing direct managed writer");
+  }
+  const setup = setupRuntime(scope, write.host);
   const signer = storageEvidenceSigner(
     scope.tenancy,
     env.BERTH_OCI_USER ?? "",
@@ -167,7 +182,14 @@ function compose(
     },
     scope,
     undefined,
-    { nameRefresh: true, requestActivity: true },
+    {
+      nameRefresh: true,
+      requestActivity: true,
+      setupReadiness: {
+        binding: setup.binding,
+        required: env.BERTH_SETUP_OPERATION_READINESS === "required",
+      },
+    },
   );
   const allowances = managedBucketConnection(
     "allowance",
@@ -240,6 +262,7 @@ function compose(
       env,
       write.host,
       scope.tenancy,
+      setup,
       transports.database,
     ),
     history: historyApi(readToken, store.history),
@@ -272,7 +295,7 @@ export function managedBucketHost(
               ? "retry"
               : path === "/scheduled"
                 ? "schedule"
-                : path === setupTargetPath
+                : path === setupTargetPath || path === setupRuntimeReadinessPath
                   ? "activation"
                   : null;
       if (key === null) return new Response(null, { status: 404 });

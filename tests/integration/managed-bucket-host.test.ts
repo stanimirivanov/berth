@@ -1733,3 +1733,120 @@ test("Setup target activation waits for queued work and unresolved writes on the
   assert.equal(staleApproval.rowCount, 0);
   assert.deepEqual(fixture.wire.calls, []);
 });
+
+test("managed creation binds approvals to the Setup-confirmed runtime and current revisions", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  await completeRefresh(fixture);
+  const api = fixture.restart({ BERTH_SETUP_OPERATION_READINESS: "required" });
+  const site = managedFixtureOrigin;
+  const privateHeaders = {
+    authorization: `Bearer ${managedFixtureSetupTarget}`,
+    "content-type": "application/json",
+  };
+  const current = await api.fetch(
+    new Request(`${site}/api/setup-target?provider=neon`, {
+      headers: privateHeaders,
+    }),
+  );
+  assert.equal(current.status, 200);
+  const { authority } = await current.json();
+  const evidence = {
+    authority,
+    neonRevision: null as string | null,
+    ociRevision: null,
+    writerHost: "ep-fixture.eu-fixture.aws.neon.tech",
+    oci: managedFixtureScope,
+  };
+
+  /** Confirm the authenticated owner's staged provider evidence through the actual role. */
+  async function check(
+    candidate: typeof evidence,
+    headers: HeadersInit = privateHeaders,
+  ) {
+    return api.fetch(
+      new Request(`${site}/api/setup-target/readiness`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(candidate),
+      }),
+    );
+  }
+
+  /** Open the existing review for a name on this managed host. */
+  async function review() {
+    const response = await api.fetch(
+      request(`${bucketReviewPath}?name=Fixture.SetupReadiness`),
+    );
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+
+  assert.equal(
+    (await api.fetch(request("/api/history", managedFixtureRead))).status,
+    200,
+  );
+  assert.equal(
+    (
+      await check(evidence, {
+        ...privateHeaders,
+        authorization: `Bearer ${managedFixtureAction}`,
+      })
+    ).status,
+    401,
+  );
+  assert.ok((await review()).blockers.includes("setup-target-unready"));
+  assert.deepEqual(
+    await (
+      await check({
+        ...evidence,
+        writerHost: "ep-other.eu-fixture.aws.neon.tech",
+      })
+    ).json(),
+    { status: "target-mismatch" },
+  );
+  assert.deepEqual(await (await check(evidence)).json(), {
+    status: "confirmed",
+  });
+  const original = (await review()).approval.id;
+
+  const revision = randomUUID();
+  const activated = await api.fetch(
+    new Request(`${site}/api/setup-target`, {
+      method: "PUT",
+      headers: privateHeaders,
+      body: JSON.stringify({
+        authority,
+        provider: "neon",
+        previous: null,
+        revision,
+      }),
+    }),
+  );
+  assert.deepEqual(await activated.json(), { kind: "activated" });
+  assert.ok((await review()).blockers.includes("setup-target-unready"));
+  assert.deepEqual(await (await check(evidence)).json(), {
+    status: "setup-changed",
+  });
+  assert.deepEqual(
+    await (await check({ ...evidence, neonRevision: revision })).json(),
+    { status: "confirmed" },
+  );
+  assert.equal(
+    (
+      await api.fetch(
+        request(bucketApprovalPath, managedFixtureAction, { plan: original }),
+      )
+    ).status,
+    409,
+  );
+  const active = (await review()).approval.id;
+  assert.equal(
+    (
+      await api.fetch(
+        request(bucketApprovalPath, managedFixtureAction, { plan: active }),
+      )
+    ).status,
+    200,
+  );
+});

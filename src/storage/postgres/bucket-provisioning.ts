@@ -432,7 +432,11 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs: number | undefined,
-  options: { nameRefresh: true; requestActivity?: true },
+  options: {
+    nameRefresh: true;
+    requestActivity?: true;
+    setupReadiness?: { binding: string; required: boolean };
+  },
 ): ProvisioningStore & {
   nameRefresh: ReturnType<typeof postgresBucketNameRefresh>;
 };
@@ -442,7 +446,11 @@ export function postgresBucketProvisioning(
   connections: BucketConnections,
   scope: BucketScope,
   leaseMs = 20_000,
-  options?: { nameRefresh: true; requestActivity?: true },
+  options?: {
+    nameRefresh: true;
+    requestActivity?: true;
+    setupReadiness?: { binding: string; required: boolean };
+  },
 ): ProvisioningStore & {
   nameRefresh?: ReturnType<typeof postgresBucketNameRefresh>;
 } {
@@ -712,6 +720,19 @@ export function postgresBucketProvisioning(
         await expire(sql);
         await retry.expire(sql);
         await expireBucketTeardown(sql, tenancy);
+        const setup = options?.setupReadiness;
+        let setupBinding: string | null = null;
+        if (setup) {
+          await sql.query(
+            "SELECT set_config('berth.setup_runtime', $1, true), set_config('berth.setup_required', $2, true)",
+            [setup.binding, setup.required ? "on" : "off"],
+          );
+          const binding = await sql.query<{ binding: string | null }>(
+            "SELECT berth_setup_control.runtime_binding($1, $2, $3) AS binding",
+            [tenancy, setup.binding, setup.required],
+          );
+          setupBinding = binding.rows[0]?.binding ?? null;
+        }
         const time = await sql.query<{ now: Date }>(
           "SELECT clock_timestamp() AS now",
         );
@@ -719,6 +740,7 @@ export function postgresBucketProvisioning(
         if (now === undefined) throw Error("Missing database timestamp");
         return project({
           now,
+          setupTargetReady: !setup || setupBinding !== null,
           activity: await managedActivity(sql, now),
           /** Preserve the link to an active operation or the most recent verified presence. */
           async existing(name) {
@@ -762,8 +784,11 @@ export function postgresBucketProvisioning(
           async plan(id) {
             const result = await sql.query<SavedPlanRow>(
               `SELECT ${savedPlanProjection} FROM berth_bucket.plan p
-                 WHERE id = $1 AND tenancy = $2 AND namespace = $3 AND region = $4 AND compartment = $5`,
-              [id, tenancy, namespace, region, compartment],
+                 WHERE id = $1 AND tenancy = $2 AND namespace = $3 AND region = $4 AND compartment = $5
+                  ${setup ? "AND p.setup_runtime_binding IS NOT DISTINCT FROM $6" : ""}`,
+              setup
+                ? [id, tenancy, namespace, region, compartment, setupBinding]
+                : [id, tenancy, namespace, region, compartment],
             );
             const row = result.rows[0];
             return row ? savedPlan(row) : null;

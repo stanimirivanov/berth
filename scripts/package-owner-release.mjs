@@ -147,6 +147,7 @@ function packageOwnerRelease(/** @type {string} */ revision) {
             "/api/setup",
             "/api/setup/neon",
             "/api/setup/oci",
+            "/api/setup/readiness",
             "/setup",
           ],
           exclude: [],

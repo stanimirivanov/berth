@@ -37,7 +37,7 @@ invocation and has no Pages route.
 
 ## Private bindings and roles
 
-Use versions 014 through 028 of the migrations relevant to this application, in
+Use versions 014 through 030 of the migrations relevant to this application, in
 order. The separate OCI allowance collector and owner evidence writer retain
 their existing access. Migration `023_managed_bucket_access.sql` creates the
 managed roles with `NOLOGIN NOINHERIT`. A later authorized setup would enable the
@@ -137,19 +137,30 @@ issuing provider calls.
 The managed host's `BERTH_SETUP_TARGET_DATABASE_URL` uses the restricted
 `berth_setup_target` login on the same direct PostgreSQL endpoint as the writer,
 with the same verified TLS and SCRAM channel binding. Migration 028 starts the
-role with `NOLOGIN`. It can execute only the two Setup revision functions. Bind
+role with `NOLOGIN`. It can resolve and activate Setup revisions. Migration
+030 adds the restricted runtime confirmation function. Bind
 a dedicated `BERTH_SETUP_TARGET_TOKEN` to the managed host and the matching
 owner Setup deployment. Keep this token independent of the existing managed read
 and action tokens. Configure the managed endpoint in the
 [owner Setup runbook](owner-setup-release.md#configure-once).
 
 Keep the control connection pinned to the same managed ledger when preparing a
-new Neon branch or OCI compartment. A successful replacement holds new
-provisioning on the still-pinned managed runtime until operation reviews are
-wired to the selected scope. History, Retry and teardown retain their original
-bindings. Independent legacy writers remain subject to the existing cutover
-procedure. Roll back application code with this migration retained so the
-ledger keeps the active revisions and the old runtime's provisioning hold.
+new Neon branch or OCI compartment. Apply migration
+`030_setup_operation_readiness.sql` before updating the managed binaries. Set
+`BERTH_SETUP_OPERATION_READINESS=required` for installations using owner Setup.
+Setup confirms the resolved Neon writer and OCI compartment against the managed
+runtime and records the result for 15 minutes. A successful replacement holds
+new provisioning until Setup confirms a matching runtime for the current
+revisions. Saved offers from previous revisions require another review.
+History, Retry and teardown retain their original bindings. Independent legacy
+writers remain subject to the existing cutover procedure.
+
+Keep migration 030 and its records when rolling back application code. Before
+restoring older managed artifacts, revoke only the writer's
+`EXECUTE ON berth_setup_control.runtime_binding(text,text,boolean)` and the
+Setup login's `EXECUTE ON berth_setup_control.confirm_runtime(text,text,uuid,uuid,text)`.
+The rollback runtime still holds new provisioning after a published change
+while preserving retained evidence.
 
 ## Independent owner intake
 

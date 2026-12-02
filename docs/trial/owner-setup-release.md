@@ -85,8 +85,7 @@ canonical HTTPS origin and set `BERTH_SETUP_TARGET_TOKEN` as a secret matching
 the managed Function binding. Keep the origin and ledger identity across releases.
 The first selection enrolls a target in Setup independently of the managed
 runtime. Current-target reconnect works without the bridge before a ledger is
-bound. Connecting Setup readiness to managed operation reviews is tracked in
-[#275](https://github.com/stanimirivanov/berth/issues/275). Once bound, Setup uses the ledger to find the active target on every
+bound. When bound, Setup uses the ledger to find the active target on every
 request and fails closed if the ledger is unavailable or changes identity.
 
 Use **Change Neon target** or **Change OCI target** to verify separate credentials
@@ -113,6 +112,20 @@ configuration available to the releases and recovery procedures that reference
 it. Treat D1 exports and backups as sensitive credential material and keep them
 with the matching ledger state. Remove a staged revision only when publication
 is ruled out and retained operations and rollback procedures no longer need it.
+
+### Operation readiness
+
+Set `BERTH_SETUP_OPERATIONS_ORIGIN` to the canonical HTTPS origin of the
+managed Pages artifact. Configure the managed host with
+`BERTH_SETUP_OPERATION_READINESS=required` and the readiness ledger migration.
+The operations link opens retained History independently of provider readiness.
+For new provisioning, use **Check operation readiness** in Setup after choosing
+both targets. The check verifies the saved Neon branch's direct read-write
+compute endpoint and the selected OCI compartment through read-only provider
+calls. The managed host matches these to its actual database and signer scope,
+then confirms the current revision pair for 15 minutes. A changed target needs
+a new check. Open the bucket review for the exact name, current OCI allowance
+evidence and approval timing. [Neon branch endpoints](https://neon.com/docs/reference/api/branches/list-project-branch-endpoints)
 
 In the Neon Console, open the organization that owns the project. Under
 **Settings > API keys**, create a project-scoped API key for the project. Neon

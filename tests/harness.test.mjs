@@ -1318,16 +1318,18 @@ test("managed owner intake construction belongs to the standalone receipt comman
 
 test("Setup activation owns its private runtime and dependency-free wire contract", () => {
   const contract = "contracts/setup-target.ts";
+  const readiness = "contracts/setup-readiness.ts";
   const host = "src/managed-bucket/host.ts";
   const api = "src/managed-bucket/setup-target.ts";
   const adapter = "src/storage/postgres/setup-target.ts";
   const browser = "ui/src/setup/setup-neon-data-access.ts";
   const sources = {
     [contract]: "",
+    [readiness]: 'import "./setup-target.js";',
     [host]:
       'import "./setup-target.ts"; import "../storage/postgres/setup-target.ts";',
     [api]:
-      'import "node:crypto"; import "../../contracts/setup-target.ts"; import "../http/bounded-json.ts";',
+      'import "node:crypto"; import "../../contracts/setup-target.ts"; import "../../contracts/setup-readiness.ts"; import "../http/bounded-json.ts";',
     [adapter]:
       'import "../../../contracts/setup-target.ts"; import "./managed-bucket-database.ts";',
     [browser]: 'import "../../../contracts/setup-target";',

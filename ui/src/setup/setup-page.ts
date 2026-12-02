@@ -9,12 +9,13 @@ import {
 import { MatButton } from "@angular/material/button";
 import { SetupNeonPanel } from "./setup-neon-panel";
 import { SetupOciPanel } from "./setup-oci-panel";
+import { SetupReadinessPanel } from "./setup-readiness-panel";
 import { SetupStore } from "./setup-store";
 
 /** Start or resume the owner's Setup draft and connect its providers. */
 @Component({
   selector: "berth-setup-page",
-  imports: [MatButton, SetupNeonPanel, SetupOciPanel],
+  imports: [MatButton, SetupNeonPanel, SetupOciPanel, SetupReadinessPanel],
   providers: [SetupStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
   encapsulation: ViewEncapsulation.None,

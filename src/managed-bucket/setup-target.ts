@@ -1,5 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  decodeSetupRuntimeEvidence,
+  type SetupRuntimeEvidence,
+  type SetupRuntimeStatus,
+  setupRuntimeReadinessPath,
+} from "../../contracts/setup-readiness.ts";
+import {
   isSetupTargetAuthority,
   isSetupTargetProvider,
   isSetupTargetRevision,
@@ -18,6 +24,8 @@ interface SetupTargetStore {
   ): Promise<{ authority: string; revision: string | null }>;
   /** Publish the verified revision only while the observed predecessor and ledger remain current. */
   activate(input: SetupTargetActivation): Promise<SetupTargetActivationKind>;
+  /** Confirm the exact selected targets and current revision pair for this runtime. */
+  confirm(input: SetupRuntimeEvidence): Promise<SetupRuntimeStatus>;
 }
 
 /** Decode only the expected identities for the immutable Setup revision. */
@@ -57,6 +65,34 @@ function reply(body: object, status = 200) {
   });
 }
 
+/** Identify the actual writer and OCI coordinates before attesting any saved selection. */
+export function setupRuntime(
+  scope: SetupRuntimeEvidence["oci"],
+  writerHost: string,
+) {
+  const coordinates = [
+    scope.tenancy,
+    scope.region,
+    scope.namespace,
+    scope.compartment,
+  ];
+  return {
+    binding: createHash("sha256")
+      .update(JSON.stringify([writerHost, ...coordinates]))
+      .digest("hex"),
+    /** Match provider evidence independently of mutable names or from-browser claims. */
+    matches(evidence: SetupRuntimeEvidence) {
+      return (
+        evidence.writerHost === writerHost &&
+        evidence.oci.tenancy === scope.tenancy &&
+        evidence.oci.region === scope.region &&
+        evidence.oci.namespace === scope.namespace &&
+        evidence.oci.compartment === scope.compartment
+      );
+    },
+  };
+}
+
 /** Restrict this ledger capability to the independently bound owner Setup service. */
 export function setupTargetApi(token: string, store: SetupTargetStore) {
   const expected = createHash("sha256").update(`Bearer ${token}`).digest();
@@ -64,7 +100,8 @@ export function setupTargetApi(token: string, store: SetupTargetStore) {
     /** Authenticate before parsing a revision or contacting the managed database. */
     async fetch(request: Request) {
       const url = new URL(request.url);
-      if (url.pathname !== setupTargetPath) {
+      const readiness = url.pathname === setupRuntimeReadinessPath;
+      if (!readiness && url.pathname !== setupTargetPath) {
         return reply({ error: "not-found" }, 404);
       }
       const provided = request.headers.get("authorization") ?? "";
@@ -78,6 +115,25 @@ export function setupTargetApi(token: string, store: SetupTargetStore) {
         return reply({ error: "unauthorized" }, 401);
       }
       try {
+        if (readiness) {
+          if (
+            request.method !== "POST" ||
+            url.search ||
+            request.headers.get("content-type") !== "application/json"
+          ) {
+            return reply({ error: "invalid-request" }, 400);
+          }
+          const evidence = decodeSetupRuntimeEvidence(
+            await boundedJson(
+              request.body,
+              requestBodySignal(request, 1000),
+              1024,
+            ).catch(() => undefined),
+          );
+          return evidence
+            ? reply({ status: await store.confirm(evidence) })
+            : reply({ error: "invalid-request" }, 400);
+        }
         if (request.method === "GET") {
           const provider = url.searchParams.get("provider");
           if (url.searchParams.size !== 1 || !isSetupTargetProvider(provider)) {
