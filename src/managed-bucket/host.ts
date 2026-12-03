@@ -9,6 +9,7 @@ import {
   bucketTeardownApprovalPath,
   bucketTeardownReviewPath,
 } from "../../contracts/bucket-teardown.ts";
+import { setupOciVerificationPath } from "../../contracts/setup-oci-verification.ts";
 import { setupRuntimeReadinessPath } from "../../contracts/setup-readiness.ts";
 import { setupTargetPath } from "../../contracts/setup-target.ts";
 import { bucketNameRefresh } from "../application/bucket-name-refresh/refresh.ts";
@@ -32,6 +33,7 @@ import {
   managedBucketConnection,
   managedBucketDatabaseConfig,
 } from "../storage/postgres/managed-bucket-database.ts";
+import { postgresSetupOciVerification } from "../storage/postgres/setup-oci-verification.ts";
 import { postgresSetupTarget } from "../storage/postgres/setup-target.ts";
 import { managedBucketScope } from "./bindings.ts";
 import { managedBucketEvidence } from "./evidence.ts";
@@ -87,12 +89,18 @@ function setupActivation(
     if (config.host !== expectedHost) {
       return undefined;
     }
-    const store = postgresSetupTarget(
-      managedBucketConnection("activation", config, database),
+    const publish = managedBucketConnection("activation", config, database);
+    const store = postgresSetupTarget(publish, tenancy);
+    const verifyOci = setupVerification(
+      env,
+      expectedHost,
       tenancy,
+      database,
+      publish,
     );
     return setupTargetApi(token, {
       ...store,
+      ...(verifyOci && { verifyOci }),
       /** Compare actual managed bindings before marking the current selections ready. */
       async confirm(evidence) {
         if (!runtime.matches(evidence)) {
@@ -103,6 +111,30 @@ function setupActivation(
           : "setup-changed";
       },
     });
+  } catch {
+    return undefined;
+  }
+}
+
+/** Verify on the same pinned host through an independently restricted login. */
+function setupVerification(
+  env: Record<string, string | undefined>,
+  expectedHost: string | undefined,
+  tenancy: string,
+  database: ManagedBucketTransports["database"],
+  publish: ReturnType<typeof managedBucketConnection>,
+) {
+  try {
+    const config = managedBucketDatabaseConfig(
+      "setupVerification",
+      env.BERTH_SETUP_VERIFICATION_DATABASE_URL,
+    );
+    if (config.host !== expectedHost) return undefined;
+    return postgresSetupOciVerification(
+      managedBucketConnection("setupVerification", config, database),
+      publish,
+      tenancy,
+    );
   } catch {
     return undefined;
   }
@@ -295,7 +327,9 @@ export function managedBucketHost(
               ? "retry"
               : path === "/scheduled"
                 ? "schedule"
-                : path === setupTargetPath || path === setupRuntimeReadinessPath
+                : path === setupTargetPath ||
+                    path === setupRuntimeReadinessPath ||
+                    path === setupOciVerificationPath
                   ? "activation"
                   : null;
       if (key === null) return new Response(null, { status: 404 });

@@ -1,15 +1,23 @@
-import { isSetupTargetRevision } from "../../../contracts/setup-target";
+import {
+  decodeSetupOciWindow,
+  isSetupOciIntent,
+  isSetupOciTime,
+} from "../../../contracts/setup-oci-verification";
+import {
+  isSetupTargetAuthority,
+  isSetupTargetRevision,
+} from "../../../contracts/setup-target";
 import {
   isOciAccessReason,
-  type OciCredential,
-  type OciResource,
+  isSetupOcid,
+  isSetupOciNamespace,
+  isSetupOciRegion,
   type OciSetup,
-  type OciTarget,
+  type OciSetupDraft,
   ociRecord,
   ociResource,
   ociScope,
   ociTarget,
-  ociTargetIdentity,
   setupPages,
 } from "../../contracts/setup-oci";
 
@@ -20,67 +28,89 @@ export class OciSetupRequestError extends Error {
   }
 }
 
-/** Decode the protected status response and keep only known presentation fields. */
-function state(value: Record<string, unknown> | undefined): OciSetup {
-  const pages = setupPages(value?.pages);
-  if (!pages) {
-    throw new Error("Invalid Pages release metadata");
+/** Decode the opaque authorization coordinates and checked display data you can act on. */
+function decodeDraft(value: unknown): OciSetupDraft | null {
+  if (value === null) {
+    return null;
   }
-  switch (value?.state) {
-    case "unconnected":
-      return { state: "unconnected", pages };
-    case "choose": {
-      const scope = ociScope(value.scope);
-      const compartments = Array.isArray(value.compartments)
-        ? value.compartments.map((item) => ociResource(item, "compartment"))
-        : undefined;
-      if (
-        scope &&
-        compartments?.every((item) => item !== undefined) &&
-        typeof value.moreCompartments === "boolean" &&
-        (value.draft === undefined || isSetupTargetRevision(value.draft))
-      ) {
-        return {
-          state: "choose",
-          pages,
-          scope,
-          compartments,
-          moreCompartments: value.moreCompartments,
-          ...(value.draft && { draft: value.draft }),
-        };
-      }
-      break;
-    }
-    case "connected": {
-      const target = ociTarget(value.target);
-      if (target) {
-        return { state: "connected", pages, target };
-      }
-      break;
-    }
-    case "reconnect":
-    case "unavailable": {
-      const target = value.target === null ? null : ociTarget(value.target);
-      if (target !== undefined && isOciAccessReason(value.reason)) {
-        return { state: value.state, pages, target, reason: value.reason };
-      }
-      break;
-    }
-    default:
-      break;
+  const draft = ociRecord(value);
+  const scope = draft?.scope === null ? null : ociScope(draft?.scope);
+  const window =
+    draft?.window === null ? null : decodeSetupOciWindow(draft?.window);
+  const target =
+    draft?.verifiedTarget === null ? null : ociTarget(draft?.verifiedTarget);
+  const compartments = Array.isArray(draft?.compartments)
+    ? draft.compartments.map((entry) => ociResource(entry, "compartment"))
+    : undefined;
+  if (
+    !isSetupTargetRevision(draft?.candidate) ||
+    !isSetupTargetRevision(draft.credentialVersion) ||
+    !isSetupOciIntent(draft.intent) ||
+    !(
+      draft.expectedRevision === null ||
+      isSetupTargetRevision(draft.expectedRevision)
+    ) ||
+    !(
+      draft.previousCompartment === null ||
+      isSetupOcid(draft.previousCompartment, "compartment")
+    ) ||
+    !isSetupOcid(draft.tenancy, "tenancy") ||
+    !isSetupOciRegion(draft.region) ||
+    !(draft.namespace === null || isSetupOciNamespace(draft.namespace)) ||
+    !(draft.authority === null || isSetupTargetAuthority(draft.authority)) ||
+    window === undefined ||
+    scope === undefined ||
+    target === undefined ||
+    !compartments?.every((entry) => entry !== undefined) ||
+    typeof draft.moreCompartments !== "boolean"
+  ) {
+    throw new Error("Invalid OCI draft");
   }
-  throw new Error("Invalid OCI Setup response");
+  return {
+    candidate: draft.candidate,
+    credentialVersion: draft.credentialVersion,
+    intent: draft.intent,
+    expectedRevision: draft.expectedRevision,
+    previousCompartment: draft.previousCompartment,
+    tenancy: draft.tenancy,
+    region: draft.region,
+    namespace: draft.namespace,
+    authority: draft.authority,
+    window,
+    scope,
+    compartments,
+    moreCompartments: draft.moreCompartments,
+    verifiedTarget: target,
+  };
 }
 
-/** Send signing inputs only in the same-origin, uncached Setup request body. */
-async function requestOci(
-  method: "GET" | "POST" | "PUT",
-  input?: object,
-  query = new URLSearchParams(),
-) {
-  const search = query.size ? `?${query}` : "";
-  const response = await fetch(`/api/setup/oci${search}`, {
-    method,
+/** Decode the provider-free connection snapshot independently of candidate status. */
+function state(value: Record<string, unknown> | undefined): OciSetup {
+  const pages = setupPages(value?.pages);
+  const target = value?.target === null ? null : ociTarget(value?.target);
+  if (
+    !pages ||
+    target === undefined ||
+    !(value?.lastVerified === null || isSetupOciTime(value?.lastVerified)) ||
+    !(value.managed === "available" || value.managed === "unavailable") ||
+    (value.reason !== undefined && !isOciAccessReason(value.reason))
+  ) {
+    throw new Error("Invalid OCI Setup response");
+  }
+  return {
+    pages,
+    target,
+    lastVerified: value.lastVerified,
+    managed: value.managed,
+    ...(value.reason && { reason: value.reason }),
+    draft: decodeDraft(value.draft),
+  };
+}
+
+/** Submit signing inputs only in the same-origin, uncached Setup request body. */
+export async function requestOci(input?: object) {
+  const response = await fetch("/api/setup/oci", {
+    method: input === undefined ? "GET" : "POST",
     credentials: "same-origin",
     cache: "no-store",
     redirect: "manual",
@@ -103,30 +133,4 @@ async function requestOci(
     throw new OciSetupRequestError(value?.error);
   }
   return state(value);
-}
-
-/** Restore the selected OCI scope or read the current compartment choices. */
-export function readOciSetup(name?: string, draft?: string) {
-  return requestOci(
-    "GET",
-    undefined,
-    new URLSearchParams({ ...(name && { name }), ...(draft && { draft }) }),
-  );
-}
-
-/** Verify and save API signing credentials for the selected scope. */
-export function connectOci(
-  credential: OciCredential,
-  changing: boolean,
-  target: OciTarget | null,
-) {
-  return requestOci("POST", {
-    ...(changing ? { candidateCredential: credential } : { credential }),
-    ...(target && { expectedTarget: ociTargetIdentity(target) }),
-  });
-}
-
-/** Save a compartment confirmed by scoped provider reads. */
-export function saveOciCompartment(compartment: OciResource, draft?: string) {
-  return requestOci("PUT", { compartment, ...(draft && { draft }) });
 }

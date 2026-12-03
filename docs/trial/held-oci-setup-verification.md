@@ -70,6 +70,25 @@ exact call to learn its state.
 | `seal_oci_verification()` | Fences dispatch and releases the unspent cap. Seal after abandonment or timeout and before owner drain. |
 | `oci_verification_proof()` | Returns the exact candidate, credential version, expected revision, target coordinates, window, intent and hold identity. `reattested` records whether the original hold reopened under the owner procedure after drain. Proof expires 15 minutes after verification. A replacement hold invalidates the proof. |
 
+Migration `032_oci_setup_activation.sql` adds `oci_setup_status(tenancy,
+candidate)` to the verification role. It returns the pinned scope, active
+runtime and custody references, and the latest durable window and read status
+for that candidate. The Pages bridge checks the exact authorized intent, key
+version and predecessor before claiming. Bounded Identity reads for discovery,
+search and target checking run inside the same permit deadline. Setup keeps
+the permit unsettled while those reads are in flight.
+
+After validating the final bucket response, Pages stages the immutable
+encrypted D1 candidate and target before settling the read. The separate
+`berth_setup_target` login executes `activate_oci_verification` to publish the
+exact staged version under the tenancy lock. The transaction verifies the
+original hold, fresh proof, expected runtime revision and expected prior
+custody. Target changes also check active operations and unresolved writes.
+Successful same-target activation advances Setup custody without changing
+the runtime revision. Verification of an unchanged saved key can advance its
+verified time during the original hold. Exact committed replay succeeds even
+after proof expiry. The older generic activation function accepts Neon only.
+
 The bridge permits only these Object Storage steps. The first two are optional
 during first selection or replacement. The final two are required for proof.
 

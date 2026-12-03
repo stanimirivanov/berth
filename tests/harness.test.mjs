@@ -1360,6 +1360,8 @@ test("managed owner intake construction belongs to the standalone receipt comman
 
 test("Setup activation owns its private runtime and dependency-free wire contract", () => {
   const contract = "contracts/setup-target.ts";
+  const verification = "contracts/setup-oci-verification.ts";
+  const verificationAdapter = "src/storage/postgres/setup-oci-verification.ts";
   const readiness = "contracts/setup-readiness.ts";
   const host = "src/managed-bucket/host.ts";
   const api = "src/managed-bucket/setup-target.ts";
@@ -1367,14 +1369,18 @@ test("Setup activation owns its private runtime and dependency-free wire contrac
   const browser = "ui/src/setup/setup-neon-data-access.ts";
   const sources = {
     [contract]: "",
+    [verification]: 'import "./setup-target.js";',
     [readiness]: 'import "./setup-target.js";',
     [host]:
-      'import "./setup-target.ts"; import "../storage/postgres/setup-target.ts";',
+      'import "./setup-target.ts"; import "../storage/postgres/setup-target.ts"; import "../storage/postgres/setup-oci-verification.ts";',
     [api]:
-      'import "node:crypto"; import "../../contracts/setup-target.ts"; import "../../contracts/setup-readiness.ts"; import "../http/bounded-json.ts";',
+      'import "node:crypto"; import "../../contracts/setup-target.ts"; import "../../contracts/setup-readiness.ts"; import "../../contracts/setup-oci-verification.ts"; import "../http/bounded-json.ts";',
     [adapter]:
       'import "../../../contracts/setup-target.ts"; import "./managed-bucket-database.ts";',
-    [browser]: 'import "../../../contracts/setup-target";',
+    [verificationAdapter]:
+      'import "../../../contracts/setup-oci-verification.ts"; import "./managed-bucket-database.ts";',
+    [browser]:
+      'import "../../../contracts/setup-target"; import "../../../contracts/setup-oci-verification";',
     "src/http/bounded-json.ts": "",
     "src/storage/postgres/managed-bucket-database.ts": "",
   };
@@ -1383,6 +1389,11 @@ test("Setup activation owns its private runtime and dependency-free wire contrac
     [contract, 'import "../src/storage/postgres/setup-target.ts";'],
     [readiness, 'import "../src/storage/postgres/setup-target.ts";'],
     [api, 'import "pg";'],
+    [
+      verification,
+      'import "../src/storage/postgres/setup-oci-verification.ts";',
+    ],
+    [verificationAdapter, 'import "pg";'],
     [
       api,
       'import type { postgresSetupTarget } from "../storage/postgres/setup-target.ts";',

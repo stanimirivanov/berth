@@ -1,5 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  decodeSetupOciBridgeCommand,
+  type SetupOciBridgeCommand,
+  setupOciVerificationPath,
+} from "../../contracts/setup-oci-verification.ts";
+import {
   decodeSetupRuntimeEvidence,
   type SetupRuntimeEvidence,
   type SetupRuntimeStatus,
@@ -24,6 +29,8 @@ interface SetupTargetStore {
   ): Promise<{ authority: string; revision: string | null }>;
   /** Publish the verified revision only while the observed predecessor and ledger remain current. */
   activate(input: SetupTargetActivation): Promise<SetupTargetActivationKind>;
+  /** Only a separately bound verification login can settle held OCI sends. */
+  verifyOci?(command: SetupOciBridgeCommand): Promise<unknown>;
   /** Confirm the exact selected targets and current revision pair for this runtime. */
   confirm(input: SetupRuntimeEvidence): Promise<SetupRuntimeStatus>;
 }
@@ -101,7 +108,8 @@ export function setupTargetApi(token: string, store: SetupTargetStore) {
     async fetch(request: Request) {
       const url = new URL(request.url);
       const readiness = url.pathname === setupRuntimeReadinessPath;
-      if (!readiness && url.pathname !== setupTargetPath) {
+      const oci = url.pathname === setupOciVerificationPath;
+      if (!oci && !readiness && url.pathname !== setupTargetPath) {
         return reply({ error: "not-found" }, 404);
       }
       const provided = request.headers.get("authorization") ?? "";
@@ -115,6 +123,24 @@ export function setupTargetApi(token: string, store: SetupTargetStore) {
         return reply({ error: "unauthorized" }, 401);
       }
       try {
+        if (oci) {
+          if (
+            request.method !== "POST" ||
+            url.search ||
+            request.headers.get("content-type") !== "application/json"
+          )
+            return reply({ error: "invalid-request" }, 400);
+          const command = decodeSetupOciBridgeCommand(
+            await boundedJson(
+              request.body,
+              requestBodySignal(request, 1000),
+              1024,
+            ).catch(() => undefined),
+          );
+          if (!command) return reply({ error: "invalid-request" }, 400);
+          if (!store.verifyOci) return reply({ error: "unavailable" }, 503);
+          return reply({ result: await store.verifyOci(command) });
+        }
         if (readiness) {
           if (
             request.method !== "POST" ||

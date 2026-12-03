@@ -214,13 +214,17 @@ export async function readOwnerBody(response, limit) {
 /** Name of the HTML marker that ties the direct Setup response to its source. */
 export const revisionMarker = "berth-owner-revision";
 
+/** Mark the release that replaced implicit live OCI reads with held verification. */
+export const heldOciMarker = "berth-owner-oci";
+export const heldOciVersion = "held-v1";
+
 /** A rollback-safe maintenance deployment has no UI, API or storage effects. */
 export const maintenanceHeader = "x-berth-owner-maintenance";
 
 /**
  * Verify the owner identity and exact Setup page over the production Access
  * origin, with a second cookie-free request to each protected route.
- * @param {{site: string, issuer: string, cookie: string}} session
+ * @param {{site: string, issuer: string, cookie: string, requireHeldOci?: boolean}} session
  * @param {ProductionDeployment} deployment
  * @param {typeof fetch} request
  */
@@ -278,6 +282,13 @@ export async function checkOwnerDeployment(
     throw Error("Direct Setup revision check failed.");
   }
 
+  if (
+    session.requireHeldOci &&
+    !html.includes(`<meta name="${heldOciMarker}" content="${heldOciVersion}">`)
+  ) {
+    throw Error("Held OCI Setup capability is missing from this deployment.");
+  }
+
   const asset =
     /<script src="(\/?main-[A-Z0-9]{8}\.js)" type="module"><\/script>/.exec(
       html,
@@ -315,6 +326,23 @@ export async function checkOwnerDeployment(
     (data?.draft?.stage !== "started" || Object.keys(data.draft).length !== 1)
   ) {
     throw Error("Owner Setup storage check failed.");
+  }
+
+  if (session.requireHeldOci) {
+    // The verified release marker gates this probe because legacy GET can call OCI.
+    const denied = await read("/api/setup/oci", false).catch(() => undefined);
+    const protectedRoute = denied && signedOut(denied, session.issuer);
+    void denied?.body?.cancel().catch(() => undefined);
+    if (!protectedRoute)
+      throw Error("Signed-out OCI Setup denial check failed.");
+
+    const status = await read("/api/setup/oci", true).catch(() => undefined);
+    const guarded =
+      status?.ok &&
+      status.headers.get("x-berth-oci-setup") === heldOciVersion &&
+      status.headers.get("cache-control") === "no-store";
+    void status?.body?.cancel().catch(() => undefined);
+    if (!guarded) throw Error("Held OCI Setup route check failed.");
   }
 }
 

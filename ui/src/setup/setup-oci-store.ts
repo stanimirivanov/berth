@@ -1,82 +1,74 @@
 import { patchState, signalStore, withMethods, withState } from "@ngrx/signals";
+import type { SetupOciIntent } from "../../../contracts/setup-oci-verification";
 import {
   isSetupOciCompartmentName,
   type OciCredential,
   type OciSetup,
 } from "../../contracts/setup-oci";
-import {
-  connectOci,
-  OciSetupRequestError,
-  readOciSetup,
-  saveOciCompartment,
-} from "./setup-oci-data-access";
-import {
-  type SetupProviderAction,
-  type SetupProviderError,
-  setupErrorHelp,
-  setupTargetMessage,
-} from "./setup-provider-error";
+import { OciSetupRequestError, requestOci } from "./setup-oci-data-access";
+import { setupTargetMessage } from "./setup-provider-error";
 
-/** Keep the signed-in visit's visible state and compartment selection only. */
+/** Keep the owner visit's visible state without retaining any entered credential. */
 interface OciViewState {
   connection: OciSetup | null;
-  candidate: Extract<OciSetup, { state: "choose" }> | null;
-  mode: "current" | "change" | "rotate";
+  mode: SetupOciIntent | null;
   compartmentId: string;
-  searchName: string;
   pending: boolean;
-  error: SetupProviderError | null;
+  error: string | null;
 }
 
 const initialState: OciViewState = {
   connection: null,
-  candidate: null,
-  mode: "current",
+  mode: null,
   compartmentId: "",
-  searchName: "",
   pending: false,
   error: null,
 };
 
-/** Give specific recovery instructions for failures known to Setup. */
+/** Describe where the owner can recover a failed or unavailable Setup action. */
 export function ociSetupErrorMessage(reason: unknown) {
   switch (reason) {
     case "unauthorized":
       return "Owner sign-in required. Reload Setup to sign in again.";
     case "credential-rejected":
-      return "OCI could not authenticate this request. Check the API key details and confirm the tenancy home region.";
+      return "OCI could not authenticate this request. Check the API key details and home region.";
     case "credential-unavailable":
-      return "The saved OCI key could not be opened. Enter a valid key to reconnect.";
+      return "The saved OCI key could not be opened. Prepare a reconnect draft.";
     case "custody-unavailable":
-      return "OCI credential storage is unavailable. Restore the Pages Setup credential key, then reload the OCI connection.";
+      return "OCI credential storage is unavailable. Restore the Pages Setup credential key.";
     case "tenancy-inaccessible":
-      return "This OCI API key cannot verify access to the requested tenancy.";
     case "home-region-mismatch":
-      return "OCI could not verify the specified home region for this tenancy.";
     case "namespace-mismatch":
-      return "OCI could not verify the Object Storage namespace for this tenancy.";
+      return "OCI could not confirm the pinned tenancy, home region and namespace.";
     case "target-inaccessible":
-      return "This OCI API key cannot verify access to the requested compartment and its Object Storage.";
+      return "This OCI API key cannot verify access to the selected compartment and its Object Storage.";
+    case "managed-unavailable":
+      return "Managed OCI verification is unavailable. Check the pinned ledger binding.";
     case "setup-changed":
-      return "OCI Setup changed. Reload the OCI connection and try again.";
+      return "The saved OCI state changed. Prepare a fresh OCI draft.";
+    case "window-required":
+      return "Authorize a held window for this exact draft, then refresh OCI status.";
+    case "drain-required":
+      return "Complete owner drain and re-attestation before activating this draft.";
+    case "proof-unavailable":
+      return "OCI verification proof is unavailable. Authorize a fresh held verification.";
     case "invalid-request":
-      return "Check the OCI key details, PEM file or compartment selection and try again.";
+      return "Check the OCI key details, PEM file or compartment selection.";
     default:
       return (
-        setupTargetMessage(reason) ?? "Could not verify OCI access. Try again."
+        setupTargetMessage(reason) ?? "Could not complete the OCI Setup action."
       );
   }
 }
 
-/** Coordinate the separate OCI Setup step without retaining credentials in UI state. */
+/** Coordinate status, staged verification and publication as distinct owner actions. */
 export const SetupOciStore = signalStore(
   withState(initialState),
   withMethods((store) => {
-    /** Serialize requests and discard protected state once owner access is denied. */
+    /** Serialize actions in this visit and clear protected state when owner access is gone. */
     async function run(
-      kind: SetupProviderAction,
       action: () => Promise<OciSetup>,
-      searchName = "",
+      resetSelection = false,
     ) {
       if (store.pending()) {
         return;
@@ -84,28 +76,18 @@ export const SetupOciStore = signalStore(
       patchState(store, { pending: true, error: null });
       try {
         const connection = await action();
-        if (connection.state === "choose" && connection.draft) {
-          patchState(store, {
-            candidate: connection,
-            compartmentId: "",
-            searchName,
-          });
-        } else {
-          patchState(store, {
-            connection,
-            candidate: null,
-            mode: "current",
-            compartmentId: "",
-            searchName: connection.state === "choose" ? searchName : "",
-          });
-        }
+        patchState(store, {
+          connection,
+          mode: null,
+          ...(resetSelection && { compartmentId: "" }),
+          error: connection.reason
+            ? ociSetupErrorMessage(connection.reason)
+            : null,
+        });
       } catch (failure) {
         const reason =
           failure instanceof OciSetupRequestError ? failure.reason : undefined;
-        const error = {
-          message: ociSetupErrorMessage(reason),
-          help: setupErrorHelp(kind, reason),
-        };
+        const error = ociSetupErrorMessage(reason);
         patchState(
           store,
           reason === "unauthorized" ? { ...initialState, error } : { error },
@@ -116,67 +98,61 @@ export const SetupOciStore = signalStore(
     }
 
     return {
-      /** Restore the latest OCI state when opening Setup. */
-      async load() {
-        await run("connection", readOciSetup);
+      /** Refresh provider-free durable status on navigation and owner request. */
+      load() {
+        return run(requestOci);
       },
-      /** Replace the saved OCI key only after verification succeeds. */
-      async connect(readCredential: () => Promise<OciCredential>) {
-        const connection = store.connection();
-        const target =
-          connection && "target" in connection ? connection.target : null;
-        const changing = store.mode() === "change";
-        await run("connection", async () =>
-          connectOci(await readCredential(), changing, target),
+      /** Choose the next local draft without writing the active target. */
+      chooseMode(mode: SetupOciIntent | null) {
+        patchState(store, { mode, error: null });
+      },
+      /** Save the encrypted draft without contacting OCI. */
+      prepare(
+        intent: SetupOciIntent,
+        credential?: () => Promise<OciCredential>,
+      ) {
+        return run(
+          async () =>
+            requestOci({
+              action: "draft",
+              intent,
+              ...(credential && { credential: await credential() }),
+            }),
+          true,
         );
       },
-      /** Open or close credential preparation without modifying the saved scope. */
-      chooseMode(mode: OciViewState["mode"]) {
-        patchState(store, {
-          mode,
-          candidate: null,
-          compartmentId: "",
-          searchName: "",
-          error: null,
-        });
-      },
-      /** Replace the visible choices with the provider's exact-name matches. */
-      async search(name: string) {
-        if (name && !isSetupOciCompartmentName(name)) {
-          patchState(store, {
-            error: {
-              message:
-                "Enter the exact OCI compartment name, up to 100 letters, numbers, periods, hyphens or underscores.",
-              help: "selection",
-            },
-          });
-          return;
-        }
-        await run(
-          "selection",
-          () => readOciSetup(name, store.candidate()?.draft),
-          name,
-        );
-      },
-      /** Retain the selected compartment until the owner saves it. */
+      /** Retain the selected compartment until the owner runs verification. */
       selectCompartment(compartmentId: string) {
         patchState(store, { compartmentId });
       },
-      /** Save the selected compartment under the current OCI connection. */
-      async save() {
-        const connection = store.candidate() ?? store.connection();
-        const compartmentId = store.compartmentId();
-        if (connection?.state === "choose") {
-          const compartment = connection.compartments.find(
-            ({ id }) => id === compartmentId,
-          );
-          if (compartment) {
-            const draft = connection.draft;
-            await run(draft ? "activation" : "selection", () =>
-              saveOciCompartment(compartment, draft),
-            );
-          }
+      /** Submit the exact held attempt and the requested bounded action. */
+      act(
+        action: "discover" | "search" | "verify" | "activate" | "seal",
+        details?: { name?: string; compartment?: string },
+      ) {
+        const draft = store.connection()?.draft;
+        const window = draft?.window;
+        if (!draft || !window) {
+          return;
         }
+        if (action === "search" && !isSetupOciCompartmentName(details?.name)) {
+          patchState(store, {
+            error:
+              "Enter the exact OCI compartment name, up to 100 letters, numbers, periods, hyphens or underscores.",
+          });
+          return;
+        }
+        return run(
+          () =>
+            requestOci({
+              action,
+              candidate: draft.candidate,
+              window: window.id,
+              attempt: window.attempt,
+              ...details,
+            }),
+          action === "search" || action === "discover",
+        );
       },
     };
   }),

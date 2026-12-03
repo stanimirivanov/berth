@@ -234,6 +234,10 @@ test("only versioned release publication may deploy the owner Pages artifact whi
     (step) => step.run === "node scripts/deploy-owner-release.mjs",
   );
   assert.ok(build >= 0 && deploy > build);
+  assert.equal(
+    steps[deploy]?.env?.BERTH_OWNER_OCI_CUTOVER_REVISION,
+    ["$", "{{ vars.BERTH_OWNER_OCI_CUTOVER_REVISION }}"].join(""),
+  );
   for (const step of steps.filter((step) => step.uses))
     assert.match(step.uses ?? "", /@[a-f0-9]{40}$/);
   for (const [index, step] of steps.entries()) {

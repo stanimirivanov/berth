@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
   cloudflareOwnerDeployments,
   wranglerDeploymentId,
 } from "../scripts/deploy-owner-release.mjs";
-import { ownerReleaseRevision } from "../scripts/package-owner-release.mjs";
+import {
+  ownerReleaseRevision,
+  stageOwnerMaintenance,
+} from "../scripts/package-owner-release.mjs";
 import {
   checkOwnerDeployment,
   rollOutOwnerRelease,
@@ -29,8 +34,32 @@ const cookie = "synthetic-owner-session";
 const ownerHtml = (/** @type {string} */ revision) =>
   `<meta name="berth-owner-revision" content="${revision}"><berth-app></berth-app><script src="main-ABC12345.js" type="module"></script>`;
 
+const legacyAliases = [
+  "https://owner-fixture.pages.dev",
+  "https://preview.owner-fixture.pages.dev",
+  "https://abc123.owner-fixture.pages.dev",
+  "https://alternate.example.invalid",
+];
+
+/** Load the packaged maintenance response used by Direct Upload and rollback. */
+async function loadMaintenanceWorker(
+  /** @type {import("node:test").TestContext} */ t,
+) {
+  const root = mkdtempSync(join(tmpdir(), "berth-owner-maintenance-fixture-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  stageOwnerMaintenance(root);
+  const browser = join(root, "browser");
+  assert.deepEqual(readdirSync(browser), ["_worker.js"]);
+  const { default: worker } = await import(join(browser, "_worker.js"));
+  return /** @type {{fetch: (request: Request) => Response}} */ (worker);
+}
+
 /** Connect provider reads, owner requests and rollback to the same deployment state. */
-function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
+function pagesFixture(
+  /** @type {import("node:test").TestContext} */ t,
+  requireHeldOci = false,
+  /** @type {Awaited<ReturnType<typeof loadMaintenanceWorker>> | undefined} */ maintenanceWorker = undefined,
+) {
   const accountId = "1".repeat(32);
   const databaseId = "00000000-0000-4000-8000-000000000003";
   const project = "owner-fixture";
@@ -70,7 +99,9 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
     stage: "active",
     stageName: "deploy",
     failCandidate: false,
+    failOci: false,
     activate: true,
+    deniedOrigins: new Set(/** @type {string[]} */ ([])),
   };
   /** @type {Map<string, import("../scripts/rollout-owner-release.mjs").ProductionDeployment>} */
   const deployments = new Map([[previous.id, previous]]);
@@ -80,6 +111,8 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
   const probes = [];
   /** @type {import("../scripts/rollout-owner-release.mjs").RolloutEvidence[]} */
   const evidence = [];
+  /** @type {string[]} */
+  const legacyDispatches = [];
 
   /** Model Pages' response for an observed or newly uploaded deployment. */
   function deployed(
@@ -124,11 +157,12 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
       Response.json({ success: true, result });
     if (options?.method === "POST") {
       writes.push(pathname);
+      const deploymentId = pathname.split("/").at(-2) ?? "";
       assert.equal(
         pathname,
-        `${ownerPath}/deployments/${previous.id}/rollback`,
+        `${ownerPath}/deployments/${deploymentId}/rollback`,
       );
-      const restored = deployments.get(previous.id);
+      const restored = deployments.get(deploymentId);
       assert.ok(restored);
       state.active = restored;
       return reply({ id: restored.id });
@@ -176,11 +210,29 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
     const url = new URL(String(target));
     assert.equal(url.origin, site);
     assert.equal(options?.method, undefined);
+    if (state.deniedOrigins.has(url.origin))
+      return new Response(null, { status: 403 });
     const authenticated = new Headers(options?.headers).get("cookie");
     if (!authenticated) return new Response(null, { status: 401 });
     assert.equal(authenticated, `CF_Authorization=${cookie}`);
     assert.ok(state.active);
     probes.push(`${state.active.id} ${url.pathname}`);
+    if (state.active.kind === "maintenance" && maintenanceWorker) {
+      return maintenanceWorker.fetch(new Request(url, options));
+    }
+    if (url.pathname === "/api/setup/oci") {
+      return Response.json(
+        { state: "unavailable" },
+        {
+          headers: state.failOci
+            ? {}
+            : {
+                "cache-control": "no-store",
+                "x-berth-oci-setup": "held-v1",
+              },
+        },
+      );
+    }
     if (url.pathname === "/api/setup") {
       const row = database
         .prepare("SELECT stage FROM berth_setup_draft WHERE slot = 1")
@@ -201,7 +253,10 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
     return new Response(
       state.active.id === candidate.id && state.failCandidate
         ? "<html></html>"
-        : ownerHtml(state.active.revision),
+        : ownerHtml(state.active.revision) +
+            (requireHeldOci && state.active.revision === candidate.revision
+              ? '<meta name="berth-owner-oci" content="held-v1">'
+              : ""),
       { headers: { "content-type": "text/html" } },
     );
   };
@@ -231,7 +286,12 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
     },
     check: (
       /** @type {import("../scripts/rollout-owner-release.mjs").ProductionDeployment} */ deployment,
-    ) => checkOwnerDeployment({ site, issuer, cookie }, deployment, browser),
+    ) =>
+      checkOwnerDeployment(
+        { site, issuer, cookie, requireHeldOci },
+        deployment,
+        browser,
+      ),
     record: (
       /** @type {import("../scripts/rollout-owner-release.mjs").RolloutEvidence} */ entry,
     ) => {
@@ -248,6 +308,42 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
     }
   }
 
+  /** Model the owner's separate maintenance Direct Upload while the canonical route is denied. */
+  function installMaintenance() {
+    assert.ok(maintenanceWorker);
+    assert.ok(state.deniedOrigins.has(site));
+    const deployment = {
+      ...maintenance,
+      id: "00000000-0000-4000-8000-000000000005",
+    };
+    deployments.set(deployment.id, deployment);
+    state.active = deployment;
+    return deployment;
+  }
+
+  /** Resolve canonical and surviving legacy locators before forwarding an authenticated mutation. */
+  function visitOci(
+    /** @type {string} */ origin,
+    /** @type {"POST" | "PUT"} */ method,
+  ) {
+    if (state.deniedOrigins.has(origin))
+      return new Response(null, { status: 403 });
+    const deployment = origin === site ? state.active : previous;
+    assert.ok(deployment);
+    if (deployment.kind === "maintenance") {
+      assert.ok(maintenanceWorker);
+      return maintenanceWorker.fetch(
+        new Request(`${origin}/api/setup/oci`, { method }),
+      );
+    }
+    if (deployment.id === previous.id) {
+      legacyDispatches.push(`${method} ${origin}`);
+      return Response.json({ dispatched: true });
+    }
+    // The guarded release has no approved window in this rehearsal.
+    return Response.json({ error: "window-required" }, { status: 409 });
+  }
+
   return {
     state,
     ports,
@@ -259,6 +355,9 @@ function pagesFixture(/** @type {import("node:test").TestContext} */ t) {
     deployed,
     ownerPath,
     readOnly,
+    installMaintenance,
+    visitOci,
+    legacyDispatches,
   };
 }
 
@@ -320,6 +419,116 @@ test("a failed first release restores and rechecks the verified maintenance depl
   ]);
   assert.equal((await f.ports.production()).active?.kind, "maintenance");
   assert.equal(f.probes.at(-1), `${previous.id} /setup`);
+});
+
+test("the maintenance rollback artifact fences OCI on the canonical and alternative hostnames", async (t) => {
+  const worker = await loadMaintenanceWorker(t);
+  for (const origin of [site, ...legacyAliases]) {
+    for (const method of ["GET", "POST", "PUT"]) {
+      const response = worker.fetch(
+        new Request(`${origin}/api/setup/oci`, { method }),
+      );
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("x-berth-owner-maintenance"), "1");
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    }
+  }
+});
+
+test("legacy OCI locators stay fenced from owner cutover through a guarded rollout failure and maintenance rollback", async (t) => {
+  const worker = await loadMaintenanceWorker(t);
+  const f = pagesFixture(t, true, worker);
+  const origins = [site, ...legacyAliases];
+  const methods = /** @type {const} */ (["POST", "PUT"]);
+  for (const origin of origins) {
+    for (const method of methods) {
+      assert.deepEqual(await f.visitOci(origin, method).json(), {
+        dispatched: true,
+      });
+    }
+  }
+  const unfencedDispatches = origins.flatMap((origin) =>
+    methods.map((method) => `${method} ${origin}`),
+  );
+  assert.deepEqual(f.legacyDispatches, unfencedDispatches);
+
+  /** Exercise saved legacy URLs throughout rollout as an authenticated owner. */
+  function assertFenced(/** @type {number} */ canonicalStatus) {
+    for (const origin of origins) {
+      for (const method of methods) {
+        const response = f.visitOci(origin, method);
+        assert.equal(
+          response.status,
+          origin === site ? canonicalStatus : 403,
+          `${method} ${origin}`,
+        );
+        if (response.status === 503) {
+          assert.equal(response.headers.get("x-berth-owner-maintenance"), "1");
+        }
+      }
+    }
+    assert.deepEqual(f.legacyDispatches, unfencedDispatches);
+  }
+
+  for (const origin of origins) f.state.deniedOrigins.add(origin);
+  assertFenced(403);
+  const maintenance = f.installMaintenance();
+  assertFenced(403);
+  f.state.deniedOrigins.delete(site);
+  assertFenced(503);
+  f.state.failOci = true;
+  await assert.rejects(
+    rollOutOwnerRelease(f.ports, async () => {
+      await f.advance();
+      assert.equal(f.state.active?.id, candidate.id);
+      assertFenced(409);
+    }),
+    /Held OCI Setup route.*Last verified owner deployment restored/,
+  );
+  assert.deepEqual((await f.ports.production()).active, maintenance);
+  assert.deepEqual(f.writes, [
+    `${f.ownerPath}/deployments release`,
+    `${f.ownerPath}/deployments/${maintenance.id}/rollback`,
+  ]);
+  assertFenced(503);
+  assert.deepEqual(
+    f.draft.all().map((row) => ({ ...row })),
+    [{ slot: 1, stage: "started" }],
+  );
+});
+
+test("held OCI rollout rejects a legacy rollback anchor without probing the legacy OCI route", async (t) => {
+  const f = pagesFixture(t, true);
+  await assert.rejects(
+    rollOutOwnerRelease(f.ports, f.advance),
+    /Held OCI Setup capability/,
+  );
+  assert.deepEqual(f.writes, []);
+  assert.equal(
+    f.probes.some((probe) => probe.endsWith(" /api/setup/oci")),
+    false,
+  );
+});
+
+test("held OCI rollout probes the guarded route and restores maintenance if the route loses the guard", async (t) => {
+  const passing = pagesFixture(t, true);
+  passing.state.active = null;
+  await rollOutOwnerRelease(passing.ports, passing.advance);
+  assert.equal((await passing.ports.production()).active?.id, candidate.id);
+  assert.equal(passing.probes.includes(`${candidate.id} /api/setup/oci`), true);
+
+  const unsafe = pagesFixture(t, true);
+  unsafe.state.active = null;
+  unsafe.state.failOci = true;
+  await assert.rejects(
+    rollOutOwnerRelease(unsafe.ports, unsafe.advance),
+    /Held OCI Setup route.*Last verified owner deployment restored/,
+  );
+  assert.equal((await unsafe.ports.production()).active?.kind, "maintenance");
+  assert.deepEqual(
+    unsafe.draft.all().map((row) => ({ ...row })),
+    [{ slot: 1, stage: "started" }],
+  );
 });
 
 test("a delayed upload is accepted only after it becomes the exact owner production deployment", async (t) => {

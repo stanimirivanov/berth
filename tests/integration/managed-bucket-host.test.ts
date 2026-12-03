@@ -12,6 +12,7 @@ import {
   bucketTeardownApprovalPath,
   bucketTeardownReviewPath,
 } from "../../contracts/bucket-teardown.ts";
+import { setupOciVerificationPath } from "../../contracts/setup-oci-verification.ts";
 import type { OwnerTeardownEvidence } from "../../src/application/bucket-provisioning/owner-teardown-evidence.ts";
 import { fixtureRetryOwner } from "../fixtures/bucket-provisioning.ts";
 import {
@@ -1888,18 +1889,20 @@ async function bindOciSetup(fixture: ManagedFixture) {
       credential = randomUUID(),
       minutes = 10,
       checkedAt = null,
+      expectedRevision = null,
     }: {
       intent?: string;
       candidate?: string;
       credential?: string;
       minutes?: number;
       checkedAt?: string | null;
+      expectedRevision?: string | null;
     } = {},
   ) {
     const { rows } = await owner.query<{ status: string }>(
       `SELECT berth_setup_control.authorize_oci_verification(
-        $1, $2, $3, $4, $5, $6, $7, $8, NULL,
-        clock_timestamp() + make_interval(mins => $9), COALESCE($10::timestamptz, clock_timestamp()), $11
+        $1, $2, $3, $4, $5, $6, $7, $8, $9,
+        clock_timestamp() + make_interval(mins => $10), COALESCE($11::timestamptz, clock_timestamp()), $12
       ) AS status`,
       [
         tenancy,
@@ -1910,6 +1913,7 @@ async function bindOciSetup(fixture: ManagedFixture) {
         candidate,
         credential,
         compartment,
+        expectedRevision,
         minutes,
         checkedAt,
         checks,
@@ -2566,4 +2570,259 @@ test("an OCI Setup timeout fences replay and carries a known read across UTC rol
   } finally {
     await Promise.all([bridge.end(), competitor.end()]);
   }
+});
+
+test("the restricted Setup bridge reports the pinned authority before the first OCI revision", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const host = fixture.restart();
+  const path = setupOciVerificationPath;
+  const status = () =>
+    host.fetch(request(path, managedFixtureSetupTarget, { action: "status" }));
+  const denied = await host.fetch(
+    request(path, managedFixtureAction, { action: "status" }),
+  );
+  assert.equal(denied.status, 401);
+  assert.equal((await status()).status, 503);
+
+  const { tenancy, authority } = await bindOciSetup(fixture);
+  const response = await status();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    result: {
+      authority,
+      tenancy,
+      region: managedFixtureScope.region,
+      namespace: managedFixtureScope.namespace,
+      revision: null,
+      saved: null,
+      window: null,
+    },
+  });
+});
+
+test("held OCI publication serializes exact proof, blockers, expiry and same-target custody against PostgreSQL", async (t) => {
+  const fixture = await managedHostingFixture();
+  t.after(() => fixture.close());
+  const host = fixture.restart();
+  const { owner, tenancy, authority, compartment, checks, authorize } =
+    await bindOciSetup(fixture);
+  const scope = {
+    region: managedFixtureScope.region,
+    namespace: managedFixtureScope.namespace,
+    compartment,
+  };
+  const retained = "fixture-setup-activation-blocker";
+  let journalRevision = 1;
+  let retainedRevision = 0;
+  let reconciled: {
+    id: string;
+    dispatchedAt: string;
+    chargedAt: null;
+    notDispatched: boolean;
+  }[] = [];
+
+  /** Exercise the managed HTTP bridge and its restricted PostgreSQL login. */
+  async function send(command: object) {
+    const response = await host.fetch(
+      request(setupOciVerificationPath, managedFixtureSetupTarget, command),
+    );
+    assert.equal(response.status, 200);
+    return (await response.json()).result;
+  }
+
+  /** Authorize and settle the two native reads for one immutable staged candidate. */
+  async function verify(
+    intent: string,
+    expectedRevision: string | null,
+    previousCandidate: string | null,
+  ) {
+    await owner.query("SELECT berth_request_activity.hold($1)", [tenancy]);
+    assert.equal(
+      await fixture.publishActivity("fixture-journal", ++journalRevision),
+      "published",
+    );
+    assert.equal(
+      await fixture.publishActivity(retained, ++retainedRevision, {
+        dispatches: reconciled,
+      }),
+      "published",
+    );
+    const identity = { authority, window: randomUUID(), attempt: randomUUID() };
+    const candidate = randomUUID();
+    const credential = randomUUID();
+    assert.equal(
+      await authorize(identity.window, identity.attempt, {
+        intent,
+        candidate,
+        credential,
+        expectedRevision,
+      }),
+      "authorized",
+    );
+    for (const [step, target] of [
+      ["verify-namespace", null],
+      ["verify-buckets", compartment],
+    ] as const) {
+      const claim = await send({
+        ...identity,
+        action: "claim",
+        step,
+        compartment: target,
+      });
+      assert.equal(claim.kind, "dispatch");
+      assert.ok(claim.remainingMs > 0 && claim.remainingMs <= 10_000);
+      const replay = await send({
+        ...identity,
+        action: "claim",
+        step,
+        compartment: target,
+      });
+      assert.deepEqual(replay, {
+        kind: "replayed",
+        receipt: claim.receipt,
+        outcome: null,
+      });
+      const receiptDigest = createHash("sha256")
+        .update(claim.receipt)
+        .digest("hex");
+      assert.deepEqual(
+        await send({
+          ...identity,
+          action: "record",
+          receipt: claim.receipt,
+          outcome: "ok",
+          chargedAt: new Date().toISOString(),
+          receiptDigest,
+        }),
+        { kind: "recorded" },
+      );
+    }
+    const status = await send({ action: "status", candidate });
+    assert.equal(status.window.state, "verified");
+    assert.ok(Date.parse(status.window.verifiedAt) > 0);
+    return {
+      ...identity,
+      ...scope,
+      action: "activate",
+      candidate,
+      credentialVersion: credential,
+      expectedRevision,
+      previousCandidate,
+      previousCompartment: expectedRevision ? compartment : null,
+    };
+  }
+
+  /** Drain a sealed successful window before the owner explicitly reopens admission. */
+  async function reopen(window: string) {
+    await owner.query(
+      "SELECT berth_setup_control.drain_oci_verification($1, $2, $3, clock_timestamp(), $4)",
+      [tenancy, authority, window, checks],
+    );
+    await fixture.attestActivity();
+  }
+
+  const generic = await host.fetch(
+    new Request(`${managedFixtureOrigin}/api/setup-target`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${managedFixtureSetupTarget}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        authority,
+        previous: null,
+        provider: "oci",
+        revision: randomUUID(),
+      }),
+    }),
+  );
+  assert.deepEqual(await generic.json(), { kind: "setup-changed" });
+
+  await fixture.registerActivity(retained);
+  const first = await verify("first-selection", null, null);
+  assert.deepEqual(await send(first), { kind: "drain-required" });
+  assert.deepEqual(await send({ ...first, credentialVersion: randomUUID() }), {
+    kind: "setup-changed",
+  });
+  const dispatch = {
+    id: "possible-write",
+    dispatchedAt: new Date().toISOString(),
+    chargedAt: null,
+  };
+  assert.equal(
+    await fixture.publishActivity(retained, ++retainedRevision, {
+      dispatches: [dispatch],
+    }),
+    "published",
+  );
+  await reopen(first.window);
+  assert.deepEqual(await send(first), { kind: "unresolved-write" });
+  assert.equal(
+    (await send({ action: "status", candidate: first.candidate })).saved,
+    null,
+  );
+  const correction = new Date().toISOString();
+  reconciled = [{ ...dispatch, notDispatched: true }];
+  await owner.query(
+    "SELECT berth_request_activity.authorize_correction($1, $2, $3, $4, $5, '[]')",
+    [
+      tenancy,
+      retained,
+      ++retainedRevision,
+      correction,
+      JSON.stringify(reconciled),
+    ],
+  );
+  assert.equal(
+    await fixture.publishActivity(retained, retainedRevision, {
+      observedAt: correction,
+      dispatches: reconciled,
+    }),
+    "published",
+  );
+  await fixture.attestActivity();
+  assert.deepEqual(await Promise.all([send(first), send(first)]), [
+    { kind: "activated" },
+    { kind: "activated" },
+  ]);
+  assert.equal((await send({ action: "status" })).revision, first.window);
+
+  const rotation = await verify("rotate-key", first.window, first.candidate);
+  await reopen(rotation.window);
+  assert.deepEqual(
+    await send({ ...rotation, previousCandidate: randomUUID() }),
+    { kind: "setup-changed" },
+  );
+  assert.deepEqual(await send(rotation), { kind: "activated" });
+  const rotated = await send({
+    action: "status",
+    candidate: rotation.candidate,
+  });
+  assert.equal(rotated.revision, first.window);
+  assert.equal(rotated.saved.credentialVersion, rotation.credentialVersion);
+  assert.deepEqual(await send(first), { kind: "activated" });
+  assert.equal(
+    (await send({ action: "status" })).saved.candidate,
+    rotation.candidate,
+  );
+
+  const expired = await verify("rotate-key", first.window, rotation.candidate);
+  await reopen(expired.window);
+  await owner.query(
+    `WITH aged AS (SELECT clock_timestamp() - interval '16 minutes' AS verified)
+     UPDATE berth_setup_control.oci_window SET verified_at = aged.verified, sealed_at = aged.verified
+     FROM aged WHERE id = $1`,
+    [expired.window],
+  );
+  assert.equal(
+    (await send({ action: "status", candidate: expired.candidate })).window
+      .state,
+    "expired",
+  );
+  assert.deepEqual(await send(expired), { kind: "proof-unavailable" });
+  assert.equal(
+    (await send({ action: "status" })).saved.candidate,
+    rotation.candidate,
+  );
 });

@@ -7,9 +7,9 @@ import {
   output,
 } from "@angular/core";
 import { MatButton } from "@angular/material/button";
-import { ociSetupErrorMessage, SetupOciStore } from "./setup-oci-store";
+import { SetupOciStore } from "./setup-oci-store";
 
-/** Connect OCI and select the managed compartment independently of Neon. */
+/** Show saved OCI custody independently of the current held verification workflow. */
 @Component({
   selector: "berth-setup-oci-panel",
   imports: [MatButton],
@@ -21,118 +21,130 @@ export class SetupOciPanel implements OnInit {
   protected readonly store = inject(SetupOciStore);
   readonly targetWrite = output<boolean>();
 
-  protected readonly target = computed(() => {
+  protected readonly draft = computed(() => this.store.connection()?.draft);
+  protected readonly credentialMode = computed(() => {
     const connection = this.store.connection();
-    return connection && "target" in connection ? connection.target : null;
+    const mode = this.store.mode();
+    if (mode && mode !== "saved-target") {
+      return mode;
+    }
+    return connection && !connection.target && !connection.draft
+      ? "first-selection"
+      : null;
   });
-
-  private readonly custodyUnavailable = computed(() => {
-    const connection = this.store.connection();
-    return (
-      connection?.state === "unavailable" &&
-      connection.reason === "custody-unavailable"
-    );
-  });
-
-  protected readonly showTargetActions = computed(
-    () => this.target() !== null && !this.custodyUnavailable(),
+  protected readonly credentialTarget = computed(
+    () => this.store.connection()?.target ?? null,
   );
-
-  protected readonly showCredentialForm = computed(() => {
-    const connection = this.store.connection();
-    return (
-      connection !== null &&
-      !this.custodyUnavailable() &&
-      (connection.state !== "connected" || this.store.mode() !== "current")
-    );
-  });
-
-  protected readonly credentialTarget = computed(() =>
-    this.store.mode() === "change" ? null : this.target(),
-  );
-
   protected readonly ociCredentialHelp = computed(() =>
     this.credentialTarget()
       ? "/setup#help-reconnect-oci"
       : "/setup#help-connect-oci",
   );
-
-  protected readonly scope = computed(() => {
-    const connection = this.store.connection();
-    return connection?.state === "choose" ? connection.scope : this.target();
+  private readonly openDraft = computed(() => {
+    const draft = this.draft();
+    return draft?.window?.state === "open" ? draft : null;
   });
-
-  protected readonly verificationMessage = computed(() => {
-    const connection = this.store.connection();
-    return connection && "reason" in connection
-      ? ociSetupErrorMessage(connection.reason)
-      : "";
+  private readonly selectsCompartment = computed(() => {
+    const intent = this.openDraft()?.intent;
+    return intent === "first-selection" || intent === "replace-target";
   });
-
-  private readonly choices = computed(
-    () => this.store.candidate() ?? this.store.connection(),
+  protected readonly canDiscover = computed(
+    () =>
+      this.selectsCompartment() &&
+      this.openDraft()?.window?.reads["discovery-namespace"] === undefined,
   );
-
-  protected readonly showCompartmentSearch = computed(() => {
-    const selection = this.choices();
+  protected readonly showCompartmentSelection = computed(
+    () => this.selectsCompartment() && !!this.openDraft()?.scope,
+  );
+  protected readonly canSearch = computed(() => {
+    const draft = this.openDraft();
     return (
-      selection?.state === "choose" &&
-      (selection.moreCompartments || this.store.searchName() !== "")
+      this.showCompartmentSelection() &&
+      !!draft?.moreCompartments &&
+      draft.window?.reads["search-namespace"] === undefined
     );
   });
-
-  protected readonly compartments = computed(() => {
-    const connection = this.choices();
-    if (connection?.state !== "choose") {
-      return [];
+  protected readonly canVerify = computed(() => {
+    const draft = this.openDraft();
+    return !!draft && draft.window?.reads["verify-namespace"] === undefined;
+  });
+  protected readonly canVerifyKey = computed(
+    () => this.canVerify() && !this.selectsCompartment(),
+  );
+  protected readonly canSeal = computed(() => !!this.openDraft());
+  protected readonly canActivate = computed(
+    () => this.draft()?.window?.state === "ready" && !this.canRetrySavedProof(),
+  );
+  protected readonly canRetrySavedProof = computed(() => {
+    const draft = this.draft();
+    return (
+      draft?.intent === "saved-target" &&
+      (draft.window?.state === "verified" || draft.window?.state === "ready")
+    );
+  });
+  protected readonly windowMessage = computed(() => {
+    const window = this.draft()?.window;
+    switch (window?.state) {
+      case "open":
+        if (window.reads["verify-namespace"] !== undefined) {
+          return "OCI verification started. Refresh to check its outcome or seal the window to end this attempt.";
+        }
+        return "Verification window open.";
+      case "verified":
+        return "Verified. Complete owner drain and re-attestation before activation.";
+      case "ready":
+        return "Verified and ready to activate.";
+      case "expired":
+        return "Verification window or proof expired.";
+      case "sealed": {
+        const reads = Object.values(window.reads);
+        if (reads.includes("unknown") || reads.includes(null)) {
+          return "An OCI read has an unknown outcome. Reconcile the possible request before reopening managed activity.";
+        }
+        if (reads.includes("failed")) {
+          return "An OCI verification step failed. Authorize a fresh held window to try again.";
+        }
+        return "Verification window sealed without successful proof.";
+      }
+      case "activated":
+        return "Verification applied to the saved OCI connection.";
+      default:
+        return "Awaiting an owner-authorized held window.";
     }
-    const counts = new Map<string, number>();
-    for (const { name } of connection.compartments) {
-      counts.set(name, (counts.get(name) ?? 0) + 1);
-    }
-    return connection.compartments.map(({ id, name }) => ({
-      id,
-      label: counts.get(name) === 1 ? name : `${name} (${id})`,
-    }));
   });
 
-  protected readonly showReload = computed(
-    () =>
-      this.store.error() !== null ||
-      this.store.connection()?.state === "unavailable",
-  );
-
-  /** Retire an earlier readiness check while a saved provider target may change. */
-  private async write(action: () => Promise<void>) {
-    if (this.store.pending()) {
-      return;
-    }
-    this.targetWrite.emit(true);
-    try {
-      await action();
-    } finally {
-      this.targetWrite.emit(false);
-    }
-  }
-
-  /** Save a verified provider selection. */
-  protected save() {
-    return this.write(() => this.store.save());
-  }
-
-  /** Verify the current OCI scope when the panel opens. */
+  /** Load stored status before the owner can start OCI verification. */
   ngOnInit() {
     void this.store.load();
   }
 
-  /** Search the authenticated OCI listing without submitting the credential form. */
+  /** Invalidate an existing runtime check when activation may replace its OCI target. */
+  protected async activate() {
+    const draft = this.draft();
+    const changesTarget =
+      draft?.verifiedTarget &&
+      draft.verifiedTarget.compartment.id !==
+        this.credentialTarget()?.compartment.id;
+    if (changesTarget) {
+      this.targetWrite.emit(true);
+    }
+    try {
+      await this.store.act("activate");
+    } finally {
+      if (changesTarget) {
+        this.targetWrite.emit(false);
+      }
+    }
+  }
+
+  /** Search once within the same held attempt as initial discovery. */
   protected searchCompartments(event: Event, name: string) {
     event.preventDefault();
-    void this.store.search(name.trim());
+    void this.store.act("search", { name: name.trim() });
   }
 
   /** Read the selected PEM once and clear the file field before sending it. */
-  protected async submitCredential(
+  protected submitCredential(
     event: Event,
     tenancy: HTMLInputElement,
     region: HTMLInputElement,
@@ -141,19 +153,18 @@ export class SetupOciPanel implements OnInit {
     key: HTMLInputElement,
   ) {
     event.preventDefault();
+    const mode = this.credentialMode();
     const file = key.files?.[0];
     key.value = "";
-    if (!file) {
+    if (!mode || !file) {
       return;
     }
-    await this.write(() =>
-      this.store.connect(async () => ({
-        tenancyId: tenancy.value.trim(),
-        region: region.value.trim(),
-        userId: user.value.trim(),
-        fingerprint: fingerprint.value.trim(),
-        privateKey: file.size <= 8192 ? await file.text().catch(() => "") : "",
-      })),
-    );
+    return this.store.prepare(mode, async () => ({
+      tenancyId: tenancy.value.trim(),
+      region: region.value.trim(),
+      userId: user.value.trim(),
+      fingerprint: fingerprint.value.trim(),
+      privateKey: file.size <= 8192 ? await file.text().catch(() => "") : "",
+    }));
   }
 }

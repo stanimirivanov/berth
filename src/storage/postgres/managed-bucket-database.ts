@@ -12,6 +12,7 @@ export const managedBucketRoles = {
   removal: "berth_bucket_owner_evidence",
   allowance: "berth_bucket_allowance_reader",
   activation: "berth_setup_target",
+  setupVerification: "berth_setup_verification",
 } as const;
 
 /** The adapter separates managed reads, execution, settlement, owner intake, allowance reads and Setup activation. */
@@ -145,6 +146,7 @@ const grants: Record<ManagedBucketAccess, Grants> = {
   },
   allowance: {},
   activation: {},
+  setupVerification: {},
 };
 
 /** Validate a direct Neon URL with verified TLS and required SCRAM channel binding. */
@@ -206,6 +208,15 @@ const functions: Record<ManagedBucketAccess, string[]> = {
     "berth_setup_control.active_revision(text,text)",
     "berth_setup_control.activate(text,text,uuid,uuid,text)",
     "berth_setup_control.confirm_runtime(text,text,uuid,uuid,text)",
+    "berth_setup_control.activate_oci_verification(text,text,uuid,uuid,uuid,uuid,uuid,uuid,text,text,text,text)",
+  ],
+  setupVerification: [
+    "berth_setup_control.oci_setup_status(text,uuid)",
+    "berth_setup_control.claim_oci_verification_read(text,text,uuid,uuid,text,text)",
+    "berth_setup_control.record_oci_verification_read(text,text,uuid,uuid,uuid,text,timestamptz,text)",
+    "berth_setup_control.seal_oci_verification(text,text,uuid,uuid)",
+    "berth_setup_control.finish_oci_verification(text,text,uuid,uuid)",
+    "berth_setup_control.oci_verification_proof(text,text,uuid,uuid)",
   ],
 };
 const verifyConnection = `WITH expected_functions AS (
@@ -273,7 +284,7 @@ export function managedBucketConnection(
         functions[access],
         access === "allowance"
           ? "berth_oci_allowances"
-          : access === "activation"
+          : access === "activation" || access === "setupVerification"
             ? "berth_setup_control"
             : "berth_bucket",
       ]);

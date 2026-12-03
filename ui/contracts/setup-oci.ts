@@ -1,3 +1,7 @@
+import type {
+  SetupOciIntent,
+  SetupOciWindow,
+} from "../../contracts/setup-oci-verification.js";
 /** OCI signing inputs submitted in the protected request body only. */
 export interface OciCredential {
   tenancyId: string;
@@ -60,23 +64,33 @@ export function isOciAccessReason(value: unknown): value is OciAccessReason {
   return accessReasons.some((reason) => reason === value);
 }
 
-/** The OCI Setup response includes scope and release metadata only. */
-export type OciSetup = { pages: SetupPages } & (
-  | { state: "unconnected" }
-  | {
-      state: "choose";
-      scope: OciScope;
-      compartments: OciResource[];
-      moreCompartments: boolean;
-      draft?: string;
-    }
-  | { state: "connected"; target: OciTarget }
-  | {
-      state: "reconnect" | "unavailable";
-      target: OciTarget | null;
-      reason: OciAccessReason;
-    }
-);
+/** Provider-free projection of the selected target and the independently staged draft. */
+export interface OciSetup {
+  pages: SetupPages;
+  target: OciTarget | null;
+  lastVerified: string | null;
+  managed: "available" | "unavailable";
+  reason?: OciAccessReason;
+  draft: OciSetupDraft | null;
+}
+
+/** Private authorization coordinates exclude the encrypted key and signing details. */
+export interface OciSetupDraft {
+  candidate: string;
+  credentialVersion: string;
+  intent: SetupOciIntent;
+  expectedRevision: string | null;
+  previousCompartment: string | null;
+  tenancy: string;
+  region: string;
+  namespace: string | null;
+  authority: string | null;
+  window: SetupOciWindow | null;
+  scope: OciScope | null;
+  compartments: OciResource[];
+  moreCompartments: boolean;
+  verifiedTarget: OciTarget | null;
+}
 
 /** Narrow an untrusted JSON object before projecting its known fields. */
 export function ociRecord(value: unknown): Record<string, unknown> | undefined {

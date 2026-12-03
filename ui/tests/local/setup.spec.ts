@@ -1,23 +1,24 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { expect, type Page, test } from "@playwright/test";
+import { setupOciVerificationPath } from "../../../contracts/setup-oci-verification";
 import {
   setupAccessBindings,
   setupAssertion,
   setupDatabase,
   setupPublicKeys,
 } from "../../../tests/fixtures/setup.ts";
-
 import {
   neonFixture,
   setupCredentialKey,
   setupNeonProvider,
 } from "../../../tests/fixtures/setup-neon.ts";
-
 import {
   ociFixture,
+  setupOciLedger,
   setupOciProvider,
 } from "../../../tests/fixtures/setup-oci.ts";
+import type { OciSetup } from "../../contracts/setup-oci";
 
 import { expectNoAxeViolations } from "../axe";
 
@@ -26,6 +27,10 @@ const browser = new URL("ui/browser/", artifact);
 const draftMigration = new URL("sql/setup-draft.sql", artifact);
 const neonMigration = new URL("sql/setup-neon.sql", artifact);
 const ociMigration = new URL("sql/setup-oci.sql", artifact);
+const ociVerificationMigration = new URL(
+  "sql/setup-oci-verification.sql",
+  artifact,
+);
 const targetMigration = new URL("sql/setup-target.sql", artifact);
 
 /** Enter the synthetic OCI signing key for a fresh connection. */
@@ -76,6 +81,7 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
     (await readFile(draftMigration, "utf8")) +
       (await readFile(neonMigration, "utf8")) +
       (await readFile(ociMigration, "utf8")) +
+      (await readFile(ociVerificationMigration, "utf8")) +
       (await readFile(targetMigration, "utf8")),
   );
   if (seeded) {
@@ -90,24 +96,32 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
     BERTH_SETUP_PAGES_ACCOUNT_ID: ociFixture.pages.accountId,
     BERTH_SETUP_PAGES_ORIGIN: ociFixture.pages.origin,
     BERTH_SETUP_OPERATIONS_ORIGIN: "https://managed.berth.example",
-    ...(activation && {
-      BERTH_SETUP_TARGET_ORIGIN: "https://managed.compute.example.neon.tech",
-      BERTH_SETUP_TARGET_TOKEN: "t".repeat(40),
-    }),
+    BERTH_SETUP_TARGET_ORIGIN: "https://managed.compute.example.neon.tech",
+    BERTH_SETUP_TARGET_TOKEN: "t".repeat(40),
   };
   const neon = setupNeonProvider();
   const oci = setupOciProvider();
-  /** Intercept only the server-to-server managed activation call. */
+  const ledger = setupOciLedger();
+  /** Intercept only fixed server-to-server managed bridge routes. */
   const withActivation =
     (provider: typeof fetch): typeof fetch =>
     (target, options) => {
+      const url = new URL(String(target));
+      if (url.pathname === setupOciVerificationPath) {
+        return ledger.fetch(target, options);
+      }
       if (
-        activation &&
-        ["/api/setup-target", "/api/setup-target/readiness"].includes(
-          new URL(String(target)).pathname,
-        )
+        url.pathname === "/api/setup-target" ||
+        url.pathname === "/api/setup-target/readiness"
       ) {
-        return activation(target, options);
+        if (activation) {
+          return activation(target, options);
+        }
+        const revision =
+          url.searchParams.get("provider") === "oci" ? ledger.revision() : null;
+        return Promise.resolve(
+          Response.json({ authority: ledger.authority, revision }),
+        );
       }
       return provider(target, options);
     };
@@ -234,6 +248,7 @@ async function serveSetup(seeded: boolean, activation?: typeof fetch) {
     origin: `http://127.0.0.1:${address.port}`,
     neon,
     oci,
+    ledger,
     stop: () => {
       server.closeAllConnections();
       server.close();
@@ -425,6 +440,7 @@ test("the Setup artifact stages its browser route, API, and migration", async ()
     "sql/setup-draft.sql",
     "sql/setup-neon.sql",
     "sql/setup-oci.sql",
+    "sql/setup-oci-verification.sql",
     "sql/setup-target.sql",
     "ui/functions/api/setup/neon.ts",
     "ui/functions/api/setup/oci.ts",
@@ -532,6 +548,51 @@ test("the owner selects a Neon branch by name and reconnects it after access exp
   }
 });
 
+type SetupBrowser = Awaited<ReturnType<typeof serveSetup>>;
+
+/** Represent the administrator authorizing the precise opaque draft displayed in the browser. */
+async function authorizeOci(page: Page, app: SetupBrowser) {
+  const request = await page.request.get(`${app.origin}/api/setup/oci`);
+  expect(request.ok()).toBe(true);
+  const status = (await request.json()) as OciSetup;
+  if (!status.draft) {
+    throw new Error("Missing browser OCI draft");
+  }
+  const window = app.ledger.authorize(status.draft);
+  await page.getByRole("button", { name: "Refresh OCI status" }).click();
+  await expect(page.getByText("Verification window open.")).toBeVisible();
+  return window;
+}
+
+/** Stage first selection before representing the owner's separate drain and activation. */
+async function connectOci(page: Page, app: SetupBrowser) {
+  await enterOciCredential(page);
+  await page.getByRole("button", { name: "Save OCI draft" }).click();
+  await expect(
+    page.getByText("Awaiting an owner-authorized held window."),
+  ).toBeVisible();
+  const window = await authorizeOci(page, app);
+  await page.getByRole("button", { name: "Discover OCI compartments" }).click();
+  await page
+    .getByLabel("OCI compartment", { exact: true })
+    .selectOption(ociFixture.target.compartment.id);
+  await page
+    .getByRole("button", { name: "Verify and stage OCI target" })
+    .click();
+  await expect(
+    page.getByText(
+      "Verified. Complete owner drain and re-attestation before activation.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  app.ledger.reopen(window);
+  await page.getByRole("button", { name: "Refresh OCI status" }).click();
+  await page.getByRole("button", { name: "Activate OCI draft" }).click();
+  await expect(
+    page.getByText("Verification applied to the saved OCI connection."),
+  ).toBeVisible();
+}
+
 test("the owner resumes both saved providers and reconnects OCI after its key is revoked", async ({
   page,
 }) => {
@@ -553,88 +614,68 @@ test("the owner resumes both saved providers and reconnects OCI after its key is
       .getByLabel("Neon branch", { exact: true })
       .selectOption({ label: neonFixture.branch.name });
     await page.getByRole("button", { name: "Save Neon branch" }).click();
-
-    const { replacement, target, pages } = ociFixture;
     await expect(
-      page.getByText(pages.accountId, { exact: true }),
+      page.getByText("Neon branch saved and access verified."),
     ).toBeVisible();
-    await expect(page.getByText(pages.origin, { exact: true })).toBeVisible();
-    for (const [label, guidance] of [
-      ["OCI tenancy OCID", /tenancy details/],
-      ["OCI home region", /home region identifier/],
-      ["OCI user OCID", /signing user/],
-      ["OCI API key fingerprint", /registered public key/],
-      ["OCI RSA private key", /unencrypted RSA PEM/],
-    ] as const) {
-      await expect(
-        page.getByLabel(label, { exact: true }),
-      ).toHaveAccessibleDescription(guidance);
-    }
-    await page
-      .getByRole("link", { name: "Help finding the OCI home region" })
-      .click();
-    await expect(
-      page.getByRole("heading", { name: "Connect OCI", exact: true }),
-    ).toBeFocused();
-    await enterOciCredential(page);
-    const user = page.getByLabel("OCI user OCID", { exact: true });
-    const fingerprint = page.getByLabel("OCI API key fingerprint", {
-      exact: true,
-    });
-    const key = page.getByLabel("OCI RSA private key", { exact: true });
-    await page.getByRole("button", { name: "Connect OCI" }).click();
-    await page
-      .getByLabel("OCI compartment", { exact: true })
-      .selectOption({ label: target.compartment.name });
-    await page.getByRole("button", { name: "Save OCI compartment" }).click();
-
-    const neonSaved = page.getByText("Neon branch saved and access verified.");
-    const ociSaved = page.getByText(
-      "OCI compartment saved and access verified.",
-    );
-    const compartment = page.getByText(target.compartment.name, {
-      exact: true,
-    });
-    await expect(ociSaved).toBeVisible();
-    await page.reload();
-    await expect(neonSaved).toBeVisible();
-    await expect(ociSaved).toBeVisible();
-    await expect(compartment).toBeVisible();
-    await expect(
-      page.getByText(target.namespace, { exact: true }),
-    ).toBeVisible();
-
+    await connectOci(page, app);
+    const panel = page.locator("berth-setup-oci-panel");
+    const verified = await panel
+      .locator("time")
+      .first()
+      .getAttribute("datetime");
+    const calls = app.oci.requests.length;
     app.oci.revoked = true;
     await page.reload();
-    await expect(neonSaved).toBeVisible();
-    await expect(compartment).toBeVisible();
+    await expect(
+      page.getByText("Neon branch saved and access verified."),
+    ).toBeVisible();
+    await expect(panel.locator("time").first()).toHaveAttribute(
+      "datetime",
+      verified ?? "",
+    );
+    expect(app.oci.requests).toHaveLength(calls);
+    await panel
+      .getByRole("button", { name: "Prepare saved-key verification" })
+      .click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    await authorizeOci(page, app);
+    await panel.getByRole("button", { name: "Verify saved OCI key" }).click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "OCI could not authenticate",
+    );
+    await panel.getByRole("button", { name: "Reconnect OCI" }).click();
+    await enterOciCredential(page, ociFixture.replacement);
+    await panel.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    const reconnect = await authorizeOci(page, app);
+    await panel
+      .getByRole("button", { name: "Verify and stage OCI key" })
+      .click();
     await expect(
       page.getByText(
-        "OCI could not authenticate this request. Check the API key details and confirm the tenancy home region.",
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
       ),
     ).toBeVisible();
-    const reconnectHelp = page.getByRole("link", {
-      name: "Help reconnecting OCI",
-    });
-    await reconnectHelp.focus();
-    await page.keyboard.press("Enter");
+    await expect(panel.locator("time").first()).toHaveAttribute(
+      "datetime",
+      verified ?? "",
+    );
+    app.ledger.reopen(reconnect);
+    await panel.getByRole("button", { name: "Refresh OCI status" }).click();
+    await panel.getByRole("button", { name: "Activate OCI draft" }).click();
+    await expect(panel.locator("time").first()).toHaveAttribute(
+      "datetime",
+      reconnect.verifiedAt ?? "",
+    );
     await expect(
-      page.getByRole("heading", { name: "Reconnect OCI", exact: true }),
-    ).toBeFocused();
-    await user.fill(replacement.userId);
-    await fingerprint.fill(replacement.fingerprint);
-    await key.setInputFiles({
-      name: "synthetic.pem",
-      mimeType: "application/x-pem-file",
-      buffer: Buffer.from(replacement.privateKey),
-    });
-    await page.getByRole("button", { name: "Reconnect OCI" }).click();
-    await expect(ociSaved).toBeVisible();
-    await expect(compartment).toBeVisible();
-    await expect(neonSaved).toBeVisible();
-    await expect(
-      page.getByLabel("OCI compartment", { exact: true }),
-    ).toHaveCount(0);
+      page.getByText("Neon branch saved and access verified."),
+    ).toBeVisible();
+    await expectNoAxeViolations(page);
   } finally {
     app.stop();
   }
@@ -649,36 +690,80 @@ test("OCI Setup clears the visible scope and credential fields when owner access
       .context()
       .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
     await page.goto(`${app.origin}/setup`);
-    await enterOciCredential(page);
-    await page.getByRole("button", { name: "Connect OCI" }).click();
-    const { target, pages } = ociFixture;
-    const compartment = page.getByLabel("OCI compartment", { exact: true });
-    await compartment.selectOption({ label: target.compartment.name });
-    const save = page.getByRole("button", { name: "Save OCI compartment" });
-
-    app.oci.revoked = true;
-    await save.click();
-    await expect(page.getByRole("alert")).toBeVisible();
-    await expect(compartment).toHaveValue(target.compartment.id);
-
-    await page.context().setExtraHTTPHeaders({});
-    await save.click();
+    await connectOci(page, app);
+    const panel = page.locator("berth-setup-oci-panel");
+    await panel.getByRole("button", { name: "Rotate OCI key" }).click();
     await expect(
-      page.getByText("Owner sign-in required. Reload Setup to sign in again."),
+      panel.getByLabel("OCI RSA private key", { exact: true }),
     ).toBeVisible();
-    for (const text of [pages.accountId, pages.origin, target.namespace]) {
-      await expect(page.getByText(text, { exact: true })).toHaveCount(0);
-    }
-    for (const label of [
-      "OCI tenancy OCID",
-      "OCI user OCID",
-      "OCI home region",
-      "OCI API key fingerprint",
-      "OCI RSA private key",
-      "OCI compartment",
-    ]) {
-      await expect(page.getByLabel(label, { exact: true })).toHaveCount(0);
-    }
+    await page.context().setExtraHTTPHeaders({});
+    await panel.getByRole("button", { name: "Refresh OCI status" }).click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "Owner sign-in required",
+    );
+    await expect(
+      panel.getByLabel("OCI RSA private key", { exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      panel.getByText(ociFixture.target.compartment.name, { exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    app.stop();
+  }
+});
+
+test("OCI Setup distinguishes settled failure, unknown outcome and an owner seal after refresh", async ({
+  page,
+}) => {
+  const app = await serveSetup(true);
+  try {
+    await page
+      .context()
+      .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
+    await page.goto(`${app.origin}/setup`);
+    await enterOciCredential(page);
+    await page.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    const discover = page.getByRole("button", {
+      name: "Discover OCI compartments",
+    });
+    const refresh = page.getByRole("button", { name: "Refresh OCI status" });
+    const panel = page.locator("berth-setup-oci-panel");
+    await authorizeOci(page, app);
+    app.oci.homeRegion = "us-ashburn-1";
+    await discover.click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "OCI could not confirm",
+    );
+    await refresh.click();
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(
+      panel.getByText(
+        "An OCI verification step failed. Authorize a fresh held window to try again.",
+      ),
+    ).toBeVisible();
+    await expect(discover).toHaveCount(0);
+
+    await authorizeOci(page, app);
+    app.oci.qualified = false;
+    await discover.click();
+    await expect(panel.getByRole("alert")).toBeVisible();
+    await refresh.click();
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(
+      panel.getByText(
+        "An OCI read has an unknown outcome. Reconcile the possible request before reopening managed activity.",
+      ),
+    ).toBeVisible();
+    await expect(discover).toHaveCount(0);
+
+    await authorizeOci(page, app);
+    await panel.getByRole("button", { name: "Seal OCI window" }).click();
+    await expect(
+      panel.getByText("Verification window sealed without successful proof."),
+    ).toBeVisible();
   } finally {
     app.stop();
   }
@@ -695,38 +780,43 @@ test("the owner can search by exact OCI compartment name when the initial choice
       .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
     await page.goto(`${app.origin}/setup`);
     await enterOciCredential(page);
-    await page.getByRole("button", { name: "Connect OCI" }).click();
-    const { otherCompartment, target } = ociFixture;
+    await page.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    const window = await authorizeOci(page, app);
+    await page
+      .getByRole("button", { name: "Discover OCI compartments" })
+      .click();
     const compartment = page.getByLabel("OCI compartment", { exact: true });
-    await compartment.selectOption({ label: otherCompartment.name });
-    const save = page.getByRole("button", { name: "Save OCI compartment" });
-    await expect(save).toBeEnabled();
-
+    await compartment.selectOption(ociFixture.otherCompartment.id);
     const name = page.getByLabel("Exact OCI compartment name", { exact: true });
     await expect(name).toHaveAccessibleDescription(/exact compartment name/);
+    await name.fill(ociFixture.target.compartment.name);
+    await page.getByRole("button", { name: "Find OCI compartment" }).click();
+    await compartment.selectOption(ociFixture.target.compartment.id);
+    await expect(name).toHaveCount(0);
     await page
-      .getByRole("link", { name: "Help finding an OCI compartment" })
+      .getByRole("button", { name: "Verify and stage OCI target" })
       .click();
     await expect(
-      page.getByRole("heading", { name: "Choose an OCI compartment" }),
-    ).toBeFocused();
-    await expect(compartment).toHaveValue(otherCompartment.id);
-    const search = page.getByRole("button", { name: "Find OCI compartment" });
-    await name.fill("No-Such-Compartment");
-    await search.click();
-    await expect(
-      page.getByText("No accessible active compartments match that name."),
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
     ).toBeVisible();
-    await name.fill(target.compartment.name);
-    await search.click();
-    await compartment.selectOption({ label: target.compartment.name });
-    await save.click();
+    app.ledger.reopen(window);
+    await page.getByRole("button", { name: "Refresh OCI status" }).click();
+    await page.getByRole("button", { name: "Activate OCI draft" }).click();
     await expect(
-      page.getByText("OCI compartment saved and access verified."),
+      page.getByText("Verification applied to the saved OCI connection."),
     ).toBeVisible();
-    await expect(
-      page.getByText(target.compartment.name, { exact: true }),
-    ).toBeVisible();
+    expect(app.ledger.dispatches).toEqual([
+      "discovery-namespace",
+      "search-namespace",
+      "verify-namespace",
+      "verify-buckets",
+    ]);
   } finally {
     app.stop();
   }
@@ -790,67 +880,52 @@ test("OCI Help follows compartment failures and rejected replacement keys", asyn
   page,
 }) => {
   const app = await serveSetup(true);
-  const { target, replacement } = ociFixture;
-  const oci = page
-    .getByRole("heading", { name: "OCI connection" })
-    .locator("..");
-  const selectionHelp = oci.getByRole("link", {
-    name: "Help with OCI compartment access",
-  });
   try {
     await page
       .context()
       .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
     await page.goto(`${app.origin}/setup`);
-    await enterOciCredential(page, replacement);
-    await oci.getByRole("button", { name: "Connect OCI" }).click();
-    await page
+    await connectOci(page, app);
+    const panel = page.locator("berth-setup-oci-panel");
+    await panel.getByRole("button", { name: "Change OCI target" }).click();
+    await enterOciCredential(page, ociFixture.replacement);
+    await panel.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    await authorizeOci(page, app);
+    await panel
+      .getByRole("button", { name: "Discover OCI compartments" })
+      .click();
+    await panel
       .getByLabel("OCI compartment", { exact: true })
-      .selectOption({ label: target.compartment.name });
-    const save = oci.getByRole("button", { name: "Save OCI compartment" });
+      .selectOption(ociFixture.target.compartment.id);
     app.oci.compartmentAvailable = false;
-    await save.click();
-    await expect(oci.getByRole("alert")).toContainText(
-      "cannot verify access to the requested compartment",
+    await panel
+      .getByRole("button", { name: "Verify and stage OCI target" })
+      .click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "cannot verify access to the selected compartment",
     );
-    await expect(selectionHelp).toHaveAttribute(
-      "href",
-      "/setup#help-select-oci",
-    );
-    app.oci.compartmentAvailable = true;
-    await save.click();
-    await oci.getByRole("button", { name: "Change OCI target" }).click();
-
-    app.oci.revoked = true;
-    const find = oci.getByRole("button", { name: "Find OCI targets" });
-    await enterOciCredential(page);
-    await find.click();
-    await expect(oci.getByRole("alert")).toContainText(
-      "OCI could not authenticate this request",
-    );
-    await oci
-      .getByRole("link", { name: "Help with these OCI key details" })
+    await panel
+      .getByRole("link", { name: "Help restoring OCI access" })
       .click();
     await expect(
-      page.getByRole("heading", { name: "Connect OCI", exact: true }),
+      page.getByRole("heading", { name: "Reconnect OCI", exact: true }),
     ).toBeFocused();
-
-    app.oci.largeCompartmentList = true;
-    await enterOciCredential(page, replacement);
-    await find.click();
-    await page
-      .getByLabel("Exact OCI compartment name", { exact: true })
-      .fill("invalid name");
-    await oci.getByRole("button", { name: "Find OCI compartment" }).click();
-    await expect(oci.getByRole("alert")).toContainText(
-      "Enter the exact OCI compartment name",
-    );
-    await selectionHelp.click();
+    app.oci.revoked = true;
+    await panel.getByRole("button", { name: "Rotate OCI key" }).click();
+    await enterOciCredential(page);
+    await panel.getByRole("button", { name: "Save OCI draft" }).click();
     await expect(
-      page.getByRole("heading", { name: "Choose an OCI compartment" }),
-    ).toBeFocused();
-    await expect(oci.locator("dl").first().locator("dd").last()).toHaveText(
-      target.compartment.name,
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    await authorizeOci(page, app);
+    await panel
+      .getByRole("button", { name: "Verify and stage OCI key" })
+      .click();
+    await expect(panel.getByRole("alert")).toContainText(
+      "OCI could not authenticate",
     );
   } finally {
     app.stop();
@@ -1010,100 +1085,81 @@ test("the owner keeps the current target while queued and unresolved work blocks
 test("the owner can rotate the active OCI key and activate a separately verified compartment", async ({
   page,
 }) => {
-  let revision: string | null = null;
-  const authority = "a".repeat(64);
-  const app = await serveSetup(true, async (target, options) => {
-    const url = new URL(String(target));
-    if (options?.method === "GET") {
-      return Response.json({
-        authority,
-        revision: url.searchParams.get("provider") === "oci" ? revision : null,
-      });
-    }
-    expect(options?.method).toBe("PUT");
-    const candidate = JSON.parse(String(options?.body)) as {
-      provider: string;
-      previous: string | null;
-      revision: string;
-    };
-    expect(candidate).toEqual({
-      provider: "oci",
-      authority,
-      previous: revision,
-      revision: expect.any(String),
-    });
-    revision = candidate.revision;
-    return Response.json({ kind: "activated" });
-  });
-  const oci = page
-    .getByRole("heading", { name: "OCI connection" })
-    .locator("..");
-  const currentCompartment = oci.locator("dl").first().locator("dd").last();
-  const { target, otherCompartment, replacement } = ociFixture;
-  const saved = oci.getByText("OCI compartment saved and access verified.");
+  const app = await serveSetup(true);
   try {
     await page
       .context()
       .setExtraHTTPHeaders({ "cf-access-jwt-assertion": setupAssertion() });
     await page.goto(`${app.origin}/setup`);
-    await enterOciCredential(page);
-    await page.getByRole("button", { name: "Connect OCI" }).click();
-    await page
-      .getByLabel("OCI compartment", { exact: true })
-      .selectOption({ label: target.compartment.name });
-    await page.getByRole("button", { name: "Save OCI compartment" }).click();
-    await expect(saved).toBeVisible();
-
-    await page.getByRole("button", { name: "Rotate OCI key" }).click();
-    await enterOciCredential(page, replacement);
-    await page.getByRole("button", { name: "Reconnect OCI" }).click();
+    await connectOci(page, app);
+    const currentRevision = app.ledger.revision();
+    const panel = page.locator("berth-setup-oci-panel");
+    const saved = panel.locator("dl").first().locator("dd").nth(2);
+    const lastVerified = panel.locator("time").first();
+    const initialTime = await lastVerified.getAttribute("datetime");
+    await panel.getByRole("button", { name: "Rotate OCI key" }).click();
+    await enterOciCredential(page, ociFixture.replacement);
+    await panel.getByRole("button", { name: "Save OCI draft" }).click();
     await expect(
-      page.getByRole("button", { name: "Rotate OCI key" }),
+      page.getByText("Awaiting an owner-authorized held window."),
     ).toBeVisible();
-    app.oci.revoked = true;
-    await page.reload();
-    await expect(saved).toBeVisible();
-    await expect(currentCompartment).toHaveText(target.compartment.name);
-
-    const stale = await page.context().newPage();
-    await stale.goto(`${app.origin}/setup`);
+    const rotation = await authorizeOci(page, app);
+    await panel
+      .getByRole("button", { name: "Verify and stage OCI key" })
+      .click();
     await expect(
-      stale.getByText(target.compartment.name, { exact: true }),
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
     ).toBeVisible();
-
-    await page.getByRole("button", { name: "Change OCI target" }).click();
-    await enterOciCredential(page, replacement);
-    await page.getByRole("button", { name: "Find OCI targets" }).click();
-    await page
+    await expect(lastVerified).toHaveAttribute("datetime", initialTime ?? "");
+    app.ledger.reopen(rotation);
+    await panel.getByRole("button", { name: "Refresh OCI status" }).click();
+    await panel.getByRole("button", { name: "Activate OCI draft" }).click();
+    await expect(lastVerified).toHaveAttribute(
+      "datetime",
+      rotation.verifiedAt ?? "",
+    );
+    expect(app.ledger.revision()).toBe(currentRevision);
+    await panel.getByRole("button", { name: "Change OCI target" }).click();
+    await enterOciCredential(page, ociFixture.replacement);
+    await panel.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    const replacement = await authorizeOci(page, app);
+    await panel
+      .getByRole("button", { name: "Discover OCI compartments" })
+      .click();
+    await panel
       .getByLabel("OCI compartment", { exact: true })
-      .selectOption({ label: otherCompartment.name });
-    await expect(currentCompartment).toHaveText(target.compartment.name);
-    await page
-      .getByRole("button", { name: "Activate OCI compartment" })
+      .selectOption(ociFixture.otherCompartment.id);
+    await panel
+      .getByRole("button", { name: "Verify and stage OCI target" })
       .click();
-    await expect(currentCompartment).toHaveText(otherCompartment.name);
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(saved).toHaveText(ociFixture.target.compartment.name);
+    app.ledger.reopen(replacement);
+    app.ledger.blocked = "active-operation";
+    await panel.getByRole("button", { name: "Refresh OCI status" }).click();
+    await panel.getByRole("button", { name: "Activate OCI draft" }).click();
+    await expect(panel.getByRole("alert")).toContainText(/operation/);
+    await expect(saved).toHaveText(ociFixture.target.compartment.name);
+    const reads = app.oci.requests.length;
+    app.ledger.blocked = null;
+    await panel.getByRole("button", { name: "Activate OCI draft" }).click();
+    await expect(saved).toHaveText(ociFixture.otherCompartment.name);
+    expect(app.oci.requests).toHaveLength(reads);
+    expect(app.ledger.revision()).toBe(replacement.id);
     await page.reload();
-    await expect(currentCompartment).toHaveText(otherCompartment.name);
-
-    const staleOci = stale
-      .getByRole("heading", { name: "OCI connection" })
-      .locator("..");
-    const staleMessage =
-      "OCI Setup changed. Reload the OCI connection and try again.";
-    const previousReads = app.oci.requests.length;
-    await stale.getByRole("button", { name: "Rotate OCI key" }).click();
-    await enterOciCredential(stale, replacement);
-    await stale.getByRole("button", { name: "Reconnect OCI" }).click();
-    await expect(staleOci.getByRole("alert")).toHaveText(staleMessage);
-    await stale
-      .getByRole("button", { name: "Keep current OCI target" })
-      .click();
-    await stale.getByRole("button", { name: "Change OCI target" }).click();
-    await enterOciCredential(stale, replacement);
-    await stale.getByRole("button", { name: "Find OCI targets" }).click();
-    await expect(staleOci.getByRole("alert")).toHaveText(staleMessage);
-    expect(app.oci.requests).toHaveLength(previousReads);
-    await stale.close();
+    await expect(saved).toHaveText(ociFixture.otherCompartment.name);
+    expect(app.oci.requests).toHaveLength(reads);
   } finally {
     app.stop();
   }
@@ -1156,6 +1212,7 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
 }) => {
   const authority = "a".repeat(64);
   let status = "target-mismatch";
+  let runtimeRevision: string | null = null;
   let checks = 0;
   const checking = Promise.withResolvers<void>();
   const finishCheck = Promise.withResolvers<void>();
@@ -1163,7 +1220,11 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
   const app = await serveSetup(true, async (input, options) => {
     const url = new URL(String(input));
     if (url.pathname === "/api/setup-target") {
-      return Response.json({ authority, revision: null });
+      return Response.json({
+        authority,
+        revision:
+          url.searchParams.get("provider") === "oci" ? runtimeRevision : null,
+      });
     }
     expect(options?.method).toBe("POST");
     expect(new Headers(options?.headers).get("authorization")).toBe(
@@ -1172,7 +1233,7 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
     expect(JSON.parse(String(options?.body))).toEqual({
       authority,
       neonRevision: null,
-      ociRevision: null,
+      ociRevision: runtimeRevision,
       writerHost: neonFixture.writerHost,
       oci: {
         tenancy: target.tenancy.id,
@@ -1208,15 +1269,8 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
     await expect(
       page.getByText("Neon branch saved and access verified."),
     ).toBeVisible();
-    await enterOciCredential(page);
-    await page.getByRole("button", { name: "Connect OCI" }).click();
-    await page
-      .getByLabel("OCI compartment", { exact: true })
-      .selectOption({ label: target.compartment.name });
-    await page.getByRole("button", { name: "Save OCI compartment" }).click();
-    await expect(
-      page.getByText("OCI compartment saved and access verified."),
-    ).toBeVisible();
+    await connectOci(page, app);
+    runtimeRevision = app.ledger.revision();
 
     const actions = page.getByRole("region", { name: "Operation readiness" });
     const check = actions.getByRole("button", {
@@ -1284,8 +1338,27 @@ test("Setup checks the exact saved runtime targets before offering a bucket revi
     expect(app.oci.requests).toHaveLength(ociRequests);
     await page.getByRole("button", { name: "Rotate OCI key" }).click();
     await enterOciCredential(page, ociFixture.replacement);
-    await page.getByRole("button", { name: "Reconnect OCI" }).click();
-    await expect(review).toHaveCount(0);
+    await page.getByRole("button", { name: "Save OCI draft" }).click();
+    await expect(
+      page.getByText("Awaiting an owner-authorized held window."),
+    ).toBeVisible();
+    const rotation = await authorizeOci(page, app);
+    await page
+      .getByRole("button", { name: "Verify and stage OCI key" })
+      .click();
+    await expect(
+      page.getByText(
+        "Verified. Complete owner drain and re-attestation before activation.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    app.ledger.reopen(rotation);
+    await page.getByRole("button", { name: "Refresh OCI status" }).click();
+    await page.getByRole("button", { name: "Activate OCI draft" }).click();
+    await expect(
+      page.getByText("Verification applied to the saved OCI connection."),
+    ).toBeVisible();
+    await expect(review).toBeVisible();
     await expect(history).toBeVisible();
   } finally {
     finishCheck.resolve();
